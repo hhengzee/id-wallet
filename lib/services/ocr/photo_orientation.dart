@@ -2,11 +2,14 @@ import 'ocr_models.dart';
 
 /// 照片文字方向判断（纯函数，可单元测试）。
 ///
-/// 思路：先用系统自带的方向（EXIF）认一次；看起来已正向（认得好且
-/// 行横向）就直接用（常见情况不多花一次识别）；否则对 0°/90°/180°/270°
-/// 各试一次，取识别效果（字符数 × 平均置信度）明显最好的方向；
-/// 都认不好时保持原图。方向判断本身不依赖 EXIF（很多截图/转发图的
-/// 方向信息不可靠），只拿 EXIF 当第一候选的起点。
+/// 思路：先用系统自带的方向（EXIF）认一次，再对其余三个方向各试认
+/// 一次，取识别效果（字符数 × 平均置信度）最好的方向；都认不好时
+/// 保持原图。方向判断本身不依赖 EXIF（很多截图/转发图的方向信息
+/// 不可靠），只拿 EXIF 当第一候选的起点。
+///
+/// 注意：不要设“当前看着正向就直接用”的短路。正面照片首认分数够
+/// 高、行看着够横时，短路会跳过试认比较，侧置的首认结果直接被采用，
+/// 照片永远不转——1.0.11 的正面就是这么漏掉的。
 
 /// EXIF 方向值（CGImagePropertyOrientation）→ 顺时针旋转角。
 /// 1 = 正向（0°），6 = 顺时针 90°，3 = 180°，8 = 逆时针 90°；
@@ -75,6 +78,9 @@ bool? linesLookHorizontal(OcrResult result) {
 /// 只按分数判断会漏掉一种情况：Vision 对横置/倒置的文字也能认出
 /// 不少字（分数过线），于是 autoOrient 提前返回 0、照片永远不转——
 /// 上一轮用户实测“功能根本不存在”就是这么来的。
+///
+/// 注意：本函数不再作为 autoOrient/decideRotation 的短路条件
+/// （短路已在第十版删掉），只保留作几何判断工具与测试。
 bool looksUpright(OcrResult result) {
   if (!isGoodEnoughOrientation(result)) return false;
   final horizontal = linesLookHorizontal(result);
@@ -91,15 +97,19 @@ bool looksUpright(OcrResult result) {
 /// 这正是 v5 引入的“EXIF / 0° 陷阱”：0° 试认最好时绝不能当成
 /// “不用转”，否则既不修 EXIF、也不留试认的好结果，照片永远侧着；
 /// 其他值表示应把图片转到该方向。
-/// 规则：当前看起来已正向（认得好且行横向）→ 不转；否则取分数最高
-/// 的方向，仅当它认得够好、且分数明显高于当前（> 1.25 倍）时才转过去，
-/// 避免噪声导致无谓旋转。
+/// 规则：不再设“当前看着正向就直接返回”的短路（正面照片首认分数
+/// 够高、行看着够横时，短路会跳过试认比较，1.0.11 的正面就是这么
+/// 漏掉的）；一律按分数决胜：
+/// - 当前方向本身已是错的（行是竖的）：直接在试认里挑认得最好的；
+/// - 其余情况：取分数最高的方向；0° 只需修正 EXIF 标签、像素不动，
+///   成本为零，所以 0° 豁免 1.25× 门槛（只要确实更好、且行横向就修）；
+///   90°/180°/270° 仍要求分数明显高于当前（> 1.25 倍），避免噪声
+///   导致无谓旋转。
 int decideRotation({
   required OcrResult current,
   required Map<int, OcrResult> trials,
   required int nativeAngle,
 }) {
-  if (looksUpright(current)) return nativeAngle;
   // 几何已证明当前是横置的（行是竖的）：当前方向本身就是错的，
   // 直接在试认里挑认得最好的方向，不用跟当前比分数。
   if (linesLookHorizontal(current) == false) {
@@ -117,8 +127,10 @@ int decideRotation({
     return nativeAngle;
   }
   // 其余情况（分数不够，或倒置——几何上和正向一样，只能看分数）：
-  // 取分数最高的方向，仅当它认得够好、且分数明显高于当前（> 1.25 倍）
-  // 时才转，避免噪声导致无谓旋转。
+  // 取分数最高的方向；0° 只需修正 EXIF 标签、像素不动，成本为零，
+  // 所以 0° 豁免 1.25× 门槛（只要确实更好、且行横向就修）；
+  // 90°/180°/270° 仍要求分数明显高于当前（> 1.25 倍），避免噪声
+  // 导致无谓旋转。
   var bestAngle = nativeAngle;
   var bestScore = orientationScore(current);
   for (final entry in trials.entries) {
@@ -131,6 +143,15 @@ int decideRotation({
   if (bestAngle == nativeAngle) return nativeAngle;
   final best = trials[bestAngle];
   if (best == null || !isGoodEnoughOrientation(best)) return nativeAngle;
+  if (bestAngle == 0) {
+    // 0° 豁免 1.25× 门槛：只要确实更好（严格大于）、且行横向，
+    // 就修正 EXIF。
+    if (bestScore > orientationScore(current) &&
+        linesLookHorizontal(best) == true) {
+      return 0;
+    }
+    return nativeAngle;
+  }
   if (bestScore <= orientationScore(current) * 1.25) return nativeAngle;
   return bestAngle;
 }

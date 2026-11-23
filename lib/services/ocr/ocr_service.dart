@@ -38,6 +38,15 @@ class OcrService {
   /// 取出即删。
   final Map<String, OcrResult> _recognizedCache = {};
 
+  /// 最近一次 autoOrient 的决策摘要（照片路径 -> 一行调试文字），
+  /// 供编辑页展示，方便用户把方向判断结果随反馈发回来。
+  /// 方向修正失败时这里会明确标注“修正失败”，不再和“不用修”
+  /// 看起来一模一样（Fix 4 / Fix 5）。
+  final Map<String, String> _orientationDebug = {};
+
+  /// 取某张照片的方向决策调试文字；没有记录时返回 null。
+  String? orientationDebug(String imagePath) => _orientationDebug[imagePath];
+
   void _cacheResult(String path, OcrResult result) {
     _recognizedCache[path] = result;
   }
@@ -116,17 +125,16 @@ class OcrService {
   /// 在照片存入沙盒后、OCR 之前调用；返回像素实际旋转的角度
   /// （0 表示像素未动；只修正 EXIF 时也返回 0）。
   ///
-  /// - 先按文件自带方向（EXIF）认一次：看起来已正向（认得好且行横向）
-  ///   就直接用，这次试认的结果会缓存起来供随后的 recognize 使用，
-  ///   不多花识别次数；
-  /// - 否则对其余三个方向各试认一次，按 [decideRotation] 取分数明显
-  ///   最好的方向转过去；
+  /// - 先按文件自带方向（EXIF）认一次，再对其余三个方向各试认一次，
+  ///   按 [decideRotation] 取最好的方向；
   /// - 都认不好（无文字或无法确定方向）时保持原图不动；
   /// - 方向判断或旋转失败时保持原图、不抛错，不阻塞照片添加。
   ///
-  /// 注意：只按分数判断会漏转——Vision 对横置/倒置的文字也能认出
-  /// 不少字，分数过线就提前返回 0、照片永远不转。上一轮就是这么坏的，
-  /// 所以这里必须同时看行包围盒的几何形状（见 [looksUpright]）。
+  /// 注意：这里不再设“看起来已正向就直接用”的快路径。正面照片
+  /// 首认分数够高、行看着够横时，快路径会直接返回 0、跳过试认，
+  /// 侧置的首认结果就被缓存下来，照片永远不转——1.0.11 的正面
+  /// 就是这么漏掉的。现在每次都跑完试认再定，成本是多几次识别，
+  /// 但方向一定对。只按分数判断也会漏转（见 [looksUpright]）。
   ///
   /// 更隐蔽的是“EXIF / 0° 陷阱”（v5 引入）：原始像素本身已是正向，
   /// 只是 EXIF 方向标签错了（横着拍的照片 EXIF=6，显示出来是竖的、
@@ -148,33 +156,13 @@ class OcrService {
         'firstScore=${orientationScore(first).toStringAsFixed(1)} '
         'horizontal=${linesLookHorizontal(first)}',
       );
-      if (looksUpright(first)) {
-        // 提前返回的盲点：几何上无法区分 0° 与 180°（倒置文字的包围盒
-        // 照样横向），且 EXIF 标签本身可能就是错的。EXIF 宣称需要旋转
-        // 时，用一次 0° 试认确认原始像素是否已是正向；是的话走 EXIF
-        // 修正流程，不直接返回。
-        if (nativeAngle != 0) {
-          final zero = await _recognizeWithOrientation(imagePath, 0);
-          debugPrint(
-            '[autoOrient] upright-verify 0° score='
-            '${orientationScore(zero).toStringAsFixed(1)} '
-            'horizontal=${linesLookHorizontal(zero)}',
-          );
-          if (isGoodEnoughOrientation(zero) &&
-              orientationScore(zero) >
-                  orientationScore(first) * 1.25) {
-            debugPrint('[autoOrient] EXIF 陷阱（首认已正向但 0° 更好），修正 EXIF');
-            final normalized = await rotateImageBy(imagePath, 0);
-            if (normalized) {
-              _cacheResult(imagePath, zero);
-              return 0;
-            }
-            debugPrint('[autoOrient] EXIF 修正失败，保留首认结果');
-          }
-        }
-        debugPrint('[autoOrient] 首认已正向，不转');
-        _cacheResult(imagePath, first);
-        return 0;
+      // 方向决策调试摘要（Fix 4）：记到 _orientationDebug，供编辑页
+      // 以一行调试小字展示，方便用户把方向判断结果随反馈发回来。
+      void recordDebug(String outcome) {
+        _orientationDebug[imagePath] =
+            '方向调试 EXIF=$exif native=${nativeAngle}° '
+            '首认${orientationScore(first).toStringAsFixed(1)}分 '
+            '横向=${linesLookHorizontal(first)} $outcome';
       }
       final trials = <int, OcrResult>{};
       for (final angle in [0, 90, 180, 270]) {
@@ -198,6 +186,7 @@ class OcrService {
       );
       if (bestAngle == nativeAngle) {
         debugPrint('[autoOrient] 当前方向已最好，保持原图');
+        recordDebug('best=${nativeAngle}°（当前方向）不转');
         // 无法确定方向：保持原图，缓存第一次的结果供随后识别用。
         _cacheResult(imagePath, first);
         return 0;
@@ -211,10 +200,13 @@ class OcrService {
         final normalized = await rotateImageBy(imagePath, 0);
         if (!normalized) {
           debugPrint('[autoOrient] EXIF 修正失败，保留首认结果');
+          // Fix 5：修正失败不再静默——调试信息里明确标注失败。
+          recordDebug('best=0° 但 EXIF 修正失败，保持原图');
           _cacheResult(imagePath, first);
           return 0;
         }
         _cacheResult(imagePath, trials[0]!);
+        recordDebug('best=0° 已修正 EXIF（像素不动），用 0° 试认结果');
         debugPrint('[autoOrient] EXIF 已修正，采用 0° 试认结果');
         return 0;
       }
@@ -224,14 +216,21 @@ class OcrService {
         '[autoOrient] bestAngle=$bestAngle rotateOk=$rotated',
       );
       if (!rotated) {
+        // Fix 5：旋转失败不再静默——调试信息里明确标注失败。
+        // 不自动重试：90°/180°/270° 的旋转不是幂等的，万一第一次
+        // 其实已转成功只是回执丢了，重试会转过头。
+        recordDebug('best=$bestAngle° 转失败，保持原图');
         _cacheResult(imagePath, first);
         return 0;
       }
       // 旋转后重新识别一次：新图上的行包围盒坐标才是对的。
       final fresh = await recognize(imagePath);
       _cacheResult(imagePath, fresh);
+      recordDebug('best=$bestAngle° 已转，重认完成');
       return bestAngle;
     } catch (_) {
+      // 方向判断本身抛错时也留一条调试记录，避免“无声无息”。
+      _orientationDebug[imagePath] = '方向调试：判断异常，保持原图';
       return 0;
     }
   }

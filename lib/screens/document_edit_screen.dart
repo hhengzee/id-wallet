@@ -9,6 +9,7 @@ import '../services/document_repository.dart';
 import '../services/ocr/field_dedup.dart';
 import '../services/ocr/ocr_flow.dart';
 import '../services/ocr/ocr_models.dart';
+import '../services/ocr/ocr_service.dart';
 import '../services/ocr/parser_base.dart';
 import '../services/ocr/parser_registry.dart';
 import '../services/ocr/schemas.dart';
@@ -660,6 +661,15 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    // 方向调试信息（Fix 4）：每张照片的 autoOrient 决策，供用户反馈时
+    // 把方向判断结果一并发出；只在有记录的照片上显示。
+    // 注：编辑页此前没有“识别原文”展示区（原文只保存不展示），
+    // 调试信息改放在照片区下方，仍明确标为调试信息。
+    final orientationDebugLines = <String>[];
+    for (final photo in _photos) {
+      final debug = OcrService.instance.orientationDebug(photo.path);
+      if (debug != null) orientationDebugLines.add('${photo.label}：$debug');
+    }
     return Scaffold(
       appBar: AppBar(
         backgroundColor: Colors.transparent,
@@ -828,6 +838,18 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
                                   ],
                                 );
                               },
+                            ),
+                          // 方向调试信息（Fix 4）：只在有记录时显示，
+                          // 明确标为调试信息，不影响正常界面。
+                          if (orientationDebugLines.isNotEmpty)
+                            Padding(
+                              padding: const EdgeInsets.only(top: 8),
+                              child: Text(
+                                '调试信息（方向判断）：\n${orientationDebugLines.join('\n')}',
+                                style: theme.textTheme.bodySmall?.copyWith(
+                                  color: theme.colorScheme.onSurfaceVariant,
+                                ),
+                              ),
                             ),
                         ],
                       ),

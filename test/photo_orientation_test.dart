@@ -257,6 +257,56 @@ void main() {
       );
     });
 
+    test('0° 最好时不受 1.25× 限制：只好一点也修正 EXIF', () {
+      // 当前 26 字 × 0.85 = 22.1 分；0° 试认 26 字 × 0.95 = 24.7 分（约 1.12×）。
+      // 没有豁免会被 1.25× 门槛拦住、返回 nativeAngle。
+      expect(
+        decideRotation(
+          current: horizontal('北京市东城区东华门大街1号', 0.85),
+          trials: {
+            0: horizontal('北京市东城区东华门大街1号', 0.95),
+            180: result([('张三', 0.4)]),
+            270: result([('张三', 0.5)]),
+          },
+          nativeAngle: 90,
+        ),
+        0,
+      );
+    });
+
+    test('90° 最好时仍受 1.25× 限制：只好一点不转', () {
+      // 当前 26 字 × 0.85 = 22.1 分；90° 试认 26 字 × 0.95 = 24.7 分（约 1.12×）→ 不转。
+      expect(
+        decideRotation(
+          current: horizontal('北京市东城区东华门大街1号', 0.85),
+          trials: {
+            0: result([('张三', 0.5)]),
+            90: horizontal('北京市东城区东华门大街1号', 0.95),
+            180: result([('张三', 0.4)]),
+          },
+          nativeAngle: 270,
+        ),
+        270,
+      );
+    });
+
+    test('短路删除的直接测试：当前看着正向、0° 试认明显更好时返回 0 而不是 nativeAngle', () {
+      // 当前 26 字 × 0.7 = 18.2 分；0° 试认 26 字 × 0.95 = 24.7 分（约 1.36×）。
+      // 若 looksUpright 短路还在，会直接返回 nativeAngle=270。
+      expect(
+        decideRotation(
+          current: horizontal('北京市东城区东华门大街1号', 0.7),
+          trials: {
+            0: horizontal('北京市东城区东华门大街1号', 0.95),
+            90: result([('张三', 0.5)]),
+            180: result([('张三', 0.4)]),
+          },
+          nativeAngle: 270,
+        ),
+        0,
+      );
+    });
+
     test('当前已是最好方向时返回 nativeAngle（不是 0）', () {
       expect(
         decideRotation(

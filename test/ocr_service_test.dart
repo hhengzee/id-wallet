@@ -28,6 +28,13 @@ List<Map<String, Object>> goodHorizontal() => [
       line('公民身份号码110101199001011234', 0.93),
     ];
 
+/// 同 goodHorizontal，但置信度可调（用于“只好约 1.1×”的临界用例）。
+List<Map<String, Object>> goodHorizontalAt(double conf) => [
+      line('中华人民共和国居民身份证', conf),
+      line('姓名张三性别男', conf),
+      line('公民身份号码110101199001011234', conf),
+    ];
+
 List<Map<String, Object>> poorGarbage() => [
       line('张三', 0.4),
       line('X', 0.3),
@@ -142,7 +149,7 @@ void main() {
     expect(rotateCalledWith(270), isTrue);
   });
 
-  test('正向照片：认得好且行横向 → 不转，不调 rotateImage', () async {
+  test('正向照片：试认照常跑、认得好且行横向 → 不转，不调 rotateImage', () async {
     mockChannel(
       recognize: goodHorizontal,
       oriented: (_) => poorGarbage(),
@@ -152,9 +159,13 @@ void main() {
     expect(rotated, 0);
     expect(
         calls.any((c) => c.$1 == 'rotateImage'), isFalse);
+    // 快路径已删：即使首认看着正向，也要跑完三个方向的试认再定。
     expect(
         calls.any((c) => c.$1 == 'recognizeTextWithOrientation'),
-        isFalse);
+        isTrue);
+    // 返回的是首认结果（缓存）。
+    final fresh = await OcrService.instance.recognize('/tmp/upright.jpg');
+    expect(fresh.text, contains('居民身份证'));
   });
 
   test('无文字照片：各方向都认不出 → 不转，保持原图', () async {
@@ -278,5 +289,96 @@ void main() {
     final fresh =
         await OcrService.instance.recognize('/tmp/exif_trap_fail.jpg');
     expect(fresh.lines.length, 2);
+  });
+
+  test('正面情况：EXIF=6、首认高分横行、0° 试认只好约 1.1× → 仍修正 EXIF（0° 豁免 1.25× 门槛）', () async {
+    // 首认 42 字 × 0.85 = 35.7 分；0° 试认 42 字 × 0.95 = 39.9 分（约 1.12×）。
+    // 没有 0° 豁免会被 1.25× 门槛拦住；没有 Fix 1 的快路径删除，
+    // 首认看着正向会直接返回、连试认都不跑。
+    mockChannel(
+      exif: 6,
+      recognize: () => goodHorizontalAt(0.85),
+      oriented: (degrees) =>
+          degrees == 0 ? goodHorizontalAt(0.95) : poorGarbage(),
+    );
+    final rotated =
+        await OcrService.instance.autoOrient('/tmp/front_case.jpg');
+    expect(rotated, 0);
+    expect(calls.where((c) => c.$1 == 'rotateImage').length, 1);
+    expect(rotateCalledWith(0), isTrue);
+    final fresh =
+        await OcrService.instance.recognize('/tmp/front_case.jpg');
+    expect(fresh.lines.length, 3);
+    expect(fresh.text, contains('公民身份号码'));
+  });
+
+  test('EXIF=1 洞：首认高分横行、90° 试认明显更好 → 转 90°', () async {
+    mockChannel(
+      exif: 1,
+      recognize: () => goodHorizontalAt(0.85),
+      oriented: (degrees) => degrees == 90
+          ? [
+              line('中华人民共和国居民身份证', 0.95),
+              line('姓名张三性别男', 0.95),
+              line('公民身份号码110101199001011234', 0.95),
+              line('住址北京市东城区东华门大街1号', 0.95),
+            ]
+          : poorGarbage(),
+      recognizeAfterRotate: goodHorizontal,
+    );
+    final rotated =
+        await OcrService.instance.autoOrient('/tmp/exif1_hole.jpg');
+    expect(rotated, 90);
+    expect(rotateCalledWith(90), isTrue);
+  });
+
+  test('EXIF=8 对称：首认高分横行、0° 试认只好约 1.1× → 仍修正 EXIF', () async {
+    mockChannel(
+      exif: 8,
+      recognize: () => goodHorizontalAt(0.85),
+      oriented: (degrees) =>
+          degrees == 0 ? goodHorizontalAt(0.95) : poorGarbage(),
+    );
+    final rotated =
+        await OcrService.instance.autoOrient('/tmp/front_case8.jpg');
+    expect(rotated, 0);
+    expect(calls.where((c) => c.$1 == 'rotateImage').length, 1);
+    expect(rotateCalledWith(0), isTrue);
+    final fresh =
+        await OcrService.instance.recognize('/tmp/front_case8.jpg');
+    expect(fresh.lines.length, 3);
+    expect(fresh.text, contains('公民身份号码'));
+  });
+
+  test('一正一侧对照：正面（首认高分横行）与反面（首认侧置）都触发 EXIF 修正', () async {
+    // 正反两面同一次添加：正面首认看着正向、反面首认侧置；1.0.11 只修了反面。
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+      final args = call.arguments as Map?;
+      final path = args?['path'] as String? ?? '';
+      calls.add((call.method, args?['degrees'] as int?));
+      final isFront = path.contains('front');
+      switch (call.method) {
+        case 'imageOrientation':
+          return 6;
+        case 'recognizeText':
+          return isFront ? goodHorizontalAt(0.85) : tallVertical();
+        case 'recognizeTextWithOrientation':
+          final degrees = (call.arguments as Map)['degrees'] as int;
+          return degrees == 0 ? goodHorizontal() : poorGarbage();
+        case 'rotateImage':
+          return true;
+        default:
+          return null;
+      }
+    });
+    final frontRotated =
+        await OcrService.instance.autoOrient('/tmp/front_pair.jpg');
+    expect(frontRotated, 0);
+    final backRotated =
+        await OcrService.instance.autoOrient('/tmp/back_pair.jpg');
+    expect(backRotated, 0);
+    expect(
+        calls.where((c) => c.$1 == 'rotateImage' && c.$2 == 0).length, 2);
   });
 }
