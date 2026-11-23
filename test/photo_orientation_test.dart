@@ -7,21 +7,6 @@ OcrResult result(List<(String, double)> rows) => OcrResult.fromLines([
     ]);
 
 void main() {
-  group('angleForExifOrientation', () {
-    test('EXIF 方向值映射为顺时针角度', () {
-      expect(angleForExifOrientation(1), 0);
-      expect(angleForExifOrientation(6), 90);
-      expect(angleForExifOrientation(3), 180);
-      expect(angleForExifOrientation(8), 270);
-    });
-
-    test('未知值按正向处理', () {
-      expect(angleForExifOrientation(0), 0);
-      expect(angleForExifOrientation(2), 0);
-      expect(angleForExifOrientation(99), 0);
-    });
-  });
-
   group('orientationScore', () {
     test('字符数越多分数越高', () {
       final few = result([('张三', 0.9)]);
@@ -210,6 +195,22 @@ void main() {
       );
     });
 
+    test('90° 最好时仍受 1.25× 限制：只好一点不转', () {
+      // 当前 26 字 × 0.85 = 22.1 分；90° 试认 26 字 × 0.95 = 24.7 分（约 1.12×）→ 不转。
+      expect(
+        decideRotation(
+          current: horizontal('北京市东城区东华门大街1号', 0.85),
+          trials: {
+            90: horizontal('北京市东城区东华门大街1号', 0.95),
+            180: result([('张三', 0.4)]),
+            270: result([('张三', 0.5)]),
+          },
+          nativeAngle: 0,
+        ),
+        0,
+      );
+    });
+
     test('都认不出时不转，保持原图', () {
       expect(
         decideRotation(
@@ -225,115 +226,93 @@ void main() {
       );
     });
 
-    test('EXIF=6 陷阱：原始像素已正向、0° 试认最好时返回 0（只修 EXIF）', () {
-      // 当前（显示方向）是侧的、行是竖的；0° 试认（原始像素）横向认得好。
-      // 返回 0 绝不是“不用转”，调用方必须据此修正 EXIF 并采用 0° 试认结果。
+    test('几何分支：没有横向且达标的试认时返回 0（保持原图）', () {
+      // 当前（原始像素视图）是侧的、行是竖的；三个试认要么没文字、
+      // 要么行也是竖的——筛不出横向且达标的，无法确定方向，保持原图。
       expect(
         decideRotation(
           current: vertical('北京市东城区东华门大街1号', 0.9),
           trials: {
-            0: horizontal('北京市东城区东华门大街1号', 0.92),
-            180: result([('张三', 0.4)]),
-            270: result([('张三', 0.5)]),
-          },
-          nativeAngle: 90,
-        ),
-        0,
-      );
-    });
-
-    test('EXIF=8 陷阱：0° 试认最好时返回 0', () {
-      expect(
-        decideRotation(
-          current: vertical('北京市东城区东华门大街1号', 0.9),
-          trials: {
-            0: horizontal('北京市东城区东华门大街1号', 0.92),
             90: result([('张三', 0.4)]),
-            180: result([('张三', 0.5)]),
-          },
-          nativeAngle: 270,
-        ),
-        0,
-      );
-    });
-
-    test('0° 最好时不受 1.25× 限制：只好一点也修正 EXIF', () {
-      // 当前 26 字 × 0.85 = 22.1 分；0° 试认 26 字 × 0.95 = 24.7 分（约 1.12×）。
-      // 没有豁免会被 1.25× 门槛拦住、返回 nativeAngle。
-      expect(
-        decideRotation(
-          current: horizontal('北京市东城区东华门大街1号', 0.85),
-          trials: {
-            0: horizontal('北京市东城区东华门大街1号', 0.95),
-            180: result([('张三', 0.4)]),
+            180: vertical('北京市东城区东华门大街1号', 0.5),
             270: result([('张三', 0.5)]),
           },
-          nativeAngle: 90,
+          nativeAngle: 0,
         ),
         0,
       );
     });
 
-    test('90° 最好时仍受 1.25× 限制：只好一点不转', () {
-      // 当前 26 字 × 0.85 = 22.1 分；90° 试认 26 字 × 0.95 = 24.7 分（约 1.12×）→ 不转。
+    test('几何分支（Fix D\'）：侧置试认分数更高但不达标时，仍选横向达标的试认', () {
+      // 当前是侧的；90° 试认（侧置）45 字 × 0.55 = 24.8 分，
+      // 分数高于横向的 180° 试认（26 字 × 0.9 = 23.4 分），
+      // 但置信度 0.55 没过 0.6。旧代码先按分数挑 90°、再因不达标
+      // 返回 nativeAngle；Fix D' 先筛横向再按分数，返回 180°。
       expect(
         decideRotation(
-          current: horizontal('北京市东城区东华门大街1号', 0.85),
+          current: vertical('北京市东城区东华门大街1号', 0.9),
           trials: {
-            0: result([('张三', 0.5)]),
-            90: horizontal('北京市东城区东华门大街1号', 0.95),
-            180: result([('张三', 0.4)]),
-          },
-          nativeAngle: 270,
-        ),
-        270,
-      );
-    });
-
-    test('短路删除的直接测试：当前看着正向、0° 试认明显更好时返回 0 而不是 nativeAngle', () {
-      // 当前 26 字 × 0.7 = 18.2 分；0° 试认 26 字 × 0.95 = 24.7 分（约 1.36×）。
-      // 若 looksUpright 短路还在，会直接返回 nativeAngle=270。
-      expect(
-        decideRotation(
-          current: horizontal('北京市东城区东华门大街1号', 0.7),
-          trials: {
-            0: horizontal('北京市东城区东华门大街1号', 0.95),
-            90: result([('张三', 0.5)]),
-            180: result([('张三', 0.4)]),
-          },
-          nativeAngle: 270,
-        ),
-        0,
-      );
-    });
-
-    test('当前已是最好方向时返回 nativeAngle（不是 0）', () {
-      expect(
-        decideRotation(
-          current: horizontal('北京市东城区东华门大街1号', 0.9),
-          trials: {
-            0: result([('张三', 0.5)]),
-            180: result([('张三', 0.4)]),
+            90: vertical(
+              '侧置文字内容填充行侧置文字内容填充行侧置文字内容填充行侧置文字内容填充行侧置',
+              0.55,
+            ),
+            180: horizontal('北京市东城区东华门大街1号', 0.9),
             270: result([('张三', 0.5)]),
           },
-          nativeAngle: 90,
+          nativeAngle: 0,
         ),
-        90,
+        180,
       );
     });
 
-    test('各方向都认不出时返回 nativeAngle，保持当前方向', () {
+    test('几何分支：最佳试认横向但置信度略低（0.55）时也转过去', () {
+      // 当前是侧的（行竖的），几何已证明当前是错的；
+      // 最佳试认行横向、字符数够，置信度 0.55 略低于 0.6 门槛——
+      // Fix D'：仍采纳该试认方向，而不是“保持原图”这个错答案。
+      // 26 字 × 0.55 = 14.3 分。
       expect(
         decideRotation(
-          current: const OcrResult(status: OcrStatus.empty),
+          current: vertical('北京市东城区东华门大街1号', 0.9),
           trials: {
-            0: const OcrResult(status: OcrStatus.empty),
+            90: result([('张三', 0.4)]),
+            180: horizontal('北京市东城区东华门大街1号', 0.55),
+            270: result([('张三', 0.5)]),
+          },
+          nativeAngle: 0,
+        ),
+        180,
+      );
+    });
+
+    test('几何分支：最佳试认横向但置信度只有 0.4 时不转', () {
+      // 置信度 0.4 低于 Fix D' 的 0.5 下限：横向也不能采纳，
+      // 仍返回 nativeAngle，避免噪声导致误转。
+      expect(
+        decideRotation(
+          current: vertical('北京市东城区东华门大街1号', 0.9),
+          trials: {
+            90: result([('张三', 0.4)]),
+            180: horizontal('北京市东城区东华门大街1号', 0.4),
+            270: result([('张三', 0.5)]),
+          },
+          nativeAngle: 0,
+        ),
+        0,
+      );
+    });
+
+    test('几何分支：各方向都认不出时返回 0，保持原图', () {
+      expect(
+        decideRotation(
+          current: vertical('北京市东城区东华门大街1号', 0.9),
+          trials: {
+            90: const OcrResult(status: OcrStatus.empty),
             180: const OcrResult(status: OcrStatus.empty),
             270: const OcrResult(status: OcrStatus.empty),
           },
-          nativeAngle: 90,
+          nativeAngle: 0,
         ),
-        90,
+        0,
       );
     });
   });

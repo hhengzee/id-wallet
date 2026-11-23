@@ -2,30 +2,23 @@ import 'ocr_models.dart';
 
 /// 照片文字方向判断（纯函数，可单元测试）。
 ///
-/// 思路：先用系统自带的方向（EXIF）认一次，再对其余三个方向各试认
-/// 一次，取识别效果（字符数 × 平均置信度）最好的方向；都认不好时
-/// 保持原图。方向判断本身不依赖 EXIF（很多截图/转发图的方向信息
-/// 不可靠），只拿 EXIF 当第一候选的起点。
+/// 架构（Fix G）：识别一律看原始像素，EXIF 只作为待修正的显示标签、
+/// 不参与识别决策。
+/// - “当前方向”就是原始像素视图（角度 0°）：首认就是 0° 视图；
+/// - 试认是原始像素顺时针转 {90°, 180°, 270°}（不再试 0°，首认已是）；
+/// - 原始像素已正向 → 返回 0，调用方只修正 EXIF（像素不动）；
+/// - 原始像素侧置/倒置 → 返回把它转正的角度；
+/// - 无法确定时返回 nativeAngle（调用方传入，恒为 0），表示保持原图。
+/// 方向判断本身不依赖 EXIF（很多截图/转发图的方向信息不可靠）。
 ///
 /// 注意：不要设“当前看着正向就直接用”的短路。正面照片首认分数够
 /// 高、行看着够横时，短路会跳过试认比较，侧置的首认结果直接被采用，
 /// 照片永远不转——1.0.11 的正面就是这么漏掉的。
-
-/// EXIF 方向值（CGImagePropertyOrientation）→ 顺时针旋转角。
-/// 1 = 正向（0°），6 = 顺时针 90°，3 = 180°，8 = 逆时针 90°；
-/// 其他值一律按正向处理。
-int angleForExifOrientation(int exif) {
-  switch (exif) {
-    case 6:
-      return 90;
-    case 3:
-      return 180;
-    case 8:
-      return 270;
-    default:
-      return 0;
-  }
-}
+///
+/// 注意：不要留一半旧语义。v5–v10 的旧架构里“当前”是 EXIF 修正后
+/// 的显示视图、试认含 0°、nativeAngle 由 EXIF 换算；Fix G 之后
+/// 这些全都变了：当前 = 原始像素视图，nativeAngle 恒为 0，
+/// 0° 不再是试认方向（它是首认本身）。
 
 /// 一次识别结果的字符数（去空白后）。
 int orientationCharCount(OcrResult result) {
@@ -88,49 +81,50 @@ bool looksUpright(OcrResult result) {
   return horizontal;
 }
 
-/// 根据各方向试认结果决出获胜方向，返回该方向的顺时针角度。
-/// - [current]：当前方向（EXIF 修正后）的识别结果；
-/// - [trials]：其余方向的识别结果（键为顺时针角度）；
-/// - [nativeAngle]：当前方向对应的角度键。
-/// 返回值等于 [nativeAngle] 表示当前方向已是最好、不转；
-/// 返回 0 表示原始像素已是正向、只需修正 EXIF（像素不动）——
-/// 这正是 v5 引入的“EXIF / 0° 陷阱”：0° 试认最好时绝不能当成
-/// “不用转”，否则既不修 EXIF、也不留试认的好结果，照片永远侧着；
+/// 根据各方向试认结果决出获胜方向，返回应把原始像素顺时针转多少度。
+/// - [current]：当前方向（原始像素视图，角度 0°）的识别结果；
+/// - [trials]：其余方向的识别结果（键为顺时针角度，{90, 180, 270}）；
+/// - [nativeAngle]：当前方向对应的角度键（Fix G：恒为 0，
+///   即原始像素视图本身；返回它表示“保持文件原样”）。
+/// 返回 0 表示原始像素已是正向，调用方只需修正 EXIF（像素不动）；
 /// 其他值表示应把图片转到该方向。
-/// 规则：不再设“当前看着正向就直接返回”的短路（正面照片首认分数
-/// 够高、行看着够横时，短路会跳过试认比较，1.0.11 的正面就是这么
-/// 漏掉的）；一律按分数决胜：
-/// - 当前方向本身已是错的（行是竖的）：直接在试认里挑认得最好的；
-/// - 其余情况：取分数最高的方向；0° 只需修正 EXIF 标签、像素不动，
-///   成本为零，所以 0° 豁免 1.25× 门槛（只要确实更好、且行横向就修）；
-///   90°/180°/270° 仍要求分数明显高于当前（> 1.25 倍），避免噪声
-///   导致无谓旋转。
+/// 规则：不再设“当前看着正向就直接返回”的短路；一律按几何/分数决胜：
+/// - 当前视图已证明是横置的（行是竖的）：先筛出行横向的试认，
+///   再在其中按分数取最优（Fix D'）；最优的达标（或置信度放宽到
+///   0.5）就返回它；没有横向且达标的试认才返回 nativeAngle；
+/// - 其余情况：取分数最高的方向；获胜试认须够好、且分数明显高于
+///   当前（> 1.25 倍），否则返回 nativeAngle。
 int decideRotation({
   required OcrResult current,
   required Map<int, OcrResult> trials,
   required int nativeAngle,
 }) {
-  // 几何已证明当前是横置的（行是竖的）：当前方向本身就是错的，
-  // 直接在试认里挑认得最好的方向，不用跟当前比分数。
+  // 几何分支：当前（原始像素）视图行是竖的，已证明是错的。
   if (linesLookHorizontal(current) == false) {
-    var bestAngle = 0;
-    var bestScore = -1.0;
-    for (final entry in trials.entries) {
-      final score = orientationScore(entry.value);
-      if (score > bestScore) {
-        bestScore = score;
-        bestAngle = entry.key;
+    // Fix D'：先筛出行横向的试认，再在其中按分数取最优。
+    // 旧代码先按分数挑一个最好的再检查是否达标：侧置试认分数更高
+    // 但置信度没过 0.6 时，分支直接返回 nativeAngle，哪怕横向的
+    // 试认本身是达标的——1.0.12 的正面就是这么漏掉的。
+    final horizontal = trials.entries
+        .where((e) => linesLookHorizontal(e.value) == true)
+        .toList()
+      ..sort((a, b) => orientationScore(b.value)
+          .compareTo(orientationScore(a.value)));
+    for (final entry in horizontal) {
+      final candidate = entry.value;
+      if (isGoodEnoughOrientation(candidate)) return entry.key;
+      // 放宽：字符数够、置信度在 0.5–0.6 之间也采纳（Fix D）。
+      if (orientationCharCount(candidate) >= 8 &&
+          orientationAvgConfidence(candidate) >= 0.5) {
+        return entry.key;
       }
     }
-    final best = trials[bestAngle];
-    if (best != null && isGoodEnoughOrientation(best)) return bestAngle;
     return nativeAngle;
   }
-  // 其余情况（分数不够，或倒置——几何上和正向一样，只能看分数）：
-  // 取分数最高的方向；0° 只需修正 EXIF 标签、像素不动，成本为零，
-  // 所以 0° 豁免 1.25× 门槛（只要确实更好、且行横向就修）；
-  // 90°/180°/270° 仍要求分数明显高于当前（> 1.25 倍），避免噪声
-  // 导致无谓旋转。
+  // 其余情况（当前视图行横向、或无几何信息）：取分数最高的方向；
+  // 获胜试认须够好、且分数明显高于当前（> 1.25 倍），避免噪声
+  // 导致无谓旋转。0° 不再是试认方向（首认本身就是 0° 视图），
+  // 旧的“0° 豁免 1.25×”随之取消。
   var bestAngle = nativeAngle;
   var bestScore = orientationScore(current);
   for (final entry in trials.entries) {
@@ -143,15 +137,6 @@ int decideRotation({
   if (bestAngle == nativeAngle) return nativeAngle;
   final best = trials[bestAngle];
   if (best == null || !isGoodEnoughOrientation(best)) return nativeAngle;
-  if (bestAngle == 0) {
-    // 0° 豁免 1.25× 门槛：只要确实更好（严格大于）、且行横向，
-    // 就修正 EXIF。
-    if (bestScore > orientationScore(current) &&
-        linesLookHorizontal(best) == true) {
-      return 0;
-    }
-    return nativeAngle;
-  }
   if (bestScore <= orientationScore(current) * 1.25) return nativeAngle;
   return bestAngle;
 }

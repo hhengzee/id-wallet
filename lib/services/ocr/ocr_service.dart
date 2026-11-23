@@ -101,6 +101,31 @@ class OcrService {
     }
   }
 
+  /// 最近一次 [rotateImageBy] 失败的原因（供 autoOrient 写调试行，
+  /// 区分“Swift 没转成”和“转了但宽高没变、即旋转烘焙未生效”）：
+  /// 'swift' 或 'dimensionMismatch'；成功时为 null。
+  String? _lastRotateFailure;
+
+  /// 文件的像素尺寸（原始像素宽高，不含 EXIF 方向）。
+  ///
+  /// 设备探针用：[rotateImageBy] 在旋转后重读，断言 90°/270° 宽高
+  /// 互换、180° 不变。读不到时返回 null（此时跳过后验、不阻塞旋转）。
+  /// 注意：旋转路径只由设备探针覆盖，mock 通道的 Dart 单元测试
+  /// 测不到 Swift 这一层。
+  Future<({int width, int height})?> imageSize(String imagePath) async {
+    if (!isSupported) return null;
+    try {
+      final raw = await _channel.invokeMethod<List<dynamic>>(
+        'imageSize',
+        {'path': imagePath},
+      );
+      if (raw == null || raw.length < 2) return null;
+      return (width: raw[0] as int, height: raw[1] as int);
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// 把图片按指定角度（顺时针 0/90/180/270）旋转（就地重写），
   /// 返回是否成功；同时清除该路径的识别缓存（旋转后旧的识别结果失效）。
   /// 角度为 0 时只把 EXIF 方向重写为正向、像素不动（纠正错误的方向
@@ -110,13 +135,45 @@ class OcrService {
   Future<bool> rotateImageBy(String imagePath, int degrees) async {
     if (!isSupported) return false;
     _recognizedCache.remove(imagePath);
+    _lastRotateFailure = null;
+    // Fix E：旋转后验（设备探针）。先读旋转前的文件像素尺寸，
+    // 成功后重读：90°/270° 宽高必须互换，180° 必须不变。
+    // 读不到尺寸时跳过后验（不阻塞旋转）；宽高不符即视为失败——
+    // 绝不让 Swift 的空操作看起来像成功。OcrFlow 的 180° 重试
+    // 也走这里，自动继承此修复。
+    ({int width, int height})? before;
+    if (degrees != 0) {
+      before = await imageSize(imagePath);
+    }
     try {
       final ok = await _channel.invokeMethod<bool>(
         'rotateImage',
         {'path': imagePath, 'degrees': degrees},
       );
-      return ok ?? false;
+      if (ok != true) {
+        _lastRotateFailure = 'swift';
+        return false;
+      }
+      if (degrees != 0 && before != null) {
+        final after = await imageSize(imagePath);
+        if (after != null) {
+          final expected = (degrees == 90 || degrees == 270)
+              ? (width: before.height, height: before.width)
+              : (width: before.width, height: before.height);
+          if (after != expected) {
+            _lastRotateFailure = 'dimensionMismatch';
+            debugPrint(
+              '[rotateImage] $degrees° 旋转未生效：旋转后宽高 '
+              '${after.width}×${after.height}，期望 '
+              '${expected.width}×${expected.height}',
+            );
+            return false;
+          }
+        }
+      }
+      return true;
     } catch (_) {
+      _lastRotateFailure = 'swift';
       return false;
     }
   }
@@ -125,10 +182,17 @@ class OcrService {
   /// 在照片存入沙盒后、OCR 之前调用；返回像素实际旋转的角度
   /// （0 表示像素未动；只修正 EXIF 时也返回 0）。
   ///
-  /// - 先按文件自带方向（EXIF）认一次，再对其余三个方向各试认一次，
-  ///   按 [decideRotation] 取最好的方向；
-  /// - 都认不好（无文字或无法确定方向）时保持原图不动；
-  /// - 方向判断或旋转失败时保持原图、不抛错，不阻塞照片添加。
+  /// 架构（Fix G）：识别一律看原始像素。
+  /// - 首认就是原始像素视图（0°）：Fix G 后 Swift `recognize` 不再
+  ///   传 EXIF 方向，Vision 看到的是原始像素；原始像素正向的照片，
+  ///   首认直接就是横向高分（1.0.0 的行为）；
+  /// - 试认只跑 {90°, 180°, 270°}（原始像素顺时针旋转），0° 不试——
+  ///   首认本身就是 0° 视图；
+  /// - EXIF 只作为待修正的显示标签写进调试行，不再参与识别决策；
+  /// - 原始像素已正向 → bestAngle==0 → 只修正 EXIF（像素不动），
+  ///   并缓存首认结果做解析；EXIF 已是 1 时跳过修正、不重写文件；
+  /// - 原始像素侧置/倒置 → 按 [decideRotation] 的获胜方向转像素；
+  /// - 无法确定方向时保持原图、不抛错，不阻塞照片添加。
   ///
   /// 注意：这里不再设“看起来已正向就直接用”的快路径。正面照片
   /// 首认分数够高、行看着够横时，快路径会直接返回 0、跳过试认，
@@ -136,39 +200,50 @@ class OcrService {
   /// 就是这么漏掉的。现在每次都跑完试认再定，成本是多几次识别，
   /// 但方向一定对。只按分数判断也会漏转（见 [looksUpright]）。
   ///
-  /// 更隐蔽的是“EXIF / 0° 陷阱”（v5 引入）：原始像素本身已是正向，
-  /// 只是 EXIF 方向标签错了（横着拍的照片 EXIF=6，显示出来是竖的、
-  /// 卡是侧的），0° 试认最好。0 绝不能当成“不用转”——必须把 EXIF
-  /// 修正为正向（像素不动），并用 0° 试认的好结果做解析；缓存侧置
-  /// 的首认结果会让后续解析继续用错的结果。
+  /// 旧架构的“EXIF / 0° 陷阱”（v5 引入）在新架构下已不存在：
+  /// 过去首认看的是显示图（侧置），0° 试认（原始像素）最好时
+  /// 容易被当成“不用转”；现在首认本身就是原始像素视图，正向
+  /// 的原始像素首认即横向高分，分数分支直接返回 0 修正 EXIF。
   Future<int> autoOrient(String imagePath) async {
     if (!isSupported) return 0;
     try {
+      // EXIF 只进调试行（说明显示为什么是侧的），不参与识别决策。
       final exif = await _channel.invokeMethod<int>(
             'imageOrientation',
             {'path': imagePath},
           ) ??
           1;
-      final nativeAngle = angleForExifOrientation(exif);
+      // Fix G：'当前方向'重定义为原始像素视图，角度恒为 0。
+      // decideRotation 返回它表示“保持文件原样”。
+      const nativeAngle = 0;
+      // 首认 = 原始像素视图（Fix G：Swift 不再传 EXIF 方向）。
       final first = await recognize(imagePath);
       debugPrint(
-        '[autoOrient] $imagePath exif=$exif nativeAngle=$nativeAngle '
+        '[autoOrient] $imagePath exif=$exif '
         'firstScore=${orientationScore(first).toStringAsFixed(1)} '
         'horizontal=${linesLookHorizontal(first)}',
       );
-      // 方向决策调试摘要（Fix 4）：记到 _orientationDebug，供编辑页
-      // 以一行调试小字展示，方便用户把方向判断结果随反馈发回来。
+      // 方向决策调试摘要（Fix C'）：记到 _orientationDebug，
+      // 供编辑页以一行调试小字展示，方便用户把方向判断结果随反馈
+      // 发回来。包含每路试认的分数与横向标志、走的分支（几何/分数）、
+      // 以及不转时的原因——“试认均未达标”与“当前已最好”必须区分，
+      // 不能再只写一个含糊的 best=当前方向。
+      final trialDetails = <String>[];
       void recordDebug(String outcome) {
         _orientationDebug[imagePath] =
-            '方向调试 EXIF=$exif native=${nativeAngle}° '
-            '首认${orientationScore(first).toStringAsFixed(1)}分 '
-            '横向=${linesLookHorizontal(first)} $outcome';
+            '方向调试 EXIF=$exif 原始像素首认'
+            '${orientationScore(first).toStringAsFixed(1)}分 '
+            '横向=${linesLookHorizontal(first)} '
+            '试认 ${trialDetails.join(' / ')} $outcome';
       }
       final trials = <int, OcrResult>{};
-      for (final angle in [0, 90, 180, 270]) {
-        if (angle == nativeAngle) continue;
+      for (final angle in [90, 180, 270]) {
         trials[angle] = await _recognizeWithOrientation(imagePath, angle);
         final trial = trials[angle]!;
+        trialDetails.add(
+          '$angle°=${orientationScore(trial).toStringAsFixed(1)}分 '
+          '横向=${linesLookHorizontal(trial)}',
+        );
         debugPrint(
           '[autoOrient] trial $angle° score='
           '${orientationScore(trial).toStringAsFixed(1)} '
@@ -181,33 +256,49 @@ class OcrService {
         nativeAngle: nativeAngle,
       );
       debugPrint(
-        '[autoOrient] decideRotation bestAngle=$bestAngle '
-        'nativeAngle=$nativeAngle',
+        '[autoOrient] decideRotation bestAngle=$bestAngle',
       );
-      if (bestAngle == nativeAngle) {
-        debugPrint('[autoOrient] 当前方向已最好，保持原图');
-        recordDebug('best=${nativeAngle}°（当前方向）不转');
-        // 无法确定方向：保持原图，缓存第一次的结果供随后识别用。
-        _cacheResult(imagePath, first);
-        return 0;
-      }
+      // 几何分支（原始像素视图行是竖的）还是分数分支（其余情况），
+      // 与 decideRotation 内部的分支条件一致；bestAngle==0 时的
+      // 含义据此区分：几何分支里 0 = 无法确定（保持原图），
+      // 分数分支里 0 = 原始像素已正向（修正 EXIF）。
+      final branch =
+          linesLookHorizontal(first) == false ? '几何分支' : '分数分支';
       if (bestAngle == 0) {
-        // EXIF / 0° 陷阱：0° 试认最好，说明原始像素已是正向，只是
-        // EXIF 方向标签错了。绝不能当成“不用转”——必须把 EXIF 修正
-        // 为正向（像素不动），并用 0° 试认的好结果做解析；缓存侧置
-        // 的首认结果会让后续解析继续用错的结果。
-        debugPrint('[autoOrient] EXIF 陷阱：0° 试认最好，修正 EXIF 为正向');
-        final normalized = await rotateImageBy(imagePath, 0);
-        if (!normalized) {
-          debugPrint('[autoOrient] EXIF 修正失败，保留首认结果');
-          // Fix 5：修正失败不再静默——调试信息里明确标注失败。
-          recordDebug('best=0° 但 EXIF 修正失败，保持原图');
+        if (branch == '几何分支') {
+          // 无法确定方向：原始像素视图是侧的，且没有横向且达标的
+          // 试认。保持原图，缓存首认结果供随后识别用。
+          debugPrint('[autoOrient] 试认均未达标，保持原图');
+          recordDebug('[$branch] best=当前方向（未转：试认均未达标）');
           _cacheResult(imagePath, first);
           return 0;
         }
-        _cacheResult(imagePath, trials[0]!);
-        recordDebug('best=0° 已修正 EXIF（像素不动），用 0° 试认结果');
-        debugPrint('[autoOrient] EXIF 已修正，采用 0° 试认结果');
+        // 分数分支：原始像素视图已是最好。首认不够好时无法确认
+        // 原始像素正向（例如无文字的照片），保持原图、不乱修 EXIF。
+        if (!looksUpright(first)) {
+          debugPrint('[autoOrient] 首认不够好，无法确认方向，保持原图');
+          recordDebug('[$branch] best=0° 但首认不够好，无法确认方向，保持原图');
+          _cacheResult(imagePath, first);
+          return 0;
+        }
+        // 原始像素已正向，只修正 EXIF（像素不动），缓存首认结果
+        // 做解析；EXIF 已是 1 时跳过修正、不重写文件。
+        debugPrint('[autoOrient] 原始像素已正向，修正 EXIF 为正向');
+        if (exif == 1) {
+          _cacheResult(imagePath, first);
+          recordDebug('[$branch] best=0° 原始像素已正向，EXIF 已是正向');
+          return 0;
+        }
+        final normalized = await rotateImageBy(imagePath, 0);
+        if (!normalized) {
+          debugPrint('[autoOrient] EXIF 修正失败，保留首认结果');
+          recordDebug('[$branch] best=0° 但 EXIF 修正失败，保持原图');
+          _cacheResult(imagePath, first);
+          return 0;
+        }
+        _cacheResult(imagePath, first);
+        recordDebug('[$branch] best=0° 已修正 EXIF（像素不动），用原始像素识别结果');
+        debugPrint('[autoOrient] EXIF 已修正，采用原始像素识别结果');
         return 0;
       }
       // 按最好方向把图片转正。
@@ -216,17 +307,23 @@ class OcrService {
         '[autoOrient] bestAngle=$bestAngle rotateOk=$rotated',
       );
       if (!rotated) {
-        // Fix 5：旋转失败不再静默——调试信息里明确标注失败。
+        // 旋转失败不再静默——调试信息里明确标注失败。
         // 不自动重试：90°/180°/270° 的旋转不是幂等的，万一第一次
         // 其实已转成功只是回执丢了，重试会转过头。
-        recordDebug('best=$bestAngle° 转失败，保持原图');
+        // Fix E'：宽高未互换（旋转烘焙未生效）与 Swift 返回失败
+        // 是两种失败，调试行里分开写。
+        recordDebug(
+          _lastRotateFailure == 'dimensionMismatch'
+              ? '[$branch] best=$bestAngle° 旋转未生效（宽高未互换），保持原图'
+              : '[$branch] best=$bestAngle° 转失败，保持原图',
+        );
         _cacheResult(imagePath, first);
         return 0;
       }
       // 旋转后重新识别一次：新图上的行包围盒坐标才是对的。
       final fresh = await recognize(imagePath);
       _cacheResult(imagePath, fresh);
-      recordDebug('best=$bestAngle° 已转，重认完成');
+      recordDebug('[$branch] best=$bestAngle° 已转，重认完成');
       return bestAngle;
     } catch (_) {
       // 方向判断本身抛错时也留一条调试记录，避免“无声无息”。

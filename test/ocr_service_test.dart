@@ -78,6 +78,7 @@ void main() {
     int exif = 1,
   }) {
     var rotated = false;
+    var rotatedDegrees = 0;
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(channel, (call) async {
       // 注意：arguments 解码后是 Map<Object?, Object?>，
@@ -87,6 +88,14 @@ void main() {
       switch (call.method) {
         case 'imageOrientation':
           return exif;
+        case 'imageSize':
+          // 模拟真实像素尺寸：旋转前 100×200；90°/270° 旋转后
+          // 宽高互换，0°/180° 不变。供 rotateImageBy 的旋转后验。
+          if (rotated &&
+              (rotatedDegrees == 90 || rotatedDegrees == 270)) {
+            return <int>[200, 100];
+          }
+          return <int>[100, 200];
         case 'recognizeText':
           return rotated && recognizeAfterRotate != null
               ? recognizeAfterRotate()
@@ -96,6 +105,7 @@ void main() {
           return oriented(degrees);
         case 'rotateImage':
           rotated = true;
+          rotatedDegrees = (call.arguments as Map)['degrees'] as int;
           return rotateOk;
         default:
           return null;
@@ -192,33 +202,13 @@ void main() {
     expect(rotateCalledWith(180), isTrue);
   });
 
-  test('EXIF=6 陷阱：原始像素已正向、0° 试认最好 → 只修正 EXIF（rotateImage 0°），并用 0° 试认结果做后续识别', () async {
-    // 首认（显示方向）是侧的：行是竖的；0° 试认（原始像素）横向认得好。
-    mockChannel(
-      exif: 6,
-      recognize: tallVertical,
-      oriented: (degrees) =>
-          degrees == 0 ? goodHorizontal() : poorGarbage(),
-    );
-    final rotated =
-        await OcrService.instance.autoOrient('/tmp/exif_trap6.jpg');
-    expect(rotated, 0);
-    expect(rotateCalledWith(0), isTrue);
-    expect(calls.where((c) => c.$1 == 'rotateImage').length, 1);
-    // 随后识别用的是 0° 试认的好结果（3 行、带证件号行），
-    // 不是侧置的首认结果（2 行、无证件号行）。
-    final fresh =
-        await OcrService.instance.recognize('/tmp/exif_trap6.jpg');
-    expect(fresh.lines.length, 3);
-    expect(fresh.text, contains('公民身份号码'));
-  });
-
-  test('EXIF=8 陷阱：0° 试认最好 → 只修正 EXIF，并用 0° 试认结果', () async {
+  test('EXIF=8：原始像素已正向 → 只修正 EXIF（rotateImage 0°），并用首认结果做后续识别', () async {
+    // Fix G 后首认看原始像素（正向、横向高分），不再看侧置的显示图；
+    // 试认 {90°, 180°, 270°} 都是侧置/倒置、认得差 → 只修正 EXIF。
     mockChannel(
       exif: 8,
-      recognize: tallVertical,
-      oriented: (degrees) =>
-          degrees == 0 ? goodHorizontal() : poorGarbage(),
+      recognize: goodHorizontal,
+      oriented: (_) => poorGarbage(),
     );
     final rotated =
         await OcrService.instance.autoOrient('/tmp/exif_trap8.jpg');
@@ -230,24 +220,11 @@ void main() {
     expect(fresh.text, contains('公民身份号码'));
   });
 
-  test('EXIF=6 但显示已正向：0° 试认更差 → 不修正 EXIF，不调 rotateImage', () async {
-    mockChannel(
-      exif: 6,
-      recognize: goodHorizontal,
-      oriented: (_) => poorGarbage(),
-    );
-    final rotated =
-        await OcrService.instance.autoOrient('/tmp/exif6_upright.jpg');
-    expect(rotated, 0);
-    expect(calls.any((c) => c.$1 == 'rotateImage'), isFalse);
-    final fresh =
-        await OcrService.instance.recognize('/tmp/exif6_upright.jpg');
-    expect(fresh.text, contains('居民身份证'));
-  });
-
-  test('首认看着正向但 EXIF=3：0° 试认明显更好 → 修正 EXIF，不直接返回', () async {
-    // 首认：倒置文字，几何上照样横向、分数过线（看着正向）；
-    // 0° 试认：原始像素正向，分数明显更高（多一行、置信度更高）。
+  test('EXIF=3：原始像素倒置、180° 试认明显更好 → 转 180°', () async {
+    // EXIF=3 的照片：显示 = 原始像素转 180°。原始像素是倒置的，
+    // 首认（原始像素视图）是倒置文字——几何上照样横向、分数过线；
+    // 180° 试认（原始像素转 180° = 正向）分数明显更高（多一行、
+    // 置信度更高）→ 转 180°。
     mockChannel(
       exif: 3,
       recognize: () => [
@@ -255,7 +232,7 @@ void main() {
             line('姓名张三性别男', 0.7),
             line('公民身份号码110101199001011234', 0.7),
           ],
-      oriented: (degrees) => degrees == 0
+      oriented: (degrees) => degrees == 180
           ? [
               line('中华人民共和国居民身份证', 0.95),
               line('姓名张三性别男', 0.95),
@@ -263,56 +240,47 @@ void main() {
               line('住址北京市东城区东华门大街1号', 0.95),
             ]
           : poorGarbage(),
+      recognizeAfterRotate: () => [
+            line('中华人民共和国居民身份证', 0.95),
+            line('姓名张三性别男', 0.95),
+            line('公民身份号码110101199001011234', 0.95),
+            line('住址北京市东城区东华门大街1号', 0.95),
+          ],
     );
     final rotated =
         await OcrService.instance.autoOrient('/tmp/upside_down_exif3.jpg');
-    expect(rotated, 0);
-    expect(rotateCalledWith(0), isTrue);
+    expect(rotated, 180);
+    expect(rotateCalledWith(180), isTrue);
     final fresh =
         await OcrService.instance.recognize('/tmp/upside_down_exif3.jpg');
     expect(fresh.text, contains('住址'));
   });
 
   test('EXIF 修正失败时保留首认结果、不抛错，返回 0', () async {
+    // 原始像素已正向（首认横向高分），EXIF=6 待修正；rotateImage(0)
+    // 返回失败 → 保留首认结果。
     mockChannel(
       exif: 6,
-      recognize: tallVertical,
-      oriented: (degrees) =>
-          degrees == 0 ? goodHorizontal() : poorGarbage(),
+      recognize: goodHorizontal,
+      oriented: (_) => poorGarbage(),
       rotateOk: false,
     );
     final rotated =
         await OcrService.instance.autoOrient('/tmp/exif_trap_fail.jpg');
     expect(rotated, 0);
     expect(rotateCalledWith(0), isTrue);
-    // 修正失败：随后识别退回首认结果（2 行）。
+    // 修正失败：随后识别退回首认结果（3 行、带证件号行）。
     final fresh =
         await OcrService.instance.recognize('/tmp/exif_trap_fail.jpg');
-    expect(fresh.lines.length, 2);
-  });
-
-  test('正面情况：EXIF=6、首认高分横行、0° 试认只好约 1.1× → 仍修正 EXIF（0° 豁免 1.25× 门槛）', () async {
-    // 首认 42 字 × 0.85 = 35.7 分；0° 试认 42 字 × 0.95 = 39.9 分（约 1.12×）。
-    // 没有 0° 豁免会被 1.25× 门槛拦住；没有 Fix 1 的快路径删除，
-    // 首认看着正向会直接返回、连试认都不跑。
-    mockChannel(
-      exif: 6,
-      recognize: () => goodHorizontalAt(0.85),
-      oriented: (degrees) =>
-          degrees == 0 ? goodHorizontalAt(0.95) : poorGarbage(),
-    );
-    final rotated =
-        await OcrService.instance.autoOrient('/tmp/front_case.jpg');
-    expect(rotated, 0);
-    expect(calls.where((c) => c.$1 == 'rotateImage').length, 1);
-    expect(rotateCalledWith(0), isTrue);
-    final fresh =
-        await OcrService.instance.recognize('/tmp/front_case.jpg');
     expect(fresh.lines.length, 3);
     expect(fresh.text, contains('公民身份号码'));
   });
 
-  test('EXIF=1 洞：首认高分横行、90° 试认明显更好 → 转 90°', () async {
+  test('分数分支：某试认明显更好 → 转过去（决策逻辑用例）', () async {
+    // 首认（原始像素视图）横向认得好；90° 试认分数明显更高
+    // （多一行、置信度更高）且够好 → 转 90°。
+    // 注：这是分数分支的决策逻辑用例；真实照片里原始像素正向时
+    // 旋转后的试认不会比首认更好。
     mockChannel(
       exif: 1,
       recognize: () => goodHorizontalAt(0.85),
@@ -332,26 +300,8 @@ void main() {
     expect(rotateCalledWith(90), isTrue);
   });
 
-  test('EXIF=8 对称：首认高分横行、0° 试认只好约 1.1× → 仍修正 EXIF', () async {
-    mockChannel(
-      exif: 8,
-      recognize: () => goodHorizontalAt(0.85),
-      oriented: (degrees) =>
-          degrees == 0 ? goodHorizontalAt(0.95) : poorGarbage(),
-    );
-    final rotated =
-        await OcrService.instance.autoOrient('/tmp/front_case8.jpg');
-    expect(rotated, 0);
-    expect(calls.where((c) => c.$1 == 'rotateImage').length, 1);
-    expect(rotateCalledWith(0), isTrue);
-    final fresh =
-        await OcrService.instance.recognize('/tmp/front_case8.jpg');
-    expect(fresh.lines.length, 3);
-    expect(fresh.text, contains('公民身份号码'));
-  });
-
-  test('一正一侧对照：正面（首认高分横行）与反面（首认侧置）都触发 EXIF 修正', () async {
-    // 正反两面同一次添加：正面首认看着正向、反面首认侧置；1.0.11 只修了反面。
+  test('一正一侧对照：正面（原始像素正向）只修正 EXIF，反面（原始像素侧置）转 90°', () async {
+    // 正反两面同一次添加：正面原始像素已正向、反面原始像素侧置。
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(channel, (call) async {
       final args = call.arguments as Map?;
@@ -365,7 +315,9 @@ void main() {
           return isFront ? goodHorizontalAt(0.85) : tallVertical();
         case 'recognizeTextWithOrientation':
           final degrees = (call.arguments as Map)['degrees'] as int;
-          return degrees == 0 ? goodHorizontal() : poorGarbage();
+          // 正面：各方向试认都差（原始像素已正向）；反面：90° 试认正向。
+          if (!isFront && degrees == 90) return goodHorizontal();
+          return poorGarbage();
         case 'rotateImage':
           return true;
         default:
@@ -377,8 +329,66 @@ void main() {
     expect(frontRotated, 0);
     final backRotated =
         await OcrService.instance.autoOrient('/tmp/back_pair.jpg');
-    expect(backRotated, 0);
+    expect(backRotated, 90);
     expect(
-        calls.where((c) => c.$1 == 'rotateImage' && c.$2 == 0).length, 2);
+        calls.where((c) => c.$1 == 'rotateImage' && c.$2 == 0).length, 1);
+    expect(
+        calls.where((c) => c.$1 == 'rotateImage' && c.$2 == 90).length, 1);
+  });
+
+  test('侧置试认抢第一：侧置试认分数高于当前但置信度不达标 → 仍返回 0°（不转）', () async {
+    // 首认（原始像素视图）横向认得好（42 字 × 0.7 = 29.4 分）；
+    // 90° 试认是侧置文字：72 字 × 0.55 = 39.6 分，分数高于首认
+    // 且超过 1.25×（36.8 分），但平均置信度 0.55 没过 0.6 →
+    // 不采纳，仍返回 0°。
+    mockChannel(
+      exif: 1,
+      recognize: () => goodHorizontalAt(0.7),
+      oriented: (degrees) => degrees == 90
+          ? List.generate(
+              8,
+              (_) => line('侧置文字内容填充行', 0.55,
+                  width: 0.06, height: 0.4),
+            )
+          : poorGarbage(),
+    );
+    final rotated =
+        await OcrService.instance.autoOrient('/tmp/sideways_steals.jpg');
+    expect(rotated, 0);
+    expect(calls.any((c) => c.$1 == 'rotateImage'), isFalse);
+  });
+
+  test('正面用例（1.0.12 真机，修正后）：EXIF=6、原始像素已正向 → 首认即正向，只修正 EXIF', () async {
+    // 1.0.12 真机调试行：正面 EXIF=6，首认 35.9 分横向=false，
+    // best=90°（当前方向）不转。修正后的诊断：正面原始像素是正的，
+    // 错的只是 EXIF=6 标签——和反面一样，只修正 EXIF 即可。
+    // Fix G 后首认看原始像素（正向、横向高分），不再看侧置的显示图；
+    // 试认 {90°, 180°, 270°} 都是侧置/倒置、认得差。
+    // 注意：上一轮按“原始像素上下颠倒、只能 180°”写的用例是错的，
+    // 已按主代理实测（逆时针转 90° 即正）重写为 0°。
+    mockChannel(
+      exif: 6,
+      recognize: goodHorizontal,
+      oriented: (_) => poorGarbage(),
+    );
+    final rotated =
+        await OcrService.instance.autoOrient('/tmp/front_1_0_12.jpg');
+    expect(rotated, 0);
+    expect(calls.where((c) => c.$1 == 'rotateImage').length, 1);
+    expect(rotateCalledWith(0), isTrue);
+    // 随后识别用的是首认（原始像素视图）的好结果（3 行、带证件号行）。
+    final fresh =
+        await OcrService.instance.recognize('/tmp/front_1_0_12.jpg');
+    expect(fresh.lines.length, 3);
+    expect(fresh.text, contains('公民身份号码'));
+    // 调试行含 best=0°（且不再是误导的 best=90° 当前方向），
+    // 含各路试认分数、走的分支是分数分支。
+    final debug =
+        OcrService.instance.orientationDebug('/tmp/front_1_0_12.jpg');
+    expect(debug, contains('best=0°'));
+    expect(debug, isNot(contains('best=90°')));
+    expect(debug, contains('分数分支'));
+    expect(debug, contains('180°='));
+    expect(debug, contains('原始像素首认'));
   });
 }

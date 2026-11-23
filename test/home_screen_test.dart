@@ -143,11 +143,9 @@ void main() {
     // 成员胶囊与类型胶囊不重叠。
     expect(memberTopRight.dx, lessThan(typeTopLeft.dx));
 
-    // 真正“悬浮”：三个按钮的下沿都低于第一张卡片的上沿（压在卡片
-    // 上），而不是和卡片之间留着空隙自己成行；压住约三分之一个
-    // 按钮高（按钮 56 高，下沿 y 64，卡顶 y 44，压住 20px）。
-    // 注意别压太多：卡内标题从卡顶 18px 起、字形顶在 22px 左右，
-    // 压 28px 会把名字/类型字样的上沿盖掉（渲染截图上已验证）。
+    // 静止时第一张卡不被按钮压住：卡顶落在三个按钮下沿的下方、
+    // 留约 8px 空隙（按钮 56 高，下沿 y 64，卡顶 y 72），打开
+    // 首页不再重叠；按钮保持固定悬浮，滚动时卡片从按钮后经过。
     final cardCount = tester.widgetList(find.byType(WalletCard)).length;
     expect(cardCount, greaterThan(0)); // 种子至少有一张卡
     final tops = <double>[
@@ -160,9 +158,9 @@ void main() {
       typeBottomLeft.dy,
       settingsBottomLeft.dy,
     ]) {
-      expect(bottom, greaterThan(topCardTop));
-      // 压住约三分之一个按钮高（20px，允许 4px 误差）。
-      expect(bottom - topCardTop, moreOrLessEquals(20, epsilon: 4));
+      expect(topCardTop, greaterThan(bottom));
+      // 卡顶在按钮下沿下方约 8px（允许 4px 误差）。
+      expect(topCardTop - bottom, moreOrLessEquals(8, epsilon: 4));
     }
     // 按钮不把整张卡顶盖住：卡顶在按钮顶边之下（按钮 y 8 起）。
     expect(topCardTop, greaterThan(memberTopLeft.dy));
