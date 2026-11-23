@@ -94,6 +94,8 @@ class OcrService {
 
   /// 把图片按指定角度（顺时针 0/90/180/270）旋转（就地重写），
   /// 返回是否成功；同时清除该路径的识别缓存（旋转后旧的识别结果失效）。
+  /// 角度为 0 时只把 EXIF 方向重写为正向、像素不动（纠正错误的方向
+  /// 标签；EXIF / 0° 陷阱就靠它修）。
   /// 180° 校验驱动重认（见 OcrFlow）用它；autoOrient 内部也走这里，
   /// 保证只有一条旋转代码路径。
   Future<bool> rotateImageBy(String imagePath, int degrees) async {
@@ -111,7 +113,8 @@ class OcrService {
   }
 
   /// 判断照片里的文字方向，自动把图片旋转到正向（就地重写文件）。
-  /// 在照片存入沙盒后、OCR 之前调用；返回实际旋转的角度（0 表示未动）。
+  /// 在照片存入沙盒后、OCR 之前调用；返回像素实际旋转的角度
+  /// （0 表示像素未动；只修正 EXIF 时也返回 0）。
   ///
   /// - 先按文件自带方向（EXIF）认一次：看起来已正向（认得好且行横向）
   ///   就直接用，这次试认的结果会缓存起来供随后的 recognize 使用，
@@ -124,6 +127,12 @@ class OcrService {
   /// 注意：只按分数判断会漏转——Vision 对横置/倒置的文字也能认出
   /// 不少字，分数过线就提前返回 0、照片永远不转。上一轮就是这么坏的，
   /// 所以这里必须同时看行包围盒的几何形状（见 [looksUpright]）。
+  ///
+  /// 更隐蔽的是“EXIF / 0° 陷阱”（v5 引入）：原始像素本身已是正向，
+  /// 只是 EXIF 方向标签错了（横着拍的照片 EXIF=6，显示出来是竖的、
+  /// 卡是侧的），0° 试认最好。0 绝不能当成“不用转”——必须把 EXIF
+  /// 修正为正向（像素不动），并用 0° 试认的好结果做解析；缓存侧置
+  /// 的首认结果会让后续解析继续用错的结果。
   Future<int> autoOrient(String imagePath) async {
     if (!isSupported) return 0;
     try {
@@ -140,6 +149,29 @@ class OcrService {
         'horizontal=${linesLookHorizontal(first)}',
       );
       if (looksUpright(first)) {
+        // 提前返回的盲点：几何上无法区分 0° 与 180°（倒置文字的包围盒
+        // 照样横向），且 EXIF 标签本身可能就是错的。EXIF 宣称需要旋转
+        // 时，用一次 0° 试认确认原始像素是否已是正向；是的话走 EXIF
+        // 修正流程，不直接返回。
+        if (nativeAngle != 0) {
+          final zero = await _recognizeWithOrientation(imagePath, 0);
+          debugPrint(
+            '[autoOrient] upright-verify 0° score='
+            '${orientationScore(zero).toStringAsFixed(1)} '
+            'horizontal=${linesLookHorizontal(zero)}',
+          );
+          if (isGoodEnoughOrientation(zero) &&
+              orientationScore(zero) >
+                  orientationScore(first) * 1.25) {
+            debugPrint('[autoOrient] EXIF 陷阱（首认已正向但 0° 更好），修正 EXIF');
+            final normalized = await rotateImageBy(imagePath, 0);
+            if (normalized) {
+              _cacheResult(imagePath, zero);
+              return 0;
+            }
+            debugPrint('[autoOrient] EXIF 修正失败，保留首认结果');
+          }
+        }
         debugPrint('[autoOrient] 首认已正向，不转');
         _cacheResult(imagePath, first);
         return 0;
@@ -160,13 +192,33 @@ class OcrService {
         trials: trials,
         nativeAngle: nativeAngle,
       );
-      if (bestAngle == 0) {
-        debugPrint('[autoOrient] 无法确定方向，保持原图');
+      debugPrint(
+        '[autoOrient] decideRotation bestAngle=$bestAngle '
+        'nativeAngle=$nativeAngle',
+      );
+      if (bestAngle == nativeAngle) {
+        debugPrint('[autoOrient] 当前方向已最好，保持原图');
         // 无法确定方向：保持原图，缓存第一次的结果供随后识别用。
         _cacheResult(imagePath, first);
         return 0;
       }
-      // 按最好方向把图片转正（0° 时只重写 EXIF 为正向、像素不动）。
+      if (bestAngle == 0) {
+        // EXIF / 0° 陷阱：0° 试认最好，说明原始像素已是正向，只是
+        // EXIF 方向标签错了。绝不能当成“不用转”——必须把 EXIF 修正
+        // 为正向（像素不动），并用 0° 试认的好结果做解析；缓存侧置
+        // 的首认结果会让后续解析继续用错的结果。
+        debugPrint('[autoOrient] EXIF 陷阱：0° 试认最好，修正 EXIF 为正向');
+        final normalized = await rotateImageBy(imagePath, 0);
+        if (!normalized) {
+          debugPrint('[autoOrient] EXIF 修正失败，保留首认结果');
+          _cacheResult(imagePath, first);
+          return 0;
+        }
+        _cacheResult(imagePath, trials[0]!);
+        debugPrint('[autoOrient] EXIF 已修正，采用 0° 试认结果');
+        return 0;
+      }
+      // 按最好方向把图片转正。
       final rotated = await rotateImageBy(imagePath, bestAngle);
       debugPrint(
         '[autoOrient] bestAngle=$bestAngle rotateOk=$rotated',

@@ -224,5 +224,67 @@ void main() {
         0,
       );
     });
+
+    test('EXIF=6 陷阱：原始像素已正向、0° 试认最好时返回 0（只修 EXIF）', () {
+      // 当前（显示方向）是侧的、行是竖的；0° 试认（原始像素）横向认得好。
+      // 返回 0 绝不是“不用转”，调用方必须据此修正 EXIF 并采用 0° 试认结果。
+      expect(
+        decideRotation(
+          current: vertical('北京市东城区东华门大街1号', 0.9),
+          trials: {
+            0: horizontal('北京市东城区东华门大街1号', 0.92),
+            180: result([('张三', 0.4)]),
+            270: result([('张三', 0.5)]),
+          },
+          nativeAngle: 90,
+        ),
+        0,
+      );
+    });
+
+    test('EXIF=8 陷阱：0° 试认最好时返回 0', () {
+      expect(
+        decideRotation(
+          current: vertical('北京市东城区东华门大街1号', 0.9),
+          trials: {
+            0: horizontal('北京市东城区东华门大街1号', 0.92),
+            90: result([('张三', 0.4)]),
+            180: result([('张三', 0.5)]),
+          },
+          nativeAngle: 270,
+        ),
+        0,
+      );
+    });
+
+    test('当前已是最好方向时返回 nativeAngle（不是 0）', () {
+      expect(
+        decideRotation(
+          current: horizontal('北京市东城区东华门大街1号', 0.9),
+          trials: {
+            0: result([('张三', 0.5)]),
+            180: result([('张三', 0.4)]),
+            270: result([('张三', 0.5)]),
+          },
+          nativeAngle: 90,
+        ),
+        90,
+      );
+    });
+
+    test('各方向都认不出时返回 nativeAngle，保持当前方向', () {
+      expect(
+        decideRotation(
+          current: const OcrResult(status: OcrStatus.empty),
+          trials: {
+            0: const OcrResult(status: OcrStatus.empty),
+            180: const OcrResult(status: OcrStatus.empty),
+            270: const OcrResult(status: OcrStatus.empty),
+          },
+          nativeAngle: 90,
+        ),
+        90,
+      );
+    });
   });
 }

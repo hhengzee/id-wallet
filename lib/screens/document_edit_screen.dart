@@ -201,8 +201,11 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
     _fieldControllers.clear();
     _fieldFocusNodes.clear();
     for (final def in _structuredFields) {
-      final controller =
-          TextEditingController(text: _fields[def.key] ?? '');
+      // 日期类字段显示成年 月日（存储仍是 ISO，见 _save 的转回），
+      // 其余字段 displayFieldValue 原样返回。
+      final controller = TextEditingController(
+        text: displayFieldValue(def.kind, _fields[def.key] ?? ''),
+      );
       final node = FocusNode();
       _fieldControllers[def.key] = controller;
       _fieldFocusNodes[def.key] = node;
@@ -536,6 +539,26 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
     // 同步结构化字段输入框的值。
     for (final entry in _fieldControllers.entries) {
       _fields[entry.key] = entry.value.text.trim();
+    }
+    // 日期类字段：输入框里显示的是年月日，入库仍用原来的存储格式
+    // （日期 → ISO yyyy-MM-dd，月/年 → MM/YY）；解析不出时原样保留，
+    // 不丢用户输入。
+    for (final def in _schema) {
+      final raw = _fields[def.key];
+      if (raw == null || raw.isEmpty) continue;
+      if (def.kind == FieldKind.date) {
+        final parsed = parseDateText(raw);
+        if (parsed != null) {
+          _fields[def.key] =
+              '${parsed.year}-${parsed.month.toString().padLeft(2, '0')}-${parsed.day.toString().padLeft(2, '0')}';
+        }
+      } else if (def.kind == FieldKind.monthYear) {
+        final parsed = parseMonthYearText(raw);
+        if (parsed != null) {
+          _fields[def.key] =
+              '${parsed.month.toString().padLeft(2, '0')}/${(parsed.year % 100).toString().padLeft(2, '0')}';
+        }
+      }
     }
     // 重新校验；有问题时留在本页标橙色，提示后可再点一次保存。
     final issueCount = _validateStructured(showErrors: true);

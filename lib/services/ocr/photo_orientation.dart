@@ -82,10 +82,15 @@ bool looksUpright(OcrResult result) {
   return horizontal;
 }
 
-/// 根据各方向试认结果决定要旋转的角度（0 表示不转）。
+/// 根据各方向试认结果决出获胜方向，返回该方向的顺时针角度。
 /// - [current]：当前方向（EXIF 修正后）的识别结果；
 /// - [trials]：其余方向的识别结果（键为顺时针角度）；
 /// - [nativeAngle]：当前方向对应的角度键。
+/// 返回值等于 [nativeAngle] 表示当前方向已是最好、不转；
+/// 返回 0 表示原始像素已是正向、只需修正 EXIF（像素不动）——
+/// 这正是 v5 引入的“EXIF / 0° 陷阱”：0° 试认最好时绝不能当成
+/// “不用转”，否则既不修 EXIF、也不留试认的好结果，照片永远侧着；
+/// 其他值表示应把图片转到该方向。
 /// 规则：当前看起来已正向（认得好且行横向）→ 不转；否则取分数最高
 /// 的方向，仅当它认得够好、且分数明显高于当前（> 1.25 倍）时才转过去，
 /// 避免噪声导致无谓旋转。
@@ -94,7 +99,7 @@ int decideRotation({
   required Map<int, OcrResult> trials,
   required int nativeAngle,
 }) {
-  if (looksUpright(current)) return 0;
+  if (looksUpright(current)) return nativeAngle;
   // 几何已证明当前是横置的（行是竖的）：当前方向本身就是错的，
   // 直接在试认里挑认得最好的方向，不用跟当前比分数。
   if (linesLookHorizontal(current) == false) {
@@ -109,7 +114,7 @@ int decideRotation({
     }
     final best = trials[bestAngle];
     if (best != null && isGoodEnoughOrientation(best)) return bestAngle;
-    return 0;
+    return nativeAngle;
   }
   // 其余情况（分数不够，或倒置——几何上和正向一样，只能看分数）：
   // 取分数最高的方向，仅当它认得够好、且分数明显高于当前（> 1.25 倍）
@@ -123,9 +128,9 @@ int decideRotation({
       bestAngle = entry.key;
     }
   }
-  if (bestAngle == nativeAngle) return 0;
+  if (bestAngle == nativeAngle) return nativeAngle;
   final best = trials[bestAngle];
-  if (best == null || !isGoodEnoughOrientation(best)) return 0;
-  if (bestScore <= orientationScore(current) * 1.25) return 0;
+  if (best == null || !isGoodEnoughOrientation(best)) return nativeAngle;
+  if (bestScore <= orientationScore(current) * 1.25) return nativeAngle;
   return bestAngle;
 }

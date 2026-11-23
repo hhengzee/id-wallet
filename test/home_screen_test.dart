@@ -8,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:id_wallet/screens/home_screen.dart';
 import 'package:id_wallet/services/database_service.dart';
 import 'package:id_wallet/services/document_repository.dart';
+import 'package:id_wallet/widgets/document_card.dart';
 import 'package:id_wallet/widgets/glass.dart';
 import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
@@ -126,10 +127,13 @@ void main() {
         glassOf(find.byIcon(Icons.settings_outlined));
     final memberTopLeft = tester.getTopLeft(memberGlass);
     final memberTopRight = tester.getTopRight(memberGlass);
+    final memberBottomLeft = tester.getBottomLeft(memberGlass);
     final typeTopLeft = tester.getTopLeft(typeGlass);
     final typeTopRight = tester.getTopRight(typeGlass);
+    final typeBottomLeft = tester.getBottomLeft(typeGlass);
     final settingsTopLeft = tester.getTopLeft(settingsGlass);
     final settingsTopRight = tester.getTopRight(settingsGlass);
+    final settingsBottomLeft = tester.getBottomLeft(settingsGlass);
 
     expect(memberTopLeft.dx, 16);
     expect(memberTopLeft.dy, moreOrLessEquals(typeTopLeft.dy));
@@ -138,6 +142,30 @@ void main() {
     expect(typeTopRight.dx, settingsTopLeft.dx - 8);
     // 成员胶囊与类型胶囊不重叠。
     expect(memberTopRight.dx, lessThan(typeTopLeft.dx));
+
+    // 真正“悬浮”：三个按钮的下沿都低于第一张卡片的上沿（压在卡片
+    // 上），而不是和卡片之间留着空隙自己成行；压住约三分之一个
+    // 按钮高（按钮 56 高，下沿 y 64，卡顶 y 44，压住 20px）。
+    // 注意别压太多：卡内标题从卡顶 18px 起、字形顶在 22px 左右，
+    // 压 28px 会把名字/类型字样的上沿盖掉（渲染截图上已验证）。
+    final cardCount = tester.widgetList(find.byType(WalletCard)).length;
+    expect(cardCount, greaterThan(0)); // 种子至少有一张卡
+    final tops = <double>[
+      for (var i = 0; i < cardCount; i++)
+        tester.getTopLeft(find.byType(WalletCard).at(i)).dy,
+    ];
+    final topCardTop = tops.reduce((a, b) => a < b ? a : b);
+    for (final bottom in [
+      memberBottomLeft.dy,
+      typeBottomLeft.dy,
+      settingsBottomLeft.dy,
+    ]) {
+      expect(bottom, greaterThan(topCardTop));
+      // 压住约三分之一个按钮高（20px，允许 4px 误差）。
+      expect(bottom - topCardTop, moreOrLessEquals(20, epsilon: 4));
+    }
+    // 按钮不把整张卡顶盖住：卡顶在按钮顶边之下（按钮 y 8 起）。
+    expect(topCardTop, greaterThan(memberTopLeft.dy));
   });
 
   testWidgets('类型弹层选“身份证”后只显示身份证', (tester) async {
