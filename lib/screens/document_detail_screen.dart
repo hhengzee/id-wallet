@@ -5,14 +5,17 @@ import 'package:flutter/services.dart';
 
 import '../models/document.dart';
 import '../services/document_repository.dart';
+import '../services/ocr/field_dedup.dart';
 import '../services/ocr/ocr_flow.dart';
 import '../services/ocr/parser_base.dart';
 import '../services/ocr/parser_registry.dart';
 import '../services/ocr/schemas.dart';
 import '../services/photo_add_flow.dart';
+import '../services/photo_service.dart';
 import '../services/photo_share.dart';
 import '../utils/format.dart';
 import '../widgets/document_card.dart';
+import '../widgets/field_row.dart';
 import '../widgets/glass.dart';
 import 'document_edit_screen.dart';
 
@@ -74,6 +77,16 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
   }
 
   Future<void> _addPhoto() async {
+    // 按证件类型限量：身份证等 2 张、户口本 10 张；到上限时明确提示。
+    final max = maxPhotosForType(_doc.typeId);
+    final remaining = max - _photos.length;
+    if (remaining <= 0) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('$_typeName最多添加 $max 张照片')),
+      );
+      return;
+    }
     final kind = await showModalBottomSheet<ImageSourceKind>(
       context: context,
       builder: (context) => SafeArea(
@@ -89,6 +102,7 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
             ListTile(
               leading: const Icon(Icons.photo_library_outlined),
               title: const Text('从相册选择'),
+              subtitle: Text('本次最多选 $remaining 张'),
               onTap: () =>
                   Navigator.of(context).pop(ImageSourceKind.gallery),
             ),
@@ -104,31 +118,53 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
     if (kind == null) return;
     final pickedKind = kind;
     // 选图可能要等 iCloud 下载原图：显示等待状态，失败时给明确提示。
-    final photo = await PhotoAddFlow.pickWithProgress<DocumentPhoto>(
+    if (pickedKind == ImageSourceKind.camera) {
+      final photo = await PhotoAddFlow.pickWithProgress<DocumentPhoto>(
+        context,
+        progressLabel: '正在处理照片…',
+        pick: () => _repo.addPhotoFromCamera(_doc.id, _nextPhotoLabel()),
+      );
+      await _load();
+      // 新照片自动做本机 OCR 识别，结构化字段合并到本条记录。
+      if (photo != null && mounted) {
+        await _recognizeAddedPhotos([photo]);
+      }
+      return;
+    }
+    final added = await PhotoAddFlow.pickWithProgress<List<DocumentPhoto>>(
       context,
-      progressLabel: pickedKind == ImageSourceKind.camera
-          ? '正在处理照片…'
-          : '正在从 iCloud 下载原图…',
-      pick: () async {
-        if (pickedKind == ImageSourceKind.camera) {
-          return _repo.addPhotoFromCamera(_doc.id, _nextPhotoLabel());
-        }
-        return _repo.addPhotoFromGallery(_doc.id, _nextPhotoLabel());
-      },
+      progressLabel: '正在从 iCloud 下载原图…',
+      pick: () => _repo.addPhotosFromGallery(
+        _doc.id,
+        _photos.length,
+        maxCount: remaining,
+      ),
     );
     await _load();
     // 新照片自动做本机 OCR 识别，结构化字段合并到本条记录。
-    if (photo != null && mounted) {
-      final parsed = await OcrFlow.recognizePhoto(
-        context,
-        typeKey: _doc.typeId,
-        photoPath: photo.path,
-      );
-      if (parsed != null) {
-        final updated = applyParsedToRecord(_doc, parsed);
-        await _repo.update(updated);
-        await _load();
-      }
+    if (added != null && added.isNotEmpty && mounted) {
+      await _recognizeAddedPhotos(added);
+    }
+  }
+
+  /// 对新加的照片做 OCR 识别并合并到本条记录：
+  /// 一张走单张流程，多张只弹一次框、逐张识别后合并。
+  Future<void> _recognizeAddedPhotos(List<DocumentPhoto> photos) async {
+    final parsed = photos.length == 1
+        ? await OcrFlow.recognizePhoto(
+            context,
+            typeKey: _doc.typeId,
+            photoPath: photos.first.path,
+          )
+        : await OcrFlow.recognizePhotos(
+            context,
+            typeKey: _doc.typeId,
+            photoPaths: photos.map((p) => p.path).toList(),
+          );
+    if (parsed != null) {
+      final updated = applyParsedToRecord(_doc, parsed);
+      await _repo.update(updated);
+      await _load();
     }
   }
 
@@ -163,7 +199,7 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
     );
   }
 
-  /// 复制全部信息：核心字段 + 识别字段，一行一条“标签：值”。
+  /// 复制全部信息：核心字段 + 去重后的识别字段，一行一条“标签：值”。
   Future<void> _copyAll() async {
     final lines = <String>[
       '证件类型：$_typeName',
@@ -173,19 +209,33 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
       if (_doc.expiryDate != null) '有效期至：${formatDate(_doc.expiryDate)}',
       if (_doc.notes.isNotEmpty) '备注：${_doc.notes}',
     ];
+    for (final row in _dedupedOcrRows()) {
+      lines.add('${row.label}：${row.value}');
+    }
+    await _copyText(lines.join('\n'));
+  }
+
+  /// 去重后的 OCR 字段行：类型号码字段与核心号码重复时去掉，
+  /// 号码类字段值相同时只留标签更具体的。
+  List<DisplayFieldRow> _dedupedOcrRows() {
     final schema =
         documentFieldSchemas[_doc.typeId] ?? genericFieldSchema;
+    final rows = <DisplayFieldRow>[];
     for (final def in schema) {
       final value = _doc.fields[def.key];
       if (value == null || value.isEmpty) continue;
-      lines.add('${def.label}：$value');
+      rows.add((key: def.key, label: def.label, value: value));
     }
     for (final entry in _doc.fields.entries) {
       if (schema.any((d) => d.key == entry.key)) continue;
       if (entry.value.isEmpty) continue;
-      lines.add('${entry.key}：${entry.value}');
+      rows.add((key: entry.key, label: entry.key, value: entry.value));
     }
-    await _copyText(lines.join('\n'));
+    return dedupeDisplayFields(
+      rows,
+      typeKey: _doc.typeId,
+      coreNumber: _doc.number,
+    );
   }
 
   Future<void> _deleteDoc() async {
@@ -264,42 +314,48 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
                 const SizedBox(height: 20),
                 // 信息列表（iOS 分组列表风格）。
                 _infoCard(context, [
-                  _infoRow(context, '证件类型', _typeName,
-                      copyValue: _typeName),
-                  _infoRow(context, '证件名称', _doc.label,
-                      copyValue: _doc.label),
-                  _infoRow(
-                    context,
-                    '证件号码',
-                    _showNumber
+                  FieldRow(
+                    label: '证件类型',
+                    value: _typeName,
+                    onCopy: () => _copyText(_typeName),
+                  ),
+                  FieldRow(
+                    label: '证件名称',
+                    value: _doc.label,
+                    onCopy: () => _copyText(_doc.label),
+                  ),
+                  FieldRow(
+                    label: '证件号码',
+                    value: _showNumber
                         ? (_doc.number.isEmpty ? '未填写' : _doc.number)
                         : maskNumber(_doc.number),
-                    copyValue:
-                        _doc.number.isEmpty ? null : _doc.number,
+                    onCopy: _doc.number.isEmpty
+                        ? null
+                        : () => _copyText(_doc.number),
                     trailing: _doc.number.isEmpty
                         ? null
-                        : IconButton(
+                        : FieldRow.compactIconButton(
                             tooltip: _showNumber ? '隐藏号码' : '显示号码',
-                            icon: Icon(
-                              _showNumber
-                                  ? Icons.visibility_off_outlined
-                                  : Icons.visibility_outlined,
-                            ),
+                            icon: _showNumber
+                                ? Icons.visibility_off_outlined
+                                : Icons.visibility_outlined,
                             onPressed: () => setState(
                                 () => _showNumber = !_showNumber),
                           ),
                   ),
-                  _infoRow(context, '签发日期', formatDate(_doc.issueDate),
-                      copyValue: _doc.issueDate == null
-                          ? null
-                          : formatDate(_doc.issueDate)),
-                  _infoRow(
-                    context,
-                    '有效期至',
-                    formatDate(_doc.expiryDate),
-                    copyValue: _doc.expiryDate == null
+                  FieldRow(
+                    label: '签发日期',
+                    value: formatDate(_doc.issueDate),
+                    onCopy: _doc.issueDate == null
                         ? null
-                        : formatDate(_doc.expiryDate),
+                        : () => _copyText(formatDate(_doc.issueDate)),
+                  ),
+                  FieldRow(
+                    label: '有效期至',
+                    value: formatDate(_doc.expiryDate),
+                    onCopy: _doc.expiryDate == null
+                        ? null
+                        : () => _copyText(formatDate(_doc.expiryDate)),
                     valueColor: _doc.isExpiringSoon
                         ? theme.colorScheme.error
                         : null,
@@ -308,8 +364,11 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
                         : expiryText(_doc.expiryDate),
                   ),
                   if (_doc.notes.isNotEmpty)
-                    _infoRow(context, '备注', _doc.notes,
-                        copyValue: _doc.notes),
+                    FieldRow(
+                      label: '备注',
+                      value: _doc.notes,
+                      onCopy: () => _copyText(_doc.notes),
+                    ),
                 ]),
                 // OCR 结构化识别字段（有问题的字段橙色报错）。
                 if (_doc.fields.isNotEmpty) ...[
@@ -356,6 +415,13 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
                       ),
                     ),
                     const Spacer(),
+                    Text(
+                      '最多 ${maxPhotosForType(_doc.typeId)} 张 · 已添加 ${_photos.length} 张',
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                    const SizedBox(width: 8),
                     FilledButton.tonalIcon(
                       onPressed: _addPhoto,
                       icon: const Icon(Icons.add_a_photo_outlined),
@@ -427,114 +493,27 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
     );
   }
 
-  /// OCR 识别字段行（按类型字段顺序）：值有问题时整行橙色，
+  /// OCR 识别字段行（按类型字段顺序，已去重）：值有问题时整行橙色，
   /// 低置信度字段旁显示橙色小点与“待确认”。
   List<Widget> _ocrFieldRows() {
     final schema =
         documentFieldSchemas[_doc.typeId] ?? genericFieldSchema;
     final rows = <Widget>[];
-    for (final def in schema) {
-      final value = _doc.fields[def.key];
-      if (value == null || value.isEmpty) continue;
-      final issue = validateParsedValue(_doc.typeId, def, value);
-      final confidence = _doc.fieldConfidence[def.key] ?? 1.0;
-      rows.add(_fieldRow(
-        context,
-        def.label,
-        value,
+    for (final row in _dedupedOcrRows()) {
+      final def = schema.where((d) => d.key == row.key).firstOrNull;
+      final issue = def == null
+          ? null
+          : validateParsedValue(_doc.typeId, def, row.value);
+      final confidence = _doc.fieldConfidence[row.key] ?? 1.0;
+      rows.add(FieldRow(
+        label: row.label,
+        value: row.value,
         issue: issue,
         lowConfidence: confidence < 0.6,
+        onCopy: () => _copyText(row.value),
       ));
     }
-    // schema 之外的额外字段也展示。
-    for (final entry in _doc.fields.entries) {
-      if (schema.any((d) => d.key == entry.key)) continue;
-      if (entry.value.isEmpty) continue;
-      rows.add(_fieldRow(context, entry.key, entry.value));
-    }
     return rows;
-  }
-
-  Widget _fieldRow(
-    BuildContext context,
-    String label,
-    String value, {
-    String? issue,
-    bool lowConfidence = false,
-  }) {
-    final theme = Theme.of(context);
-    final hasIssue = issue != null && issue.isNotEmpty;
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.center,
-        children: [
-          SizedBox(
-            width: 84,
-            child: Text(
-              label,
-              style: theme.textTheme.bodyMedium?.copyWith(
-                color: theme.colorScheme.onSurfaceVariant,
-              ),
-            ),
-          ),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 10),
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: Text(
-                          value,
-                          style: theme.textTheme.bodyLarge?.copyWith(
-                            color: hasIssue ? Colors.orange : null,
-                          ),
-                        ),
-                      ),
-                      if (lowConfidence) ...[
-                        const SizedBox(width: 6),
-                        Container(
-                          width: 8,
-                          height: 8,
-                          decoration: const BoxDecoration(
-                            color: Colors.orange,
-                            shape: BoxShape.circle,
-                          ),
-                        ),
-                        const SizedBox(width: 4),
-                        const Text(
-                          '待确认',
-                          style:
-                              TextStyle(color: Colors.orange, fontSize: 12),
-                        ),
-                      ],
-                      IconButton(
-                        tooltip: '复制$label',
-                        icon: const Icon(Icons.copy_outlined, size: 20),
-                        onPressed: () => _copyText(value),
-                      ),
-                    ],
-                  ),
-                ),
-                if (hasIssue)
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 10),
-                    child: Text(
-                      issue,
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        color: Colors.orange,
-                      ),
-                    ),
-                  ),
-              ],
-            ),
-          ),
-        ],
-      ),
-    );
   }
 
   Widget _infoCard(BuildContext context, List<Widget> rows) {
@@ -542,68 +521,6 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
       borderRadius: 14,
       blurSigma: 14,
       child: Column(children: rows),
-    );
-  }
-
-  Widget _infoRow(
-    BuildContext context,
-    String label,
-    String value, {
-    Widget? trailing,
-    Color? valueColor,
-    String? subValue,
-    String? copyValue,
-  }) {
-    final theme = Theme.of(context);
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.center,
-        children: [
-          SizedBox(
-            width: 84,
-            child: Text(
-              label,
-              style: theme.textTheme.bodyMedium?.copyWith(
-                color: theme.colorScheme.onSurfaceVariant,
-              ),
-            ),
-          ),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 10),
-                  child: Text(
-                    value,
-                    style: theme.textTheme.bodyLarge?.copyWith(
-                      color: valueColor,
-                    ),
-                  ),
-                ),
-                if (subValue != null)
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 10),
-                    child: Text(
-                      subValue,
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        color: theme.colorScheme.error,
-                      ),
-                    ),
-                  ),
-              ],
-            ),
-          ),
-          if (copyValue != null && copyValue.isNotEmpty)
-            IconButton(
-              tooltip: '复制$label',
-              icon: const Icon(Icons.copy_outlined, size: 20),
-              onPressed: () => _copyText(copyValue),
-            ),
-          ?trailing,
-        ],
-      ),
     );
   }
 }

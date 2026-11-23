@@ -8,6 +8,28 @@ import 'package:uuid/uuid.dart';
 
 import '../models/document.dart';
 
+/// 按证件类型的一次可上传照片上限：
+/// 身份证 / 护照 / 驾驶证 / 银行卡 / 社保卡各 2 张（正反面），
+/// 户口本与自定义类型 10 张（多页）。
+const Map<String, int> maxPhotosByType = {
+  'id_card': 2,
+  'passport': 2,
+  'driver_license': 2,
+  'bank_card': 2,
+  'social_security': 2,
+  'household': 10,
+};
+
+/// 某证件类型最多可添加几张照片（未列出的类型默认 10 张）。
+int maxPhotosForType(String typeId) => maxPhotosByType[typeId] ?? 10;
+
+/// 按照片序号给标注：0 正面、1 反面，其余“照片 N”。
+String photoLabelForIndex(int index) {
+  if (index == 0) return '正面';
+  if (index == 1) return '反面';
+  return '照片 ${index + 1}';
+}
+
 /// 添加照片失败的原因分类。
 enum PhotoAddFailureKind {
   /// 原图在 iCloud 上、尚未下载到本地（开了“优化 iPhone 储存空间”时常见）。
@@ -171,6 +193,30 @@ class PhotoService {
           source: ImageSource.gallery, imageQuality: 85);
       if (picked == null) return null;
       return await copyToSandbox(picked, documentId, label);
+    } on PhotoAddFailure {
+      rethrow;
+    } catch (e) {
+      throw PhotoAddFailure.fromPickError(e);
+    }
+  }
+
+  /// 从相册多选并存入沙盒；用户取消返回空列表。
+  /// [maxCount] 为本次最多选几张（调用方按类型上限与已添加数算出剩余量传入，
+  /// image_picker 在 iOS 上用系统多选框限制可选数量）。
+  /// iCloud 原图需要下载：失败时抛 [PhotoAddFailure]（含 iCloud 指引），
+  /// 不静默失败；已选中的前几张已存入沙盒，失败不回滚（调用方提示用户）。
+  Future<List<DocumentPhoto>> pickMultipleFromGalleryToSandbox(
+      String documentId, int firstIndex,
+      {required int maxCount}) async {
+    try {
+      final picked = await _picker.pickMultiImage(
+          imageQuality: 85, limit: maxCount);
+      final photos = <DocumentPhoto>[];
+      for (var i = 0; i < picked.length; i++) {
+        photos.add(await copyToSandbox(
+            picked[i], documentId, photoLabelForIndex(firstIndex + i)));
+      }
+      return photos;
     } on PhotoAddFailure {
       rethrow;
     } catch (e) {

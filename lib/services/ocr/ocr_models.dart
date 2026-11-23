@@ -4,18 +4,48 @@
 // 流通的数据结构；解析与校验全部是纯 Dart，可单元测试。
 
 /// Vision 返回的一行识别结果。
+/// iOS 端同时返回归一化包围盒（x/y/width/height，原点在左下角），
+/// 供解析层做“标签与值同行/相邻行”的位置兜底；无包围盒时为 0。
 class OcrLine {
-  const OcrLine({required this.text, required this.confidence});
+  const OcrLine({
+    required this.text,
+    required this.confidence,
+    this.x = 0,
+    this.y = 0,
+    this.width = 0,
+    this.height = 0,
+  });
 
   factory OcrLine.fromMap(Map<String, dynamic> map) => OcrLine(
         text: map['text'] as String? ?? '',
         confidence: (map['confidence'] as num?)?.toDouble() ?? 0,
+        x: (map['x'] as num?)?.toDouble() ?? 0,
+        y: (map['y'] as num?)?.toDouble() ?? 0,
+        width: (map['width'] as num?)?.toDouble() ?? 0,
+        height: (map['height'] as num?)?.toDouble() ?? 0,
       );
 
   final String text;
 
   /// Vision 给出的行置信度（0~1）。
   final double confidence;
+
+  /// 归一化包围盒（0~1）；没有时为 0。
+  final double x;
+  final double y;
+  final double width;
+  final double height;
+
+  /// 是否带有可用包围盒。
+  bool get hasBox => width > 0 && height > 0;
+
+  /// 与另一行是否在同一行附近（纵向中心距离小于两行平均高度）。
+  bool isSameRowAs(OcrLine other) {
+    if (!hasBox || !other.hasBox) return false;
+    final cy = y + height / 2;
+    final oy = other.y + other.height / 2;
+    return (cy - oy).abs() < (height + other.height) / 2;
+  }
 }
 
 enum OcrStatus {

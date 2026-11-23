@@ -142,6 +142,20 @@ class DocumentRepository {
     return photo;
   }
 
+  /// 从相册多选 [maxCount] 张照片并入库；用户取消返回空列表。
+  /// [firstIndex] 为本次第一张照片的序号（用于“正面/反面/照片 N”标注）。
+  Future<List<DocumentPhoto>> addPhotosFromGallery(
+      String documentId, int firstIndex,
+      {required int maxCount}) async {
+    final photos = await _photos.pickMultipleFromGalleryToSandbox(
+        documentId, firstIndex,
+        maxCount: maxCount);
+    for (final photo in photos) {
+      await _db.insertPhoto(photo);
+    }
+    return photos;
+  }
+
   /// 把已存入沙盒的照片写入数据库（编辑页暂存照片入库时使用）。
   Future<void> addStagedPhoto(DocumentPhoto photo) async {
     await _db.insertPhoto(photo);

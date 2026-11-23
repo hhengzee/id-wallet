@@ -586,4 +586,109 @@ void main() {
       expect(detectDocumentType([]), isNull);
     });
   });
+
+  group('姓名多层兜底（第 2 条反馈）', () {
+    OcrLine boxLine(String text, double x, double y, double w, double h) =>
+        OcrLine(text: text, confidence: 0.9, x: x, y: y, width: w, height: h);
+
+    test('标签独占一行、名字在下一行', () {
+      final parsed = parseOcr(
+        'id_card',
+        lines([
+          '姓名',
+          '张三',
+          '性别男',
+          '民族汉',
+          '公民身份号码110101199001011237',
+        ]),
+      );
+      expect(parsed.valueOf('name'), '张三');
+    });
+
+    test('名字独占一行、没有姓名标签', () {
+      final parsed = parseOcr(
+        'id_card',
+        lines([
+          '张三',
+          '性别男',
+          '民族汉',
+          '出生1990年1月1日',
+          '公民身份号码110101199001011237',
+        ]),
+      );
+      expect(parsed.valueOf('name'), '张三');
+    });
+
+    test('名字中间带空格', () {
+      final parsed = parseOcr(
+        'id_card',
+        lines(['姓名张 三', '公民身份号码110101199001011237']),
+      );
+      expect(parsed.valueOf('name'), '张三');
+    });
+
+    test('标签与名字之间插空格', () {
+      final parsed = parseOcr(
+        'id_card',
+        lines(['姓 名 张 三', '性别男', '公民身份号码110101199001011237']),
+      );
+      expect(parsed.valueOf('name'), '张三');
+    });
+
+    test('名字后紧跟下一字段标签时截断', () {
+      final parsed = parseOcr(
+        'id_card',
+        lines(['姓名张三性别男', '公民身份号码110101199001011237']),
+      );
+      expect(parsed.valueOf('name'), '张三');
+    });
+
+    test('包围盒：名字在标签同行右侧', () {
+      final parsed = parseOcr(
+        'id_card',
+        [
+          boxLine('姓名', 0.1, 0.8, 0.1, 0.05),
+          boxLine('性别男', 0.1, 0.7, 0.1, 0.05),
+          boxLine('民族汉', 0.3, 0.7, 0.1, 0.05),
+          boxLine('张三', 0.25, 0.8, 0.1, 0.05),
+          boxLine('公民身份号码110101199001011237', 0.1, 0.5, 0.6, 0.05),
+        ],
+      );
+      expect(parsed.valueOf('name'), '张三');
+    });
+
+    test('没有姓名时不编造', () {
+      final parsed = parseOcr(
+        'id_card',
+        lines(['性别男', '民族汉', '公民身份号码110101199001011237']),
+      );
+      expect(parsed.valueOf('name'), isNull);
+    });
+  });
+
+  group('地址无空格（第 2 条反馈）', () {
+    test('行内空格全部去掉', () {
+      final parsed = parseOcr(
+        'id_card',
+        lines([
+          '姓名张三',
+          '住址北京市 东城区 东华门 大街1号',
+          '公民身份号码110101199001011237',
+        ]),
+      );
+      expect(parsed.valueOf('address'), '北京市东城区东华门大街1号');
+    });
+
+    test('跨行拼接时空格全部去掉', () {
+      final parsed = parseOcr(
+        'id_card',
+        lines([
+          '住址北京市 东城区',
+          '东华门 大街 1 号',
+          '公民身份号码110101199001011237',
+        ]),
+      );
+      expect(parsed.valueOf('address'), '北京市东城区东华门大街1号');
+    });
+  });
 }

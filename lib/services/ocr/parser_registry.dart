@@ -1,4 +1,5 @@
 import '../../models/document.dart';
+import 'field_dedup.dart';
 import 'ocr_models.dart';
 import 'parsers/bank_card_parser.dart';
 import 'parsers/driver_license_parser.dart';
@@ -26,6 +27,7 @@ ParsedDocument parseOcr(String typeKey, List<OcrLine> lines) {
 
 /// 合并两次识别结果（正反面分开识别时用）：
 /// - 字段取并集；同一字段两边都有时保留置信度高的；
+/// - 通用“号码”与另一号码类字段值相同时去重，只留具体的；
 /// - 原文与片段拼接去重。
 ParsedDocument mergeParsed(ParsedDocument a, ParsedDocument b) {
   final merged = <String, ParsedField>{};
@@ -40,7 +42,7 @@ ParsedDocument mergeParsed(ParsedDocument a, ParsedDocument b) {
   }
   final schema = documentFieldSchemas[a.typeKey] ?? genericFieldSchema;
   final order = {for (var i = 0; i < schema.length; i++) schema[i].key: i};
-  final fields = merged.values.toList()
+  final fields = dedupeParsedFields(merged.values.toList())
     ..sort((x, y) => (order[x.key] ?? 999).compareTo(order[y.key] ?? 999));
   final segments = <String>[
     ...a.segments,

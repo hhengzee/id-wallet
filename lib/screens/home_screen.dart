@@ -1,12 +1,16 @@
+import 'dart:io';
+
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../models/document.dart';
 import '../services/document_repository.dart';
+import '../services/ocr/field_dedup.dart';
 import '../services/ocr/schemas.dart';
 import '../utils/format.dart';
 import '../widgets/document_card.dart';
+import '../widgets/field_row.dart';
 import '../widgets/glass.dart';
 import 'document_detail_screen.dart';
 import 'document_edit_screen.dart';
@@ -35,6 +39,9 @@ class _HomeScreenState extends State<HomeScreen> {
 
   /// 展开信息面板的固定高度（内容多时内部滚动）。
   static const double _infoHeight = 340;
+
+  /// 展开面板有照片时额外加高的高度（照片横滑区 128 + 指示行与间距）。
+  static const double _photoStripHeight = 160;
   static const double _stackGap = 12;
 
   final _repo = DocumentRepository.instance;
@@ -45,6 +52,9 @@ class _HomeScreenState extends State<HomeScreen> {
   List<DocumentType> _types = [];
   List<DocumentRecord> _docs = [];
   List<DocumentRecord> _expiring = [];
+
+  /// 各证件的照片张数（展开面板有照片时加高，供自适应面板高度用）。
+  Map<String, int> _photoCounts = {};
   String _query = '';
   String? _selectedTypeId; // null = 全部
   bool _expiringOnly = false;
@@ -77,11 +87,16 @@ class _HomeScreenState extends State<HomeScreen> {
         ? await _repo.getAll()
         : await _repo.search(_query);
     final expiring = await _repo.getExpiringSoon();
+    final counts = <String, int>{};
+    for (final d in docs) {
+      counts[d.id] = (await _repo.getPhotos(d.id)).length;
+    }
     if (!mounted) return;
     setState(() {
       _types = types;
       _docs = docs;
       _expiring = expiring;
+      _photoCounts = counts;
       _loading = false;
       // 展开的证件被删掉或筛掉后，回到堆叠状态。
       if (_expandedDocId != null &&
@@ -183,7 +198,9 @@ class _HomeScreenState extends State<HomeScreen> {
           child: CustomScrollView(
             controller: _scrollController,
             slivers: [
-              SliverAppBar.large(
+              // 标准高度标题栏（不用 large：large 标题太靠下、上方留白太多）。
+              SliverAppBar(
+                pinned: true,
                 backgroundColor: Colors.transparent,
                 surfaceTintColor: Colors.transparent,
                 title: const Text('证件收纳'),
@@ -343,7 +360,11 @@ class _HomeScreenState extends State<HomeScreen> {
                       cardHeight: _cardHeight,
                       peekHeight: _peekHeight,
                       edgeHeight: _edgeHeight,
-                      infoHeight: _infoHeight,
+                      // 展开的证件有照片时，信息面板加高一截放照片横滑区。
+                      infoHeight: _infoHeight +
+                          ((_photoCounts[_expandedDocId] ?? 0) > 0
+                              ? _photoStripHeight
+                              : 0),
                       gap: _stackGap,
                       expandedDocId: _expandedDocId,
                       typeName: _typeName,
@@ -581,12 +602,73 @@ class _ExpandedInfo extends StatefulWidget {
 class _ExpandedInfoState extends State<_ExpandedInfo> {
   bool _showNumber = false;
 
+  /// 本证件的照片（卡片封面下方横滑区用）。
+  List<DocumentPhoto> _photos = [];
+  int _photoIndex = 0;
+  late final PageController _photoController;
+
+  @override
+  void initState() {
+    super.initState();
+    _photoController = PageController(viewportFraction: 0.88);
+    _loadPhotos();
+  }
+
+  @override
+  void dispose() {
+    _photoController.dispose();
+    super.dispose();
+  }
+
+  @override
+  void didUpdateWidget(covariant _ExpandedInfo oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // 展开的证件换了：重新加载照片并回到第一张。
+    if (oldWidget.doc.id != widget.doc.id) {
+      _photoIndex = 0;
+      _photos = [];
+      _photoController.jumpToPage(0);
+      _loadPhotos();
+    }
+  }
+
+  Future<void> _loadPhotos() async {
+    final photos =
+        await DocumentRepository.instance.getPhotos(widget.doc.id);
+    if (!mounted) return;
+    setState(() => _photos = photos);
+  }
+
   Future<void> _copy(String value) async {
     if (value.isEmpty) return;
     await Clipboard.setData(ClipboardData(text: value));
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       const SnackBar(content: Text('已复制')),
+    );
+  }
+
+  /// 去重后的 OCR 字段行：类型号码字段与核心号码重复时去掉，
+  /// 号码类字段值相同时只留标签更具体的。
+  List<DisplayFieldRow> _dedupedRows() {
+    final doc = widget.doc;
+    final schema =
+        documentFieldSchemas[doc.typeId] ?? genericFieldSchema;
+    final rows = <DisplayFieldRow>[];
+    for (final def in schema) {
+      final value = doc.fields[def.key];
+      if (value == null || value.isEmpty) continue;
+      rows.add((key: def.key, label: def.label, value: value));
+    }
+    for (final entry in doc.fields.entries) {
+      if (schema.any((d) => d.key == entry.key)) continue;
+      if (entry.value.isEmpty) continue;
+      rows.add((key: entry.key, label: entry.key, value: entry.value));
+    }
+    return dedupeDisplayFields(
+      rows,
+      typeKey: doc.typeId,
+      coreNumber: doc.number,
     );
   }
 
@@ -600,17 +682,8 @@ class _ExpandedInfoState extends State<_ExpandedInfo> {
       if (doc.expiryDate != null) '有效期至：${formatDate(doc.expiryDate)}',
       if (doc.notes.isNotEmpty) '备注：${doc.notes}',
     ];
-    final schema =
-        documentFieldSchemas[doc.typeId] ?? genericFieldSchema;
-    for (final def in schema) {
-      final value = doc.fields[def.key];
-      if (value == null || value.isEmpty) continue;
-      lines.add('${def.label}：$value');
-    }
-    for (final entry in doc.fields.entries) {
-      if (schema.any((d) => d.key == entry.key)) continue;
-      if (entry.value.isEmpty) continue;
-      lines.add('${entry.key}：${entry.value}');
+    for (final row in _dedupedRows()) {
+      lines.add('${row.label}：${row.value}');
     }
     await _copy(lines.join('\n'));
   }
@@ -619,8 +692,6 @@ class _ExpandedInfoState extends State<_ExpandedInfo> {
   Widget build(BuildContext context) {
     final doc = widget.doc;
     final theme = Theme.of(context);
-    final schema =
-        documentFieldSchemas[doc.typeId] ?? genericFieldSchema;
     return GlassContainer(
       borderRadius: 20,
       blurSigma: 16,
@@ -647,54 +718,144 @@ class _ExpandedInfoState extends State<_ExpandedInfo> {
               ),
             ],
           ),
+          // 照片横滑区：卡片封面下方叠放排布，向左滑动查看各张照片。
+          if (_photos.isNotEmpty) ...[
+            const SizedBox(height: 8),
+            SizedBox(
+              height: 128,
+              child: PageView.builder(
+                controller: _photoController,
+                itemCount: _photos.length,
+                onPageChanged: (i) => setState(() => _photoIndex = i),
+                itemBuilder: (context, i) {
+                  final photo = _photos[i];
+                  return Padding(
+                    padding: EdgeInsets.only(
+                        right: i == _photos.length - 1 ? 0 : 10),
+                    child: GestureDetector(
+                      onTap: widget.onOpenDetail,
+                      child: ClipRRect(
+                        borderRadius: BorderRadius.circular(12),
+                        child: Stack(
+                          fit: StackFit.expand,
+                          children: [
+                            Image.file(
+                              File(photo.path),
+                              fit: BoxFit.cover,
+                            ),
+                            Positioned(
+                              left: 0,
+                              right: 0,
+                              bottom: 0,
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 8, vertical: 4),
+                                color: Colors.black54,
+                                child: Text(
+                                  photo.label,
+                                  style: const TextStyle(
+                                      color: Colors.white, fontSize: 12),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+            const SizedBox(height: 6),
+            Row(
+              children: [
+                for (var i = 0; i < _photos.length; i++)
+                  Container(
+                    width: 6,
+                    height: 6,
+                    margin: const EdgeInsets.only(right: 4),
+                    decoration: BoxDecoration(
+                      color: i == _photoIndex
+                          ? theme.colorScheme.primary
+                          : theme.colorScheme.outline
+                              .withValues(alpha: 0.4),
+                      shape: BoxShape.circle,
+                    ),
+                  ),
+                const Spacer(),
+                Text(
+                  '${_photoIndex + 1} / ${_photos.length}',
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: theme.colorScheme.onSurfaceVariant,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 4),
+          ],
           Expanded(
             child: ListView(
               padding: EdgeInsets.zero,
               children: [
-                _infoRow('证件类型', widget.typeName,
-                    copyValue: widget.typeName),
-                _infoRow('证件名称', doc.label, copyValue: doc.label),
-                _infoRow(
-                  '证件号码',
-                  doc.number.isEmpty
+                FieldRow(
+                  label: '证件类型',
+                  value: widget.typeName,
+                  onCopy: () => _copy(widget.typeName),
+                ),
+                FieldRow(
+                  label: '证件名称',
+                  value: doc.label,
+                  onCopy: () => _copy(doc.label),
+                ),
+                FieldRow(
+                  label: '证件号码',
+                  value: doc.number.isEmpty
                       ? '未填写'
                       : (_showNumber
                           ? doc.number
                           : maskNumber(doc.number)),
-                  copyValue: doc.number.isEmpty ? null : doc.number,
+                  onCopy: doc.number.isEmpty
+                      ? null
+                      : () => _copy(doc.number),
                   trailing: doc.number.isEmpty
                       ? null
-                      : IconButton(
+                      : FieldRow.compactIconButton(
                           tooltip: _showNumber ? '隐藏号码' : '显示号码',
-                          icon: Icon(
-                            _showNumber
-                                ? Icons.visibility_off_outlined
-                                : Icons.visibility_outlined,
-                            size: 20,
-                          ),
+                          icon: _showNumber
+                              ? Icons.visibility_off_outlined
+                              : Icons.visibility_outlined,
                           onPressed: () =>
                               setState(() => _showNumber = !_showNumber),
                         ),
                 ),
-                _infoRow('签发日期', formatDate(doc.issueDate),
-                    copyValue: doc.issueDate == null
-                        ? null
-                        : formatDate(doc.issueDate)),
-                _infoRow('有效期至', formatDate(doc.expiryDate),
-                    copyValue: doc.expiryDate == null
-                        ? null
-                        : formatDate(doc.expiryDate)),
+                FieldRow(
+                  label: '签发日期',
+                  value: formatDate(doc.issueDate),
+                  onCopy: doc.issueDate == null
+                      ? null
+                      : () => _copy(formatDate(doc.issueDate)),
+                ),
+                FieldRow(
+                  label: '有效期至',
+                  value: formatDate(doc.expiryDate),
+                  onCopy: doc.expiryDate == null
+                      ? null
+                      : () => _copy(formatDate(doc.expiryDate)),
+                ),
                 if (doc.notes.isNotEmpty)
-                  _infoRow('备注', doc.notes, copyValue: doc.notes),
-                for (final def in schema)
-                  if (doc.fields[def.key]?.isNotEmpty == true)
-                    _infoRow(def.label, doc.fields[def.key]!,
-                        copyValue: doc.fields[def.key]),
-                for (final entry in doc.fields.entries)
-                  if (!schema.any((d) => d.key == entry.key) &&
-                      entry.value.isNotEmpty)
-                    _infoRow(entry.key, entry.value,
-                        copyValue: entry.value),
+                  FieldRow(
+                    label: '备注',
+                    value: doc.notes,
+                    onCopy: () => _copy(doc.notes),
+                  ),
+                for (final row in _dedupedRows())
+                  FieldRow(
+                    label: row.label,
+                    value: row.value,
+                    onCopy: () => _copy(row.value),
+                  ),
               ],
             ),
           ),
@@ -718,46 +879,6 @@ class _ExpandedInfoState extends State<_ExpandedInfo> {
               ),
             ],
           ),
-        ],
-      ),
-    );
-  }
-
-  Widget _infoRow(
-    String label,
-    String value, {
-    String? copyValue,
-    Widget? trailing,
-  }) {
-    final theme = Theme.of(context);
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 5),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          SizedBox(
-            width: 84,
-            child: Text(
-              label,
-              style: theme.textTheme.bodyMedium?.copyWith(
-                color: theme.colorScheme.onSurfaceVariant,
-              ),
-            ),
-          ),
-          Expanded(
-            child: Padding(
-              padding: const EdgeInsets.only(top: 1),
-              child: Text(value, style: theme.textTheme.bodyMedium),
-            ),
-          ),
-          if (copyValue != null && copyValue.isNotEmpty)
-            IconButton(
-              tooltip: '复制$label',
-              icon: const Icon(Icons.copy_outlined, size: 18),
-              visualDensity: VisualDensity.compact,
-              onPressed: () => _copy(copyValue),
-            ),
-          ?trailing,
         ],
       ),
     );

@@ -6,6 +6,7 @@ import 'package:uuid/uuid.dart';
 
 import '../models/document.dart';
 import '../services/document_repository.dart';
+import '../services/ocr/field_dedup.dart';
 import '../services/ocr/ocr_flow.dart';
 import '../services/ocr/ocr_models.dart';
 import '../services/ocr/parser_base.dart';
@@ -190,9 +191,21 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
     };
   }
 
-  /// 结构化字段（去掉核心输入框已覆盖的）。
-  List<FieldDef> get _structuredFields =>
-      _schema.where((d) => !_coveredKeys.contains(d.key)).toList();
+  /// 结构化字段（去掉核心输入框已覆盖的，以及与核心号码重复的号码类字段，
+  /// 如通用“号码”与“证件号码”输入框值相同就不重复展示）。
+  List<FieldDef> get _structuredFields {
+    final numberNorm = normalizeFieldValue(_numberController.text);
+    return _schema.where((d) {
+      if (_coveredKeys.contains(d.key)) return false;
+      if (numberNorm.isNotEmpty && numberFieldKeys.contains(d.key)) {
+        final current = _fieldControllers[d.key]?.text ??
+            _fields[d.key] ??
+            '';
+        if (normalizeFieldValue(current) == numberNorm) return false;
+      }
+      return true;
+    }).toList();
+  }
 
   /// 按当前类型重建结构化字段输入框（保留已有的值）。
   void _rebuildFieldControllers() {
@@ -222,27 +235,85 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
   }
 
   Future<void> _addPhoto(ImageSourceKind kind) async {
+    // 按证件类型限量：身份证等 2 张、户口本 10 张；到上限时明确提示。
+    final max = maxPhotosForType(_typeId ?? '');
+    final remaining = max - _photos.length;
+    if (remaining <= 0) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('该类型最多添加 $max 张照片')),
+      );
+      return;
+    }
     final docId = widget.doc?.id ?? 'pending-${_uuid.v4()}';
     // 选图可能要等 iCloud 下载原图：显示等待状态，失败时给明确提示。
-    final photo = await PhotoAddFlow.pickWithProgress<DocumentPhoto>(
+    if (kind == ImageSourceKind.camera) {
+      final photo = await PhotoAddFlow.pickWithProgress<DocumentPhoto>(
+        context,
+        progressLabel: '正在处理照片…',
+        pick: () =>
+            _photoService.takePhotoToSandbox(docId, _nextPhotoLabel()),
+      );
+      if (photo == null || !mounted) return;
+      setState(() {
+        _photos = [..._photos, photo];
+        _stagedPhotoIds.add(photo.id);
+      });
+      await _recognizePhoto(photo);
+      return;
+    }
+    final added = await PhotoAddFlow.pickWithProgress<List<DocumentPhoto>>(
       context,
-      progressLabel:
-          kind == ImageSourceKind.camera ? '正在处理照片…' : '正在从 iCloud 下载原图…',
-      pick: () async {
-        if (kind == ImageSourceKind.camera) {
-          return _photoService.takePhotoToSandbox(docId, _nextPhotoLabel());
-        }
-        return _photoService.pickFromGalleryToSandbox(
-            docId, _nextPhotoLabel());
-      },
+      progressLabel: '正在从 iCloud 下载原图…',
+      pick: () => _photoService.pickMultipleFromGalleryToSandbox(
+        docId,
+        _photos.length,
+        maxCount: remaining,
+      ),
     );
-    if (photo == null || !mounted) return;
-    final newPhoto = photo;
+    if (added == null || added.isEmpty || !mounted) return;
     setState(() {
-      _photos = [..._photos, newPhoto];
-      _stagedPhotoIds.add(newPhoto.id);
+      _photos = [..._photos, ...added];
+      for (final photo in added) {
+        _stagedPhotoIds.add(photo.id);
+      }
     });
-    await _recognizePhoto(newPhoto);
+    await _recognizePhotos(added);
+  }
+
+  /// 对多张新照片做 OCR 识别并合并到表单：只弹一次框、逐张识别后合并。
+  /// 新建且未手动选过类型时，先用第一张自动判断证件类型并预选。
+  Future<void> _recognizePhotos(List<DocumentPhoto> photos) async {
+    if (!mounted) return;
+    final paths = photos.map((p) => p.path).toList();
+    if (_isNew && !_typeManuallySelected) {
+      final result = await OcrFlow.recognizePhotosAutoType(
+        context,
+        photoPaths: paths,
+        fallbackTypeKey: _typeId ?? 'id_card',
+      );
+      if (result == null || !mounted) return;
+      if (result.typeKey != _typeId) {
+        final match = _types.where((t) => t.id == result.typeKey);
+        setState(() => _typeId = result.typeKey);
+        if (match.isNotEmpty && mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('已识别为${match.first.name}')),
+          );
+        }
+      }
+      _applyParsed(result.parsed);
+      return;
+    }
+    final typeKey = _typeId;
+    if (typeKey == null || !mounted) return;
+    final parsed = await OcrFlow.recognizePhotos(
+      context,
+      typeKey: typeKey,
+      photoPaths: paths,
+    );
+    if (parsed == null || !mounted) return;
+    _applyParsed(parsed);
   }
 
   /// 对一张照片做 OCR 识别并合并到表单。
@@ -420,6 +491,8 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
   }
 
   void _showAddPhotoSheet() {
+    final max = maxPhotosForType(_typeId ?? '');
+    final remaining = max - _photos.length;
     showModalBottomSheet<void>(
       context: context,
       builder: (context) => SafeArea(
@@ -446,6 +519,7 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
             ListTile(
               leading: const Icon(Icons.photo_library_outlined),
               title: const Text('从相册选择'),
+              subtitle: Text('本次最多选 $remaining 张'),
               onTap: () {
                 Navigator.of(context).pop();
                 _addPhoto(ImageSourceKind.gallery);
@@ -690,6 +764,13 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
                             style: theme.textTheme.bodySmall?.copyWith(
                               color:
                                   theme.colorScheme.onSurfaceVariant,
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            '该类型最多添加 ${maxPhotosForType(_typeId ?? '')} 张照片，已添加 ${_photos.length} 张',
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: theme.colorScheme.onSurfaceVariant,
                             ),
                           ),
                           const SizedBox(height: 12),
@@ -953,7 +1034,7 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
     final lowConfidence = confidence < 0.6;
     final issue = _showFieldErrors ? _fieldIssues[def.key] : null;
     return Padding(
-      padding: const EdgeInsets.only(bottom: 16),
+      padding: const EdgeInsets.only(bottom: 12),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -982,19 +1063,27 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
                 ),
               ],
               const Spacer(),
-              IconButton(
-                tooltip: '复制${def.label}',
-                icon: const Icon(Icons.copy_outlined, size: 20),
-                onPressed: () async {
-                  final text =
-                      _fieldControllers[def.key]?.text.trim() ?? '';
-                  if (text.isEmpty) return;
-                  await Clipboard.setData(ClipboardData(text: text));
-                  if (!context.mounted) return;
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(content: Text('已复制')),
-                  );
-                },
+              // 复制按钮与标签同一行、收紧到 32×28，不撑高行高。
+              SizedBox(
+                width: 32,
+                height: 28,
+                child: IconButton(
+                  tooltip: '复制${def.label}',
+                  padding: EdgeInsets.zero,
+                  constraints:
+                      const BoxConstraints.tightFor(width: 32, height: 28),
+                  icon: const Icon(Icons.copy_outlined, size: 18),
+                  onPressed: () async {
+                    final text =
+                        _fieldControllers[def.key]?.text.trim() ?? '';
+                    if (text.isEmpty) return;
+                    await Clipboard.setData(ClipboardData(text: text));
+                    if (!context.mounted) return;
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(content: Text('已复制')),
+                    );
+                  },
+                ),
               ),
             ],
           ),

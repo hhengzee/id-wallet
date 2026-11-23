@@ -311,17 +311,143 @@ double _crossLineConfidence(List<OcrLine> lines, String matched) {
   return (value: m.group(0)!, confidence: hit.confidence);
 }
 
-/// 查找姓名：标签后的 2~10 个汉字；或护照拼音（全大写字母+空格）。
+/// 姓名里不可能出现的字段标签词：用于判断一段汉字到底是姓名，
+/// 还是下一字段的标签（或标签与姓名粘在了一起）。
+const List<String> _nameStopLabels = [
+  '姓名',
+  '性别',
+  '民族',
+  '出生',
+  '住址',
+  '地址',
+  '现住址',
+  '公民',
+  '身份',
+  '证件',
+  '号码',
+  '签发',
+  '有效',
+  '户主',
+  '户号',
+  '户别',
+  '发卡',
+  '准驾',
+  '初次',
+  '持卡人',
+];
+
+/// 从一段连续汉字里切出姓名（2~4 个汉字）。
+/// - 开头就是字段标签词时返回 null（这段根本不是姓名）；
+/// - 姓名后紧跟下一字段标签时，在标签前截断（如“张三性别男”→“张三”）；
+/// - 超过 4 字时只取前 4 字（中文姓名一般 2~4 字）。
+String? _nameFromRun(String run) {
+  if (run.length < 2) return null;
+  for (final stop in _nameStopLabels) {
+    if (run.startsWith(stop)) return null;
+  }
+  for (var cut = 2; cut <= 4 && cut < run.length; cut++) {
+    final rest = run.substring(cut);
+    if (_nameStopLabels.any(rest.startsWith)) {
+      return run.substring(0, cut);
+    }
+  }
+  if (run.length > 4) return run.substring(0, 4);
+  return run;
+}
+
+/// 查找姓名：标签后的 2~4 个汉字。
+///
+/// 真机上 Vision 常把“姓名”和名字拆成两个识别行（标签独占一行、
+/// 名字独占一行，或标签与名字之间插空格），只靠“同行标签+值”会漏检，
+/// 因此按顺序尝试多层兜底：
+/// 1. 同行“标签+值”（如“姓名张三”）；
+/// 2. 全文去空白后“标签+值”（标签与名字之间插了空格，如“姓 名 张 三”）；
+/// 3. 标签独占一行，名字在下一行或同行右侧（包围盒相邻）；
+/// 4. 名字独占一行、附近（±2 行）有性别/民族/出生/号码等字段。
+/// 始终只取 2~4 个汉字，不编造。
 ({String value, double confidence})? findName(
   List<OcrLine> lines, {
   List<String> labels = const ['姓名'],
 }) {
+  // 1. 同行“标签+值”。
   final hit = valueAfterLabel(lines, labels);
-  if (hit == null) return null;
-  final m =
-      RegExp(r'^[\u4e00-\u9fa5]{2,10}').firstMatch(hit.value);
-  if (m != null) return (value: m.group(0)!, confidence: hit.confidence);
+  if (hit != null) {
+    final run =
+        RegExp(r'^[\u4e00-\u9fa5]+').firstMatch(
+          hit.value.replaceAll(RegExp(r'\s+'), ''),
+        );
+    if (run != null) {
+      final name = _nameFromRun(run.group(0)!);
+      if (name != null) {
+        return (value: name, confidence: hit.confidence);
+      }
+    }
+  }
+
+  // 2. 全文去空白后“标签+值”。
+  final compact = _compactText(lines);
+  for (final label in labels) {
+    final idx = compact.indexOf(label);
+    if (idx < 0) continue;
+    final after = compact.substring(idx + label.length);
+    final run = RegExp(r'^[\u4e00-\u9fa5]+').firstMatch(after);
+    if (run == null) continue;
+    final name = _nameFromRun(run.group(0)!);
+    if (name == null) continue;
+    return (
+      value: name,
+      confidence: _crossLineConfidence(lines, '$label$name'),
+    );
+  }
+
+  // 3. 标签独占一行：名字在下一行，或同行右侧（包围盒相邻）。
+  for (var i = 0; i < lines.length; i++) {
+    final text = normalizeLine(lines[i].text);
+    final isLabelAlone = labels.any((label) {
+      final rest = text.replaceAll(label, '').trim();
+      return text == label ||
+          (text.startsWith(label) &&
+              RegExp(r'^[:：\s·•\-]*$').hasMatch(rest));
+    });
+    if (!isLabelAlone) continue;
+    // 下一行 / 下两行。
+    for (var j = i + 1; j < lines.length && j <= i + 2; j++) {
+      final candidate = _bareNameLine(lines[j]);
+      if (candidate != null) return candidate;
+    }
+    // 同行右侧（包围盒）：同一行、且在标签行右边的行。
+    for (var j = 0; j < lines.length; j++) {
+      if (j == i) continue;
+      final line = lines[j];
+      if (!lines[i].hasBox || !line.hasBox) continue;
+      if (!lines[i].isSameRowAs(line)) continue;
+      if (line.x <= lines[i].x + lines[i].width) continue;
+      final candidate = _bareNameLine(line);
+      if (candidate != null) return candidate;
+    }
+  }
+
+  // 4. 名字独占一行：附近有性别/民族/出生/号码等字段。
+  const neighborHints = ['性别', '民族', '出生', '公民身份号码', '身份证号'];
+  for (var i = 0; i < lines.length; i++) {
+    final text = normalizeLine(lines[i].text);
+    if (!neighborHints.any(text.contains)) continue;
+    for (var j = i - 2; j <= i + 2; j++) {
+      if (j < 0 || j >= lines.length || j == i) continue;
+      final candidate = _bareNameLine(lines[j]);
+      if (candidate != null) return candidate;
+    }
+  }
   return null;
+}
+
+/// 一行恰好就是一个 2~4 字的中文姓名（去空白后整行匹配），且不是字段标签词。
+/// 姓名独占一行时用。
+({String value, double confidence})? _bareNameLine(OcrLine line) {
+  final compact = normalizeLine(line.text).replaceAll(RegExp(r'\s+'), '');
+  if (!RegExp(r'^[\u4e00-\u9fa5]{2,4}$').hasMatch(compact)) return null;
+  if (_nameFromRun(compact) == null) return null;
+  return (value: compact, confidence: line.confidence);
 }
 
 /// 下一字段的标签开头（用于截断地址延续行）。
@@ -411,6 +537,10 @@ bool _startsWithFieldLabel(String text) {
     value = combined;
     appended++;
   }
+  if (value.isEmpty) return null;
+  // 中文地址里不应有空格：Vision 常在汉字间插空格（如“北京市 东城区”），
+  // 跨行拼接时也可能带入空格，统一全部去掉。
+  value = value.replaceAll(RegExp(r'\s+'), '');
   if (value.isEmpty) return null;
   return (value: value, confidence: lines[labelIdx].confidence);
 }
