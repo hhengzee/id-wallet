@@ -9,6 +9,10 @@ import 'package:id_wallet/services/lock_service.dart';
 /// 背景：上一轮 _init 里直接调 _tryBiometrics（首帧前调 LAContext
 /// 弹窗可能不出），且 failed 分支只显示错误、没有任何进 PIN 的入口，
 /// 用户连续失败多次后卡住。
+///
+/// 本轮锁屏按随身卡夹参考图重做（简洁）：模糊卡片堆叠背景、顶部黑色
+/// 圆角方块里的绿色 Face ID 笑脸、锁 +“证件夹夹”+ 一句说明、下方
+/// 验证状态；“再试一次”只在失败后出现，不常驻。
 
 class FakeLockAuth implements LockAuth {
   BiometricKind kind = BiometricKind.face;
@@ -73,15 +77,16 @@ void main() {
 
     // 第 1 次自动弹：失败，仍在生物识别页。
     expect(fake.authenticateCalls, 1);
-    expect(find.text('请验证面容 ID'), findsOneWidget);
+    expect(find.text('证件夹夹'), findsOneWidget);
+    expect(find.text('解锁后才能查看卡片内容'), findsOneWidget);
 
     // 手动重试 2 次：第 2 次仍显示错误，第 3 次切到 PIN。
-    await tester.tap(find.text('重新验证面容 ID'));
+    await tester.tap(find.text('再试一次'));
     await tester.pumpAndSettle();
     expect(fake.authenticateCalls, 2);
     expect(find.textContaining('验证未通过'), findsOneWidget);
 
-    await tester.tap(find.text('重新验证面容 ID'));
+    await tester.tap(find.text('再试一次'));
     await tester.pumpAndSettle();
     expect(fake.authenticateCalls, 3);
     expect(find.text('请输入解锁密码'), findsOneWidget);
@@ -102,9 +107,23 @@ void main() {
     await pumpLock(tester, fake, onUnlocked: () => unlocked = true);
 
     expect(fake.authenticateCalls, 1);
-    expect(find.text('请验证面容 ID'), findsOneWidget);
+    expect(find.text('证件夹夹'), findsOneWidget);
+    // 失败 1 次：仍在生物识别页，出现“再试一次”，不切 PIN。
+    expect(find.text('再试一次'), findsOneWidget);
     expect(find.text('请输入解锁密码'), findsNothing);
     expect(unlocked, isFalse);
+  });
+
+  testWidgets('生物识别页简洁：失败前没有常驻重验证按钮', (tester) async {
+    final fake = FakeLockAuth()..results = [BiometricResult.success];
+    var unlocked = false;
+    await pumpLock(tester, fake, onUnlocked: () => unlocked = true);
+    expect(unlocked, isTrue);
+    expect(find.text('证件夹夹'), findsOneWidget);
+    expect(find.text('解锁后才能查看卡片内容'), findsOneWidget);
+    expect(find.text('再试一次'), findsNothing);
+    expect(find.text('重新验证面容 ID'), findsNothing);
+    expect(find.byType(FaceIdGlyph), findsWidgets);
   });
 
   testWidgets('系统锁定（biometryLockout）立即切到 PIN', (tester) async {
@@ -127,9 +146,9 @@ void main() {
     var unlocked = false;
     await pumpLock(tester, fake, onUnlocked: () => unlocked = true);
 
-    await tester.tap(find.text('重新验证面容 ID'));
+    await tester.tap(find.text('再试一次'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('重新验证面容 ID'));
+    await tester.tap(find.text('再试一次'));
     await tester.pumpAndSettle();
     expect(find.text('请输入解锁密码'), findsOneWidget);
 

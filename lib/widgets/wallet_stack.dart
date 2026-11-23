@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:math' show pi, sin;
 import 'dart:ui' show lerpDouble;
 
 import 'package:flutter/material.dart';
@@ -20,8 +21,10 @@ import 'glass.dart';
 /// - 上下滑动切换卡片：手指 1:1 跟手（卡片位置直接由手势驱动，不经过弹簧），
 ///   松手时按释放速度做动量投射（Apple 指数衰减公式），就近吸附到整张卡，
 ///   吸附弹簧带上释放速度（阻尼比 0.8，响应 0.35s），中途可随时再抓起反向；
-/// - 点一张卡展开：卡片滑到上方放大，下方展开信息面板，其余卡收到底部只露
+/// - 点一张卡展开：卡片滑到上方，下方展开信息面板，其余卡收到底部只露
 ///   标题边；再点或下滑收起；展开/收起用临界阻尼弹簧（阻尼比 1.0）；
+/// - 堆叠里的卡片永远一样大：不随位置缩小、不压暗；滑动切换时卡片之间
+///   的间距拉开（最大 +15%），距离感只用间距表达，不缩放；
 /// - 卡片右滑超过阈值：弹出删除确认（防误删），取消则弹簧弹回；
 /// - 长按拖动：卡片跟手上下移动，越过中线时其他卡让位（弹簧滑开），
 ///   松手后顺序写库，下次打开仍是这个顺序；
@@ -56,6 +59,10 @@ int snapCarouselIndex({
 
 /// 右滑删除的触发阈值（px）。
 const double kSwipeDeleteThreshold = 110;
+
+/// 滑动切换时卡片间距的拉开幅度（相对 peekHeight）：静止时为 0，
+/// 切换途中最大 +15%，卡片之间散开——距离感只用间距表达，不缩放。
+const double kCarouselSpread = 0.15;
 
 /// 下滑收起的触发阈值（px，速度够快时放宽）。
 const double kCollapseDragThreshold = 90;
@@ -294,12 +301,21 @@ class _WalletStackState extends State<WalletStack>
     }
   }
 
+  /// 轮播时两张卡之间的实际间距：静止（吸附到位）时等于 peekHeight；
+  /// 滑动切换途中按切换进度拉开（最大 +15%），卡片之间散开——
+  /// 距离感只用间距表达，所有卡片始终同样大小，不缩放、不压暗。
+  double _carouselPitch() {
+    final s = _offsetController.value;
+    final frac = s - s.floorToDouble();
+    return widget.peekHeight * (1 + kCarouselSpread * sin(pi * frac));
+  }
+
   /// 某张卡在当前状态下的目标 top（不含位移补偿）。
   double _computeTop(String id) {
     final index = _displayDocs.indexWhere((d) => d.id == id);
     if (index < 0) return 0;
     final s = _offsetController.value;
-    final carouselTop = (index - s) * widget.peekHeight;
+    final carouselTop = (index - s) * _carouselPitch();
     double expandedTop;
     if (!_expanded) {
       expandedTop = carouselTop;
@@ -331,23 +347,6 @@ class _WalletStackState extends State<WalletStack>
   /// 某张卡的屏上 top（含位移补偿）。
   double _visualTop(String id) =>
       _computeTop(id) + _topOffsetController(id).value;
-
-  double _cardScale(String id) {
-    if (id == _reorderDocId) return 1.05;
-    final index = _displayDocs.indexWhere((d) => d.id == id);
-    if (index < 0) return 1;
-    final depth = (index - _offsetController.value).clamp(0.0, 3.0);
-    final carouselScale = 1.0 - 0.04 * depth;
-    return lerpDouble(carouselScale, 1.0, _expandController.value)!;
-  }
-
-  double _cardDim(String id) {
-    final index = _displayDocs.indexWhere((d) => d.id == id);
-    if (index < 0) return 0;
-    final depth = (index - _offsetController.value).clamp(0.0, 3.0);
-    final carouselDim = 0.09 * depth;
-    return lerpDouble(carouselDim, 0.0, _expandController.value)!;
-  }
 
   // ---------- 轮播拖动 / 下滑收起（整叠纵向手势） ----------
 
@@ -534,7 +533,7 @@ class _WalletStackState extends State<WalletStack>
     final index = _displayDocs.indexWhere((d) => d.id == doc.id);
     if (index < 0) return;
     _reorderDocId = doc.id;
-    _grabSlotTop = (index - _offsetController.value) * widget.peekHeight;
+    _grabSlotTop = (index - _offsetController.value) * _carouselPitch();
     _reorderSettling = false;
     _reorderController.value = 0;
     HapticFeedback.mediumImpact();
@@ -548,7 +547,7 @@ class _WalletStackState extends State<WalletStack>
     // 越过中线就换位：被挤走的卡由位移补偿弹簧滑开。
     final draggedTop = _grabSlotTop + _reorderController.value;
     final s = _offsetController.value;
-    final targetIndex = ((draggedTop / widget.peekHeight) + s)
+    final targetIndex = ((draggedTop / _carouselPitch()) + s)
         .round()
         .clamp(0, _displayDocs.length - 1);
     final currentIndex =
@@ -569,7 +568,7 @@ class _WalletStackState extends State<WalletStack>
     // 再弹簧把余量收到 0）。
     final index = _displayDocs.indexWhere((d) => d.id == doc.id);
     final slotTop =
-        (index - _offsetController.value) * widget.peekHeight;
+        (index - _offsetController.value) * _carouselPitch();
     final visualTop = _grabSlotTop + _reorderController.value;
     _reorderSettling = true;
     _reorderController.value = visualTop - slotTop;
@@ -703,8 +702,6 @@ class _WalletStackState extends State<WalletStack>
     // 记录不含下滑位移的 top：位移补偿只比较“布局目标位置”，
     // 下滑位移是临时手势量，不参与补偿计算。
     _lastVisualTop[doc.id] = _visualTop(doc.id);
-    final scale = _cardScale(doc.id);
-    final dim = _cardDim(doc.id);
     final swipeDx =
         doc.id == _swipeDocId ? _swipeController.value : 0.0;
     final isReordering = doc.id == _reorderDocId;
@@ -766,45 +763,28 @@ class _WalletStackState extends State<WalletStack>
             ),
           Transform.translate(
             offset: Offset(swipeDx, 0),
-            child: Transform.scale(
-              scale: scale,
-              alignment: Alignment.center,
-              child: Stack(
-                children: [
-                  withGestures,
-                  // 后方卡片压暗：越靠后越暗（Wallet 视频里后方卡片逐张缩小变暗）。
-                  if (dim > 0.005)
-                    Positioned.fill(
-                      child: IgnorePointer(
-                        child: Container(
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(20),
-                            color:
-                                Colors.black.withValues(alpha: dim),
-                          ),
+            child: Stack(
+              children: [
+                withGestures,
+                // 长按拖动中的卡：提起来（更强的阴影；不放大，卡片始终一样大）。
+                if (isReordering)
+                  Positioned.fill(
+                    child: IgnorePointer(
+                      child: Container(
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(20),
+                          boxShadow: [
+                            BoxShadow(
+                              color: Colors.black.withValues(alpha: 0.3),
+                              blurRadius: 24,
+                              offset: const Offset(0, 12),
+                            ),
+                          ],
                         ),
                       ),
                     ),
-                  // 长按拖动中的卡：提起来（更强的阴影 + 轻微放大已由 scale 处理）。
-                  if (isReordering)
-                    Positioned.fill(
-                      child: IgnorePointer(
-                        child: Container(
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(20),
-                            boxShadow: [
-                              BoxShadow(
-                                color: Colors.black.withValues(alpha: 0.3),
-                                blurRadius: 24,
-                                offset: const Offset(0, 12),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
-                ],
-              ),
+                  ),
+              ],
             ),
           ),
         ],

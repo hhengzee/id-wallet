@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:id_wallet/models/document.dart';
+import 'package:id_wallet/widgets/document_card.dart';
 import 'package:id_wallet/widgets/wallet_stack.dart';
 
 /// WalletStack 测试：吸附计算（纯函数）与四种手势
@@ -9,6 +10,9 @@ import 'package:id_wallet/widgets/wallet_stack.dart';
 /// 背景：上一轮首页是 CustomScrollView 里的静态堆叠，没有跟手滑动；
 /// 这一轮按用户给的两段 Apple Wallet 视频重做（静止态卡片几乎全露、
 /// 间距约一整张卡高；展开态卡片置顶 + 信息面板 + 其余卡收到底部）。
+///
+/// 本轮（卡片一样大）：后方卡不再缩小/压暗，所有卡片始终同样大小；
+/// 滑动切换时卡片之间间距拉开（最大 +15%），距离感只用间距表达。
 
 DocumentRecord fakeDoc(String id, String label) => DocumentRecord(
       id: id,
@@ -201,6 +205,47 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.text('复制全部'), findsNothing);
+    });
+
+    testWidgets('堆叠里的卡片一样大：后方卡不缩小、不压暗', (tester) async {
+      await pumpStack(tester);
+      final sizes = [
+        for (var i = 0; i < 3; i++)
+          tester.getSize(find.byType(WalletCard).at(i)),
+      ];
+      for (final size in sizes) {
+        expect(size.width, sizes.first.width);
+        expect(size.height, sizes.first.height);
+      }
+      // 卡面不压暗：没有黑色遮罩层。
+      expect(find.byWidgetPredicate((w) {
+        if (w is! Container) return false;
+        final decoration = w.decoration;
+        if (decoration is! BoxDecoration) return false;
+        final color = decoration.color;
+        return color != null && color.a > 0 && color.r == 0 && color.g == 0;
+      }), findsNothing);
+    });
+
+    testWidgets('滑动途中卡片间距拉开、卡片仍一样大', (tester) async {
+      await pumpStack(tester);
+      final center = tester.getCenter(find.text('证件一').first);
+      final gesture = await tester.startGesture(center);
+      // 小步递增移动（模拟手指滑动），每次 pump。
+      for (var i = 0; i < 5; i++) {
+        await gesture.moveBy(const Offset(0, -20));
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+      // 切换途中（s≈0.53）：间距从 190 拉开到约 218，卡片尺寸不变。
+      final gap = topOf(tester, '证件二') - topOf(tester, '证件一');
+      expect(gap, greaterThan(200));
+      expect(tester.getSize(find.byType(WalletCard).at(0)),
+          tester.getSize(find.byType(WalletCard).at(1)));
+      await gesture.up();
+      await tester.pumpAndSettle();
+      // 吸附到位后间距回到 190。
+      final settledGap = topOf(tester, '证件二') - topOf(tester, '证件一');
+      expect(settledGap, closeTo(190, 2));
     });
 
     testWidgets('右滑超过阈值：弹出删除确认；取消则不删', (tester) async {

@@ -315,7 +315,7 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
                   doc: _doc,
                   typeName: _typeName,
                   typeIcon: _typeIcon,
-                  title: cardTitleFor(_doc, _typeName),
+                  title: _doc.label,
                   showNumber: _showNumber,
                   heroTag: 'card-${_doc.id}',
                 ),

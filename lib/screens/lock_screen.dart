@@ -1,3 +1,6 @@
+import 'dart:math' show pi;
+import 'dart:ui' show ImageFilter;
+
 import 'package:flutter/material.dart';
 
 import '../services/lock_service.dart';
@@ -331,28 +334,124 @@ class _LockScreenState extends State<LockScreen> with WidgetsBindingObserver {
     );
   }
 
+  /// 面容识别页（参考随身卡夹锁屏，简洁）：模糊的卡片堆叠背景、
+  /// 顶部黑色圆角方块里的绿色 Face ID 笑脸、锁 + 应用名 + 一句说明、
+  /// 下方验证状态。常驻按钮一个不要；失败后才出现“再试一次”，
+  /// 多次失败自动切 PIN（逻辑不变）。
   Widget _buildBiometric(BuildContext context, ThemeData theme) {
-    return _lockPanel(context, [
-      Icon(
-        _isFace ? Icons.face : Icons.fingerprint,
-        size: 72,
-        color: theme.colorScheme.primary,
+    return Scaffold(
+      body: Stack(
+        fit: StackFit.expand,
+        children: [
+          const _LockBlurredBackdrop(),
+          SafeArea(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.center,
+              children: [
+                const SizedBox(height: 56),
+                Container(
+                  width: 120,
+                  height: 120,
+                  decoration: BoxDecoration(
+                    color: Colors.black,
+                    borderRadius: BorderRadius.circular(28),
+                    boxShadow: [
+                      BoxShadow(
+                        color: Colors.black.withValues(alpha: 0.25),
+                        blurRadius: 24,
+                        offset: const Offset(0, 10),
+                      ),
+                    ],
+                  ),
+                  child: const Center(
+                    child: FaceIdGlyph(size: 64),
+                  ),
+                ),
+                const SizedBox(height: 44),
+                const Icon(Icons.lock, size: 30, color: Colors.black87),
+                const SizedBox(height: 14),
+                Text(
+                  '证件夹夹',
+                  style: AppText.display(context).copyWith(
+                    color: Colors.black87,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  '解锁后才能查看卡片内容',
+                  style: AppText.subhead(context).copyWith(
+                    color: theme.colorScheme.onSurfaceVariant,
+                  ),
+                ),
+                const Spacer(),
+                _biometricStatus(context, theme),
+                const SizedBox(height: 96),
+              ],
+            ),
+          ),
+        ],
       ),
-      const SizedBox(height: 24),
-      _lockTitle(context, theme, '请验证$_bioName'),
-      const SizedBox(height: 8),
-      _lockSubtitle(context, theme, '验证身份后才能查看您的证件'),
-      const SizedBox(height: 16),
-      _lockError(context, theme),
-      const SizedBox(height: 16),
-      GlassButton(
-        label: _busy ? '验证中…' : '重新验证$_bioName',
-        icon: _isFace ? Icons.face : Icons.fingerprint,
-        onPressed: _busy ? null : _tryBiometric,
-      ),
-      const SizedBox(height: 24),
-      _lockFootnote(context, theme),
-    ]);
+    );
+  }
+
+  /// 验证状态行：验证中显示绿色 Face ID 图标 +“正在验证身份...”；
+  /// 失败后显示错误文案 +“再试一次”（只在失败后出现，不常驻）；
+  /// 其余时间留空，不堆按钮和文字。
+  Widget _biometricStatus(BuildContext context, ThemeData theme) {
+    const green = Color(0xFF34C759);
+    if (_busy) {
+      return Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          FaceIdGlyph(
+            size: 52,
+            color: green.withValues(alpha: 0.75),
+          ),
+          const SizedBox(height: 16),
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const SizedBox(
+                width: 14,
+                height: 14,
+                child: CircularProgressIndicator(
+                  strokeWidth: 2,
+                  color: green,
+                ),
+              ),
+              const SizedBox(width: 8),
+              const Text(
+                '正在验证身份...',
+                style: TextStyle(
+                  color: green,
+                  fontSize: 15,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+            ],
+          ),
+        ],
+      );
+    }
+    if (_error == null) return const SizedBox.shrink();
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(
+          _error!,
+          textAlign: TextAlign.center,
+          style: theme.textTheme.bodyMedium?.copyWith(
+            color: theme.colorScheme.error,
+          ),
+        ),
+        const SizedBox(height: 12),
+        TextButton(
+          onPressed: _tryBiometric,
+          child: const Text('再试一次'),
+        ),
+      ],
+    );
   }
 
   Widget _buildPinUnlock(BuildContext context, ThemeData theme) {
@@ -422,5 +521,165 @@ class _LockScreenState extends State<LockScreen> with WidgetsBindingObserver {
       const SizedBox(height: 24),
       _lockFootnote(context, theme),
     ]);
+  }
+}
+
+/// Face ID 笑脸线条图标（苹果 Face ID 标志的线条画法）：
+/// 四角取景框 + 两只眼睛 + 鼻 + 微笑弧，绿色描边。
+class FaceIdGlyph extends StatelessWidget {
+  const FaceIdGlyph({
+    super.key,
+    this.size = 64,
+    this.color = const Color(0xFF34C759),
+  });
+
+  final double size;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      width: size,
+      height: size,
+      child: CustomPaint(
+        painter: _FaceIdGlyphPainter(
+          color: color,
+          strokeWidth: size * 0.07,
+        ),
+      ),
+    );
+  }
+}
+
+class _FaceIdGlyphPainter extends CustomPainter {
+  _FaceIdGlyphPainter({required this.color, required this.strokeWidth});
+
+  final Color color;
+  final double strokeWidth;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = strokeWidth
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round;
+    final w = size.width;
+    final h = size.height;
+    final inset = w * 0.05;
+    final arm = w * 0.20;
+    Path corner(double x, double y, double dx, double dy) {
+      return Path()
+        ..moveTo(x + dx * arm, y)
+        ..lineTo(x, y)
+        ..lineTo(x, y + dy * arm);
+    }
+
+    // 四角取景框。
+    canvas.drawPath(corner(inset, inset, 1, 1), paint);
+    canvas.drawPath(corner(w - inset, inset, -1, 1), paint);
+    canvas.drawPath(corner(inset, h - inset, 1, -1), paint);
+    canvas.drawPath(corner(w - inset, h - inset, -1, -1), paint);
+    // 双眼：两条短竖线。
+    final eyeY = h * 0.40;
+    final eyeLen = h * 0.08;
+    canvas.drawLine(
+        Offset(w * 0.36, eyeY), Offset(w * 0.36, eyeY + eyeLen), paint);
+    canvas.drawLine(
+        Offset(w * 0.64, eyeY), Offset(w * 0.64, eyeY + eyeLen), paint);
+    // 鼻：短竖线带小弯钩。
+    final nose = Path()
+      ..moveTo(w * 0.5, h * 0.47)
+      ..lineTo(w * 0.5, h * 0.57)
+      ..quadraticBezierTo(w * 0.5, h * 0.61, w * 0.54, h * 0.61);
+    canvas.drawPath(nose, paint);
+    // 微笑弧：圆的下半部分（从 36° 到 144°，经过正下方）。
+    canvas.drawArc(
+      Rect.fromCircle(center: Offset(w * 0.5, h * 0.52), radius: w * 0.16),
+      0.2 * pi,
+      0.6 * pi,
+      false,
+      paint,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _FaceIdGlyphPainter old) =>
+      old.color != color || old.strokeWidth != strokeWidth;
+}
+
+/// 锁屏背景：模拟首页卡片堆叠的高斯模糊——几张错开的彩色卡片色块
+/// 叠在浅色底上，再整体强模糊 + 蒙白（参考随身卡夹锁屏的毛玻璃背景）。
+class _LockBlurredBackdrop extends StatelessWidget {
+  const _LockBlurredBackdrop();
+
+  Widget _card({
+    required Color top,
+    required Color bottom,
+    required double topOffset,
+    required double left,
+    required double right,
+  }) {
+    return Positioned(
+      top: topOffset,
+      left: left,
+      right: right,
+      height: 200,
+      child: Container(
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(20),
+          gradient: LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: [top, bottom],
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        Container(color: const Color(0xFFE9EDF2)),
+        _card(
+          top: const Color(0xFF2563EB),
+          bottom: const Color(0xFF1E3A8A),
+          topOffset: 96,
+          left: 20,
+          right: 20,
+        ),
+        _card(
+          top: const Color(0xFF7C3AED),
+          bottom: const Color(0xFF4C1D95),
+          topOffset: 280,
+          left: 44,
+          right: 8,
+        ),
+        _card(
+          top: const Color(0xFF0D9488),
+          bottom: const Color(0xFF134E4A),
+          topOffset: 464,
+          left: 8,
+          right: 44,
+        ),
+        _card(
+          top: const Color(0xFF1F2937),
+          bottom: const Color(0xFF111827),
+          topOffset: 648,
+          left: 20,
+          right: 20,
+        ),
+        BackdropFilter(
+          filter: ImageFilter.blur(sigmaX: 28, sigmaY: 28),
+          child: Container(
+            color: Colors.white.withValues(alpha: 0.28),
+          ),
+        ),
+      ],
+    );
   }
 }

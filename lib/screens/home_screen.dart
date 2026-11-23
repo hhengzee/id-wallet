@@ -4,7 +4,6 @@ import 'package:flutter/material.dart';
 import '../models/document.dart';
 import '../services/document_repository.dart';
 import '../widgets/apple_design.dart';
-import '../widgets/document_card.dart';
 import '../widgets/glass.dart';
 import '../widgets/wallet_stack.dart';
 import 'document_detail_screen.dart';
@@ -121,9 +120,8 @@ class _HomeScreenState extends State<HomeScreen> {
     return t.isEmpty ? 'custom' : t.first.icon;
   }
 
-  /// 卡片左上角主信息：持有人姓名 + 证件类型；没有识别到姓名时用证件名称。
-  String _cardTitle(DocumentRecord doc) =>
-      cardTitleFor(doc, _typeName(doc.typeId));
+  /// 卡片左上角证件名（就是证件的显示名字；类型名在卡片右上角单独显示）。
+  String _cardTitle(DocumentRecord doc) => doc.label;
 
   void _toggleExpand(DocumentRecord doc) {
     setState(() {
