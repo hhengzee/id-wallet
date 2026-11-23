@@ -1,0 +1,156 @@
+import 'dart:io';
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:id_wallet/screens/home_screen.dart';
+import 'package:id_wallet/services/database_service.dart';
+import 'package:id_wallet/services/document_repository.dart';
+import 'package:id_wallet/widgets/glass.dart';
+import 'package:path/path.dart' as p;
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+
+/// 首页成员/类型筛选（真实 HomeScreen + 种子库）：
+/// 默认显示全部成员的卡片；成员弹层选某位成员后只显示他的卡；
+/// 类型弹层选某类型后只显示该类型的卡。
+///
+/// 注意：本文件用 LiveTestWidgetsFlutterBinding（真实时间）。
+/// 原因：widget 测试默认的 FakeAsync 区里，真实数据库的第二次
+/// 查询会死锁（实测：testWidgets 回调内第一次查询能完成，第二
+/// 次必挂；_load 连做 5 次查询，第二个就卡住，转圈永远不停；
+/// pump/runAsync 都解不开）。Live binding 下真实异步正常工作。
+/// 代价：pump 按真实时间跑，动画按真实时长走，测试稍慢。
+void main() {
+  LiveTestWidgetsFlutterBinding.ensureInitialized();
+  // 注册 iOS 的通知平台实现（测试里不跑 app 的插件注册）。
+  IOSFlutterLocalNotificationsPlugin.registerWith();
+  sqfliteFfiInit();
+  databaseFactory = databaseFactoryFfi;
+  SharedPreferences.setMockInitialValues({});
+
+  // 通知插件在测试里没有原生实现：两个通道一律返回空，
+  // 让种子用的 repo.create() 走完排期分支而不抛异常。
+  // 注意通知通道名是 dexterous.com/flutter/local_notifications。
+  const notificationsChannel = MethodChannel(
+    'dexterous.com/flutter/local_notifications',
+  );
+  const timezoneChannel = MethodChannel('flutter_timezone');
+
+  late String dbPath;
+  final repo = DocumentRepository.instance;
+
+  void mockChannels() {
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(notificationsChannel, (call) async => null);
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(timezoneChannel, (call) async {
+          if (call.method == 'getLocalTimezone') return 'UTC';
+          return null;
+        });
+  }
+
+  /// 种子：主成员“我”一张身份证，成员“宝宝”一张银行卡。
+  /// 在 setUpAll（真实异步环境）里一次建好、数据库保持打开。
+  setUpAll(() async {
+    // 通知插件 initialize 只认 iOS 配置：测试环境默认平台是
+    // Android，不覆写会直接抛错。只在种子期间临时覆写，建完
+    // 立即复位，否则每个测试后的 invariant 检查会报 debug 变量被改过。
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    dbPath = p.join(
+      Directory.systemTemp.createTempSync().path,
+      'id_wallet_home_test.db',
+    );
+    DatabaseService.debugDatabasePath = dbPath;
+    mockChannels();
+    final primary = await repo.ensurePrimaryMember();
+    final baby = await repo.createMember('宝宝');
+    await repo.create(typeId: 'id_card', label: '我的身份证', memberId: primary.id);
+    await repo.create(typeId: 'bank_card', label: '宝宝的银行卡', memberId: baby.id);
+    debugDefaultTargetPlatformOverride = null;
+  });
+
+  tearDownAll(() async {
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(notificationsChannel, null);
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(timezoneChannel, null);
+    final service = DatabaseService.instance;
+    final db = await service.database;
+    await db.close();
+    service.debugReset();
+    DatabaseService.debugDatabasePath = null;
+    final file = File(dbPath);
+    if (await file.exists()) await file.delete();
+  });
+
+  Future<void> pumpHome(WidgetTester tester) async {
+    await tester.pumpWidget(const MaterialApp(home: HomeScreen()));
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets('默认显示全部成员的卡片', (tester) async {
+    await pumpHome(tester);
+
+    expect(find.text('我的身份证'), findsOneWidget);
+    expect(find.text('宝宝的银行卡'), findsOneWidget);
+  });
+
+  testWidgets('成员弹层选“宝宝”后只显示他的卡', (tester) async {
+    await pumpHome(tester);
+
+    // 顶部左边的成员选择胶囊（InkWell，区别于弹层里的 ListTile 行）。
+    await tester.tap(find.widgetWithText(InkWell, '证件夹夹'));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.widgetWithText(ListTile, '宝宝'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('宝宝的银行卡'), findsOneWidget);
+    expect(find.text('我的身份证'), findsNothing);
+  });
+
+  testWidgets('顶部三个按钮各自独立悬浮：左成员、右设置、挨着设置的全部', (tester) async {
+    await pumpHome(tester);
+
+    // 默认测试视口 800 宽；三个按钮顶部对齐、互不重叠。
+    // 量的是磨砂玻璃外框（InkWell 在 1px 描边内侧，量它会偏 1px）。
+    Finder glassOf(Finder inner) =>
+        find.ancestor(of: inner, matching: find.byType(GlassContainer));
+    final memberGlass =
+        glassOf(find.widgetWithText(InkWell, '证件夹夹'));
+    final typeGlass = glassOf(find.widgetWithText(InkWell, '全部'));
+    final settingsGlass =
+        glassOf(find.byIcon(Icons.settings_outlined));
+    final memberTopLeft = tester.getTopLeft(memberGlass);
+    final memberTopRight = tester.getTopRight(memberGlass);
+    final typeTopLeft = tester.getTopLeft(typeGlass);
+    final typeTopRight = tester.getTopRight(typeGlass);
+    final settingsTopLeft = tester.getTopLeft(settingsGlass);
+    final settingsTopRight = tester.getTopRight(settingsGlass);
+
+    expect(memberTopLeft.dx, 16);
+    expect(memberTopLeft.dy, moreOrLessEquals(typeTopLeft.dy));
+    expect(settingsTopRight.dx, 800 - 16);
+    // 类型胶囊右缘挨着设置：设置左缘 - 间距 8 = 类型胶囊右缘。
+    expect(typeTopRight.dx, settingsTopLeft.dx - 8);
+    // 成员胶囊与类型胶囊不重叠。
+    expect(memberTopRight.dx, lessThan(typeTopLeft.dx));
+  });
+
+  testWidgets('类型弹层选“身份证”后只显示身份证', (tester) async {
+    await pumpHome(tester);
+
+    // 顶部挨着设置的类型筛选胶囊（默认“全部”）。
+    await tester.tap(find.widgetWithText(InkWell, '全部'));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.widgetWithText(ListTile, '身份证'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('我的身份证'), findsOneWidget);
+    expect(find.text('宝宝的银行卡'), findsNothing);
+  });
+}

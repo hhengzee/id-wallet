@@ -88,6 +88,50 @@ class BuiltinTypes {
 }
 
 
+/// 家庭成员：证件按成员归属，一张证件属于一位成员。
+/// 第一位创建的成员自动为主成员；迁移时已有证件默认归属主成员。
+class Member {
+  const Member({
+    required this.id,
+    required this.name,
+    required this.isPrimary,
+    required this.createdAt,
+  });
+
+  /// 迁移时为已有证件创建的主成员固定 id（幂等，重复迁移不会重复建）。
+  static const String seedPrimaryId = 'member_primary';
+
+  /// 迁移 / 首次使用时自动创建的主成员名字。
+  static const String seedPrimaryName = '我';
+
+  final String id;
+  final String name;
+  final bool isPrimary;
+  final DateTime createdAt;
+
+  Map<String, dynamic> toMap() => {
+        'id': id,
+        'name': name,
+        'is_primary': isPrimary ? 1 : 0,
+        'created_at': createdAt.millisecondsSinceEpoch,
+      };
+
+  factory Member.fromMap(Map<String, dynamic> map) => Member(
+        id: map['id'] as String,
+        name: map['name'] as String,
+        isPrimary: (map['is_primary'] as int) == 1,
+        createdAt:
+            DateTime.fromMillisecondsSinceEpoch(map['created_at'] as int),
+      );
+
+  Member copyWith({String? name, bool? isPrimary}) => Member(
+        id: id,
+        name: name ?? this.name,
+        isPrimary: isPrimary ?? this.isPrimary,
+        createdAt: createdAt,
+      );
+}
+
 /// 一条证件记录。
 class DocumentRecord {
   const DocumentRecord({
@@ -104,6 +148,7 @@ class DocumentRecord {
     required this.createdAt,
     required this.updatedAt,
     this.sortOrder = 0,
+    this.memberId,
   });
 
   final String id;
@@ -132,6 +177,9 @@ class DocumentRecord {
   /// 手动排序序号（越小越靠前）：长按拖动排序后写入数据库；
   /// 0 表示未排过序（按更新时间倒序兜底）。
   final int sortOrder;
+
+  /// 所属成员 id；null 表示迁移前的老记录（展示时按主成员处理）。
+  final String? memberId;
 
   /// 距到期天数（按日期比较，忽略时分秒）。无有效期返回 null。
   int? get daysUntilExpiry {
@@ -169,6 +217,7 @@ class DocumentRecord {
         'created_at': createdAt.millisecondsSinceEpoch,
         'updated_at': updatedAt.millisecondsSinceEpoch,
         'sort_order': sortOrder,
+        'member_id': memberId,
       };
 
   factory DocumentRecord.fromMap(Map<String, dynamic> map) {
@@ -218,6 +267,7 @@ class DocumentRecord {
       updatedAt:
           DateTime.fromMillisecondsSinceEpoch(map['updated_at'] as int),
       sortOrder: map['sort_order'] as int? ?? 0,
+      memberId: map['member_id'] as String?,
     );
   }
 
@@ -236,6 +286,7 @@ class DocumentRecord {
     bool clearOcrText = false,
     DateTime? updatedAt,
     int? sortOrder,
+    String? memberId,
   }) =>
       DocumentRecord(
         id: id,
@@ -251,6 +302,7 @@ class DocumentRecord {
         createdAt: createdAt,
         updatedAt: updatedAt ?? this.updatedAt,
         sortOrder: sortOrder ?? this.sortOrder,
+        memberId: memberId ?? this.memberId,
       );
 }
 

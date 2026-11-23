@@ -34,7 +34,7 @@ class DatabaseService {
     final path = debugDatabasePath ?? p.join(dir, 'id_wallet.db');
     return openDatabase(
       path,
-      version: 3,
+      version: 4,
       onCreate: (db, version) async {
         await db.execute('''
           CREATE TABLE document_types (
@@ -59,7 +59,16 @@ class DatabaseService {
             created_at INTEGER NOT NULL,
             updated_at INTEGER NOT NULL,
             sort_order INTEGER NOT NULL DEFAULT 0,
+            member_id TEXT,
             FOREIGN KEY (type_id) REFERENCES document_types (id)
+          )
+        ''');
+        await db.execute('''
+          CREATE TABLE members (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            is_primary INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL
           )
         ''');
         await db.execute('''
@@ -74,6 +83,8 @@ class DatabaseService {
         ''');
         await db.execute(
             'CREATE INDEX idx_documents_type ON documents (type_id)');
+        await db.execute(
+            'CREATE INDEX idx_documents_member ON documents (member_id)');
         await db.execute(
             'CREATE INDEX idx_documents_expiry ON documents (expiry_date)');
         await db.execute(
@@ -107,6 +118,43 @@ class DatabaseService {
               {'sort_order': i + 1},
               where: 'id = ?',
               whereArgs: [rows[i]['id']],
+            );
+          }
+        }
+        if (oldVersion < 4) {
+          // v4：家庭成员。新建 members 表、证件加 member_id 列；
+          // 已有证件全部归属自动创建的主成员“我”（固定 id，幂等）。
+          await db.execute('''
+            CREATE TABLE members (
+              id TEXT PRIMARY KEY,
+              name TEXT NOT NULL,
+              is_primary INTEGER NOT NULL DEFAULT 0,
+              created_at INTEGER NOT NULL
+            )
+          ''');
+          await db.execute(
+              'ALTER TABLE documents ADD COLUMN member_id TEXT');
+          await db.execute(
+              'CREATE INDEX idx_documents_member ON documents (member_id)');
+          final countRows = await db.rawQuery(
+              'SELECT COUNT(*) AS c FROM documents');
+          final docCount = (countRows.first['c'] as int?) ?? 0;
+          if (docCount > 0) {
+            final now = DateTime.now().millisecondsSinceEpoch;
+            await db.insert(
+              'members',
+              {
+                'id': Member.seedPrimaryId,
+                'name': Member.seedPrimaryName,
+                'is_primary': 1,
+                'created_at': now,
+              },
+              conflictAlgorithm: ConflictAlgorithm.ignore,
+            );
+            await db.update(
+              'documents',
+              {'member_id': Member.seedPrimaryId},
+              where: 'member_id IS NULL',
             );
           }
         }
@@ -153,6 +201,21 @@ class DatabaseService {
     final rows = await db.rawQuery(
         'SELECT COUNT(*) AS c FROM documents WHERE type_id = ?', [typeId]);
     return (rows.first['c'] as int?) ?? 0;
+  }
+
+  // ---------- 成员 ----------
+
+  /// 全部成员：主成员在最前，其余按创建时间。
+  Future<List<Member>> getAllMembers() async {
+    final db = await database;
+    final rows = await db.query('members',
+        orderBy: 'is_primary DESC, created_at ASC');
+    return rows.map(Member.fromMap).toList();
+  }
+
+  Future<void> insertMember(Member member) async {
+    final db = await database;
+    await db.insert('members', member.toMap());
   }
 
   // ---------- 证件记录 ----------
@@ -273,6 +336,7 @@ class DatabaseService {
     await db.transaction((txn) async {
       await txn.delete('photos');
       await txn.delete('documents');
+      await txn.delete('members');
       await txn.delete('document_types',
           where: 'is_builtin = 0', whereArgs: []);
     });

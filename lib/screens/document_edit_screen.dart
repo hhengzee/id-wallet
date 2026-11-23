@@ -49,6 +49,10 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
   DateTime? _issueDate;
   DateTime? _expiryDate;
 
+  /// 成员列表与当前选中的所属成员（默认主成员）。
+  List<Member> _members = [];
+  String? _memberId;
+
   /// 用户是否手动选过证件类型（下拉选择或新建类型）。
   /// 没手动选过时，拍照识别后自动判断类型并预选。
   bool _typeManuallySelected = false;
@@ -101,6 +105,9 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
   Future<void> _init() async {
     final types = await _repo.getTypes();
     final doc = widget.doc;
+    // 成员为空时先建一位主成员（“我”），保证所属成员总有可选项。
+    final primary = await _repo.ensurePrimaryMember();
+    final members = await _repo.getMembers();
     List<DocumentPhoto> photos = [];
     if (doc != null) {
       photos = await _repo.getPhotos(doc.id);
@@ -120,6 +127,10 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
     setState(() {
       _types = types;
       _typeId = doc?.typeId ?? types.first.id;
+      _members = members;
+      // 编辑已有证件：用它自己的成员；老记录 memberId 为空按主成员算；
+      // 新建：默认主成员。
+      _memberId = doc?.memberId ?? primary.id;
       _photos = photos;
       _loading = false;
     });
@@ -566,6 +577,7 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
           fields: fields,
           fieldConfidence: confidences,
           ocrText: _ocrRawText,
+          memberId: _memberId,
         );
       } else {
         doc = await _repo.update(widget.doc!.copyWith(
@@ -578,6 +590,7 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
           fields: fields,
           fieldConfidence: confidences,
           ocrText: _ocrRawText,
+          memberId: _memberId,
         ));
       }
       // 新照片入库（文件已在沙盒中，只需按证件 id 写数据库）。
@@ -823,6 +836,27 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
                           });
                           _rebuildFieldControllers();
                         }
+                      },
+                    ),
+                    const SizedBox(height: 20),
+                    _sectionTitle(context, '所属成员'),
+                    DropdownButtonFormField<String>(
+                      key: ValueKey('member-$_memberId'),
+                      initialValue: _memberId,
+                      decoration: const InputDecoration(
+                        border: OutlineInputBorder(),
+                      ),
+                      items: [
+                        for (final m in _members)
+                          DropdownMenuItem(
+                            value: m.id,
+                            child: Text(
+                              m.isPrimary ? '${m.name}（主成员）' : m.name,
+                            ),
+                          ),
+                      ],
+                      onChanged: (value) {
+                        setState(() => _memberId = value);
                       },
                     ),
                     const SizedBox(height: 20),

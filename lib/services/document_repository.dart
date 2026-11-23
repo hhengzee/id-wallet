@@ -49,6 +49,37 @@ class DocumentRepository {
     await _db.deleteType(typeId);
   }
 
+  // ---------- 成员 ----------
+
+  Future<List<Member>> getMembers() => _db.getAllMembers();
+
+  /// 主成员：is_primary 的那位；没有时返回第一位；都没有返回 null。
+  Future<Member?> getPrimaryMember() async {
+    final members = await _db.getAllMembers();
+    if (members.isEmpty) return null;
+    return members.where((m) => m.isPrimary).firstOrNull ?? members.first;
+  }
+
+  /// 确保有主成员：没有成员时创建“我”作为主成员并返回。
+  Future<Member> ensurePrimaryMember() async {
+    final primary = await getPrimaryMember();
+    if (primary != null) return primary;
+    return createMember(Member.seedPrimaryName);
+  }
+
+  /// 创建成员：当前没有任何成员时，新成员自动成为主成员。
+  Future<Member> createMember(String name) async {
+    final members = await _db.getAllMembers();
+    final member = Member(
+      id: _uuid.v4(),
+      name: name.trim(),
+      isPrimary: members.isEmpty,
+      createdAt: DateTime.now(),
+    );
+    await _db.insertMember(member);
+    return member;
+  }
+
   // ---------- 证件 ----------
 
   Future<List<DocumentRecord>> getAll() => _db.getAllDocuments();
@@ -70,6 +101,7 @@ class DocumentRepository {
     Map<String, String> fields = const {},
     Map<String, double> fieldConfidence = const {},
     String? ocrText,
+    String? memberId,
   }) async {
     final now = DateTime.now();
     final doc = DocumentRecord(
@@ -87,6 +119,8 @@ class DocumentRepository {
       updatedAt: now,
       // 新证件排到最后。
       sortOrder: await _db.getMaxDocumentSortOrder() + 1,
+      // 不指定成员时默认归属主成员（没有成员时先创建“我”）。
+      memberId: memberId ?? (await ensurePrimaryMember()).id,
     );
     await _db.insertDocument(doc);
     await _scheduleIfEnabled(doc);

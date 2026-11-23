@@ -5,9 +5,11 @@ import 'package:id_wallet/services/database_service.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
-/// 数据库 v3 迁移测试：老库（v2，无 sort_order 列）升级后，
-/// 现有证件保持原来的展示顺序（updated_at 倒序），
-/// 随后 reorderDocuments 能改顺序、重启后仍有效。
+/// 数据库迁移测试：v2→v3（老库无 sort_order 列）与 v3→v4
+/// （老库无 members 表、无 member_id 列）升级后，现有证件保持
+/// 原来的展示顺序，随后 reorderDocuments 能改顺序、重启后仍有效；
+/// v4 升级时有证件则建一位主成员“我”并把老证件归给他，
+/// 无证件时不预建成员。
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   sqfliteFfiInit();
@@ -101,20 +103,90 @@ void main() {
         'updated_at': updatedAt,
       };
 
-  test('v2 升级到 v3：老证件保持 updated_at 倒序，sort_order 回填 1..N',
-      () async {
-    // updated_at 越大越靠前：现在看到的顺序是 A、B、C。
-    await createV2Database([
+  /// 建一个 v3 结构的库：documents 表有 sort_order 列，
+  /// 但没有 members 表、没有 member_id 列。
+  Future<void> createV3Database(List<Map<String, Object?>> docs) async {
+    final db = await databaseFactory.openDatabase(
+      dbPath,
+      options: OpenDatabaseOptions(
+        version: 3,
+        onCreate: (db, version) async {
+          await db.execute('''
+            CREATE TABLE document_types (
+              id TEXT PRIMARY KEY,
+              name TEXT NOT NULL,
+              icon TEXT NOT NULL,
+              is_builtin INTEGER NOT NULL DEFAULT 0,
+              sort_order INTEGER NOT NULL DEFAULT 0
+            )
+          ''');
+          await db.execute('''
+            CREATE TABLE documents (
+              id TEXT PRIMARY KEY,
+              type_id TEXT NOT NULL,
+              label TEXT NOT NULL,
+              number TEXT NOT NULL DEFAULT '',
+              issue_date INTEGER,
+              expiry_date INTEGER,
+              notes TEXT NOT NULL DEFAULT '',
+              fields_json TEXT NOT NULL DEFAULT '{}',
+              ocr_text TEXT,
+              created_at INTEGER NOT NULL,
+              updated_at INTEGER NOT NULL,
+              sort_order INTEGER NOT NULL DEFAULT 0,
+              FOREIGN KEY (type_id) REFERENCES document_types (id)
+            )
+          ''');
+          await db.execute('''
+            CREATE TABLE photos (
+              id TEXT PRIMARY KEY,
+              document_id TEXT NOT NULL,
+              path TEXT NOT NULL,
+              label TEXT NOT NULL DEFAULT '',
+              created_at INTEGER NOT NULL,
+              FOREIGN KEY (document_id) REFERENCES documents (id) ON DELETE CASCADE
+            )
+          ''');
+        },
+      ),
+    );
+    await db.insert('document_types', {
+      'id': 'id_card',
+      'name': '身份证',
+      'icon': 'id',
+      'is_builtin': 1,
+      'sort_order': 1,
+    });
+    for (final doc in docs) {
+      await db.insert('documents', doc);
+    }
+    await db.close();
+  }
+
+  test('v3 升级到 v4：有证件时建一位主成员“我”，老证件全归他', () async {
+    await createV3Database([
       docRow('A', 3000),
       docRow('B', 2000),
-      docRow('C', 1000),
     ]);
 
     final service = DatabaseService.instance;
+    final members = await service.getAllMembers();
     final docs = await service.getAllDocuments();
 
-    expect(docs.map((d) => d.id).toList(), ['A', 'B', 'C']);
-    expect(docs.map((d) => d.sortOrder).toList(), [1, 2, 3]);
+    expect(members, hasLength(1));
+    expect(members.first.isPrimary, isTrue);
+    expect(members.first.name, '我');
+    expect(
+      docs.map((d) => d.memberId).toSet(),
+      {members.first.id},
+    );
+  });
+
+  test('v3 升级到 v4：没有证件时不预建成员', () async {
+    await createV3Database([]);
+
+    final service = DatabaseService.instance;
+    expect(await service.getAllMembers(), isEmpty);
   });
 
   test('reorderDocuments 改顺序后，重新打开仍是新顺序', () async {

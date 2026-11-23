@@ -12,10 +12,12 @@ import 'settings_screen.dart';
 
 /// 首页：苹果钱包式卡片堆叠。
 ///
-/// 布局是固定 AppBar + Column：搜索框、到期提醒、类型筛选在上方固定，
-/// 卡片堆叠占满剩余空间——堆叠区独占纵向手势（上下滑动切换卡片），
-/// 不再与外层滚动抢手势（上一轮 CustomScrollView 里堆叠的滑动
-/// 和页面滚动抢手势，卡片跟手感出不来）。
+/// 布局是 SafeArea 内 Stack：顶部三个独立的磨砂悬浮按钮（左成员选择、
+/// 右设置、挨着设置的全部类型筛选，各自独立、不连成一条）、下方
+/// Column（搜索框、到期提醒、卡片堆叠），底部两个圆形悬浮按钮
+/// （添加 / 搜索）浮在卡面之上——卡片堆叠占满剩余空间、独占纵向手势
+/// （上下滑动切换卡片），不再与外层滚动抢手势（上一轮 CustomScrollView
+/// 里堆叠的滑动和页面滚动抢手势，卡片跟手感出不来）。
 ///
 /// 手势（见 [WalletStack]）：上下滑动切换卡片（跟手 + 弹簧吸附）、
 /// 点卡展开/收起、展开时下滑收起、右滑删除（确认框）、长按拖动排序（写库）。
@@ -46,15 +48,23 @@ class _HomeScreenState extends State<HomeScreen> {
 
   final _repo = DocumentRepository.instance;
   final _searchController = TextEditingController();
+  final _searchFocusNode = FocusNode();
+
+  /// 搜索框默认收起（右下角放大镜点一下才弹出并聚焦）；
+  /// 顶部不常驻搜索框，入口只有底部两个悬浮按钮。
+  bool _searchVisible = false;
 
   List<DocumentType> _types = [];
   List<DocumentRecord> _docs = [];
   List<DocumentRecord> _expiring = [];
+  List<Member> _members = [];
 
   /// 各证件的照片张数（展开面板有照片时加高，供自适应面板高度用）。
   Map<String, int> _photoCounts = {};
   String _query = '';
   String? _selectedTypeId; // null = 全部
+  /// 当前筛选的成员 id；null = “证件夹夹”（全部成员）。
+  String? _selectedMemberId;
   bool _expiringOnly = false;
   bool _loading = true;
 
@@ -70,11 +80,212 @@ class _HomeScreenState extends State<HomeScreen> {
   @override
   void dispose() {
     _searchController.dispose();
+    _searchFocusNode.dispose();
     super.dispose();
+  }
+
+  /// 右下角放大镜：弹出搜索框并聚焦；已弹出时只聚焦。
+  void _showSearch() {
+    if (_searchVisible) {
+      _searchFocusNode.requestFocus();
+      return;
+    }
+    setState(() => _searchVisible = true);
+    WidgetsBinding.instance.addPostFrameCallback(
+      (_) => _searchFocusNode.requestFocus(),
+    );
+  }
+
+  /// 收起搜索：清空搜索词、恢复全部列表。
+  void _hideSearch() {
+    _searchController.clear();
+    _searchFocusNode.unfocus();
+    if (_query.isNotEmpty) {
+      setState(() {
+        _query = '';
+        _searchVisible = false;
+      });
+      _load();
+    } else {
+      setState(() => _searchVisible = false);
+    }
+  }
+
+  /// 成员选择器：全部成员（证件夹夹）/ 某位成员 / 添加成员。
+  /// 第一位创建的成员自动为主成员（创建时定，见仓库 createMember）。
+  void _showMemberSheet() {
+    showModalBottomSheet<void>(
+      context: context,
+      builder: (context) => SafeArea(
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const SizedBox(height: 8),
+              _sheetOption(
+                label: '证件夹夹',
+                subtitle: '全部成员',
+                selected: _selectedMemberId == null,
+                onTap: () {
+                  Navigator.of(context).pop();
+                  setState(() => _selectedMemberId = null);
+                },
+              ),
+              for (final m in _members)
+                _sheetOption(
+                  label: m.name,
+                  badge: m.isPrimary ? '主成员' : null,
+                  selected: _selectedMemberId == m.id,
+                  onTap: () {
+                    Navigator.of(context).pop();
+                    setState(() => _selectedMemberId = m.id);
+                  },
+                ),
+              const Divider(height: 1),
+              ListTile(
+                leading: const Icon(Icons.add),
+                title: const Text('添加成员'),
+                onTap: () {
+                  Navigator.of(context).pop();
+                  _addMember();
+                },
+              ),
+              const SizedBox(height: 8),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 类型筛选器：全部 + 各证件类型（带张数）。
+  void _showTypeSheet() {
+    showModalBottomSheet<void>(
+      context: context,
+      builder: (context) => SafeArea(
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const SizedBox(height: 8),
+              _sheetOption(
+                label: '全部',
+                subtitle: '${_docs.length} 张',
+                selected: _selectedTypeId == null,
+                onTap: () {
+                  Navigator.of(context).pop();
+                  setState(() {
+                    _selectedTypeId = null;
+                    _expiringOnly = false;
+                  });
+                },
+              ),
+              for (final t in _types)
+                _sheetOption(
+                  label: t.name,
+                  subtitle: '${_docs.where((d) => d.typeId == t.id).length} 张',
+                  selected: _selectedTypeId == t.id,
+                  onTap: () {
+                    Navigator.of(context).pop();
+                    setState(() {
+                      _selectedTypeId = t.id;
+                      _expiringOnly = false;
+                    });
+                  },
+                ),
+              const SizedBox(height: 8),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 底部弹层里的一行选项：名字 + 可选副标题/主成员徽标 + 选中对勾。
+  Widget _sheetOption({
+    required String label,
+    String? subtitle,
+    String? badge,
+    required bool selected,
+    required VoidCallback onTap,
+  }) {
+    final theme = Theme.of(context);
+    return ListTile(
+      title: Row(
+        children: [
+          Text(
+            label,
+            style: theme.textTheme.titleMedium?.copyWith(
+              fontWeight: selected ? FontWeight.w700 : FontWeight.w400,
+            ),
+          ),
+          if (badge != null) ...[
+            const SizedBox(width: 8),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+              decoration: BoxDecoration(
+                color: theme.colorScheme.primaryContainer,
+                borderRadius: BorderRadius.circular(999),
+              ),
+              child: Text(
+                badge,
+                style: theme.textTheme.labelSmall?.copyWith(
+                  color: theme.colorScheme.onPrimaryContainer,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+          ],
+        ],
+      ),
+      subtitle: subtitle == null ? null : Text(subtitle),
+      trailing: selected
+          ? Icon(Icons.check, color: theme.colorScheme.primary)
+          : null,
+      onTap: onTap,
+    );
+  }
+
+  /// 添加成员：输入名字后创建并立即切换到该成员（第一位自动为主成员）。
+  Future<void> _addMember() async {
+    final nameController = TextEditingController();
+    final name = await showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('添加成员'),
+        content: TextField(
+          controller: nameController,
+          autofocus: true,
+          maxLength: 8,
+          decoration: const InputDecoration(
+            labelText: '成员名字',
+            hintText: '如：宝宝、妈妈',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () =>
+                Navigator.of(context).pop(nameController.text.trim()),
+            child: const Text('添加'),
+          ),
+        ],
+      ),
+    );
+    nameController.dispose();
+    if (name == null || name.isEmpty || !mounted) return;
+    final member = await _repo.createMember(name);
+    if (!mounted) return;
+    setState(() => _selectedMemberId = member.id);
+    _load();
   }
 
   Future<void> _load() async {
     final types = await _repo.getTypes();
+    final members = await _repo.getMembers();
     final docs = _query.isEmpty
         ? await _repo.getAll()
         : await _repo.search(_query);
@@ -86,13 +297,13 @@ class _HomeScreenState extends State<HomeScreen> {
     if (!mounted) return;
     setState(() {
       _types = types;
+      _members = members;
       _docs = docs;
       _expiring = expiring;
       _photoCounts = counts;
       _loading = false;
       // 展开的证件被删掉或筛掉后，回到堆叠状态。
-      if (_expandedDocId != null &&
-          !docs.any((d) => d.id == _expandedDocId)) {
+      if (_expandedDocId != null && !docs.any((d) => d.id == _expandedDocId)) {
         _expandedDocId = null;
       }
     });
@@ -100,6 +311,18 @@ class _HomeScreenState extends State<HomeScreen> {
 
   List<DocumentRecord> get _visibleDocs {
     var list = _docs;
+    // 成员筛选：null = “证件夹夹”，看全部成员的卡片；选了成员只看他的卡。
+    // 迁移前的老证件 memberId 为空，按主成员的卡算。
+    if (_selectedMemberId != null) {
+      final primaryId = _members.where((m) => m.isPrimary).firstOrNull?.id;
+      list = list
+          .where(
+            (d) =>
+                d.memberId == _selectedMemberId ||
+                (d.memberId == null && _selectedMemberId == primaryId),
+          )
+          .toList();
+    }
     if (_expiringOnly) {
       final ids = _expiring.map((d) => d.id).toSet();
       list = list.where((d) => ids.contains(d.id)).toList();
@@ -108,6 +331,20 @@ class _HomeScreenState extends State<HomeScreen> {
       list = list.where((d) => d.typeId == _selectedTypeId).toList();
     }
     return list;
+  }
+
+  /// 顶部左边成员胶囊的名字：没筛选时显示“证件夹夹”（全部成员）。
+  String get _memberLabel {
+    if (_selectedMemberId == null) return '证件夹夹';
+    final match = _members.where((m) => m.id == _selectedMemberId);
+    return match.isEmpty ? '证件夹夹' : match.first.name;
+  }
+
+  /// 顶部类型筛选胶囊的名字：没筛选时显示“全部”。
+  String get _typeLabel {
+    if (_selectedTypeId == null) return '全部';
+    final match = _types.where((t) => t.id == _selectedTypeId);
+    return match.isEmpty ? '全部' : match.first.name;
   }
 
   String _typeName(String typeId) {
@@ -150,23 +387,20 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> _openDetail(DocumentRecord doc) async {
-    await Navigator.of(context).push(
-      ApplePageRoute(builder: (_) => DocumentDetailScreen(doc: doc)),
-    );
+    await Navigator.of(context)
+        .push(ApplePageRoute(builder: (_) => DocumentDetailScreen(doc: doc)));
     _load();
   }
 
   Future<void> _openAdd() async {
-    await Navigator.of(context).push(
-      ApplePageRoute(builder: (_) => const DocumentEditScreen()),
-    );
+    await Navigator.of(context)
+        .push(ApplePageRoute(builder: (_) => const DocumentEditScreen()));
     _load();
   }
 
   Future<void> _openSettings() async {
-    await Navigator.of(context).push(
-      ApplePageRoute(builder: (_) => const SettingsScreen()),
-    );
+    await Navigator.of(context)
+        .push(ApplePageRoute(builder: (_) => const SettingsScreen()));
     _load();
   }
 
@@ -183,201 +417,351 @@ class _HomeScreenState extends State<HomeScreen> {
       },
       child: Scaffold(
         backgroundColor: Colors.transparent,
-        // 磨砂导航栏：半透明底色 + 高斯模糊，内容在其下滚动时透出。
-        appBar: AppBar(
-          backgroundColor: Colors.transparent,
-          surfaceTintColor: Colors.transparent,
-          flexibleSpace: frostedBarBackground(context),
-          title: Text('证件夹夹', style: AppText.title(context)),
-          actions: [
-            IconButton(
-              tooltip: '设置',
-              icon: const Icon(Icons.settings_outlined),
-              onPressed: _openSettings,
-            ),
-            IconButton(
-              tooltip: '添加证件',
-              icon: const Icon(Icons.add),
-              onPressed: _openAdd,
-            ),
-          ],
-        ),
         body: GlassBackground(
-          child: Column(
-            children: [
-              // 搜索框。
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
-                child: CupertinoSearchTextField(
-                  controller: _searchController,
-                  placeholder: '搜索证件名称或号码',
-                  onChanged: (value) {
-                    setState(() => _query = value);
-                    _load();
-                  },
-                ),
-              ),
-              // 即将到期提醒条（玻璃质感提示卡）。
-              if (_expiring.isNotEmpty && _query.isEmpty)
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
-                  child: PressScale(
-                    child: GlassContainer(
-                      borderRadius: 14,
-                      blurSigma: 14,
-                      tint: theme.colorScheme.errorContainer,
-                      child: Material(
-                        color: Colors.transparent,
-                        child: InkWell(
-                          borderRadius: BorderRadius.circular(14),
-                          onTap: () {
-                            setState(() {
-                              _expiringOnly = !_expiringOnly;
-                              if (_expiringOnly) _selectedTypeId = null;
-                            });
-                          },
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(
-                                horizontal: 14, vertical: 12),
-                            child: Row(
-                              children: [
-                                Icon(Icons.warning_amber_rounded,
-                                    color: theme.colorScheme.onErrorContainer,
-                                    size: 20),
-                                const SizedBox(width: 10),
-                                Expanded(
-                                  child: Text(
-                                    _expiringOnly
-                                        ? '正在只看即将到期的证件，点一下恢复全部'
-                                        : '${_expiring.length} 张证件即将到期',
-                                    style: theme.textTheme.bodyMedium
-                                        ?.copyWith(
-                                      color: theme
-                                          .colorScheme.onErrorContainer,
-                                      fontWeight: FontWeight.w600,
-                                    ),
+          child: SafeArea(
+            child: Stack(
+              children: [
+                Column(
+                  children: [
+                    // 顶部三个悬浮按钮占位（按钮本身用 Positioned 浮在上面，
+                    // 不占布局位置；这里留出它们的高度 + 间距）。
+                    const SizedBox(height: 72),
+                    // 搜索框：默认收起，右下角放大镜点一下才弹出并聚焦。
+                    if (_searchVisible)
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: CupertinoSearchTextField(
+                                controller: _searchController,
+                                focusNode: _searchFocusNode,
+                                placeholder: '搜索证件名称或号码',
+                                onChanged: (value) {
+                                  setState(() => _query = value);
+                                  _load();
+                                },
+                              ),
+                            ),
+                            const SizedBox(width: 4),
+                            TextButton(
+                              onPressed: _hideSearch,
+                              child: const Text('取消'),
+                            ),
+                          ],
+                        ),
+                      ),
+                    // 即将到期提醒条（玻璃质感提示卡）。
+                    if (_expiring.isNotEmpty && _query.isEmpty)
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
+                        child: PressScale(
+                          child: GlassContainer(
+                            borderRadius: 14,
+                            blurSigma: 14,
+                            tint: theme.colorScheme.errorContainer,
+                            child: Material(
+                              color: Colors.transparent,
+                              child: InkWell(
+                                borderRadius: BorderRadius.circular(14),
+                                onTap: () {
+                                  setState(() {
+                                    _expiringOnly = !_expiringOnly;
+                                    if (_expiringOnly) _selectedTypeId = null;
+                                  });
+                                },
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 14,
+                                    vertical: 12,
+                                  ),
+                                  child: Row(
+                                    children: [
+                                      Icon(
+                                        Icons.warning_amber_rounded,
+                                        color:
+                                            theme.colorScheme.onErrorContainer,
+                                        size: 20,
+                                      ),
+                                      const SizedBox(width: 10),
+                                      Expanded(
+                                        child: Text(
+                                          _expiringOnly
+                                              ? '正在只看即将到期的证件，点一下恢复全部'
+                                              : '${_expiring.length} 张证件即将到期',
+                                          style: theme.textTheme.bodyMedium
+                                              ?.copyWith(
+                                                color: theme
+                                                    .colorScheme
+                                                    .onErrorContainer,
+                                                fontWeight: FontWeight.w600,
+                                              ),
+                                        ),
+                                      ),
+                                      Icon(
+                                        _expiringOnly
+                                            ? Icons.close
+                                            : Icons.chevron_right,
+                                        color:
+                                            theme.colorScheme.onErrorContainer,
+                                        size: 20,
+                                      ),
+                                    ],
                                   ),
                                 ),
-                                Icon(
-                                  _expiringOnly
-                                      ? Icons.close
-                                      : Icons.chevron_right,
-                                  color: theme.colorScheme.onErrorContainer,
-                                  size: 20,
-                                ),
-                              ],
+                              ),
                             ),
                           ),
                         ),
                       ),
-                    ),
-                  ),
-                ),
-              // 类型筛选。
-              SizedBox(
-                height: 40,
-                child: ListView(
-                  scrollDirection: Axis.horizontal,
-                  padding: const EdgeInsets.symmetric(horizontal: 12),
-                  children: [
-                    _filterChip(context, null, '全部', _docs.length),
-                    for (final t in _types)
-                      _filterChip(
-                        context,
-                        t.id,
-                        t.name,
-                        _docs.where((d) => d.typeId == t.id).length,
-                      ),
-                  ],
-                ),
-              ),
-              const SizedBox(height: 12),
-              // 卡片堆叠（占满剩余空间）。
-              Expanded(
-                child: _loading
-                    ? const Center(child: CircularProgressIndicator())
-                    : visible.isEmpty
-                        ? Center(
-                            child: Padding(
-                              padding: const EdgeInsets.all(32),
-                              child: Column(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Icon(
-                                    Icons.credit_card_outlined,
-                                    size: 64,
-                                    color:
-                                        theme.colorScheme.onSurfaceVariant,
-                                  ),
-                                  const SizedBox(height: 16),
-                                  Text(
-                                    _query.isNotEmpty || _expiringOnly
-                                        ? '没有找到相关证件'
-                                        : '钱包还是空的',
-                                    style: theme.textTheme.titleMedium,
-                                  ),
-                                  const SizedBox(height: 8),
-                                  Text(
-                                    _query.isNotEmpty || _expiringOnly
-                                        ? '换个条件试试'
-                                        : '点右上角 + 添加你的第一张证件',
-                                    style: theme.textTheme.bodyMedium
-                                        ?.copyWith(
-                                      color: theme
-                                          .colorScheme.onSurfaceVariant,
+                    // 卡片堆叠（占满剩余空间）。
+                    Expanded(
+                      child: _loading
+                          ? const Center(child: CircularProgressIndicator())
+                          : visible.isEmpty
+                          ? Center(
+                              child: Padding(
+                                padding: const EdgeInsets.all(32),
+                                child: Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Icon(
+                                      Icons.credit_card_outlined,
+                                      size: 64,
+                                      color: theme.colorScheme.onSurfaceVariant,
                                     ),
-                                  ),
-                                ],
+                                    const SizedBox(height: 16),
+                                    Text(
+                                      _query.isNotEmpty || _expiringOnly
+                                          ? '没有找到相关证件'
+                                          : '钱包还是空的',
+                                      style: theme.textTheme.titleMedium,
+                                    ),
+                                    const SizedBox(height: 8),
+                                    Text(
+                                      _query.isNotEmpty || _expiringOnly
+                                          ? '换个条件试试'
+                                          : '点左下角 + 添加你的第一张证件',
+                                      style: theme.textTheme.bodyMedium
+                                          ?.copyWith(
+                                            color: theme
+                                                .colorScheme
+                                                .onSurfaceVariant,
+                                          ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            )
+                          : Padding(
+                              padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
+                              child: WalletStack(
+                                docs: visible,
+                                cardHeight: _cardHeight,
+                                peekHeight: _peekHeight,
+                                edgeHeight: _edgeHeight,
+                                // 展开的证件有照片时，信息面板加高一截放照片横滑区。
+                                infoHeight:
+                                    _infoHeight +
+                                    ((_photoCounts[_expandedDocId] ?? 0) > 0
+                                        ? _photoStripHeight
+                                        : 0),
+                                gap: _stackGap,
+                                expandedDocId: _expandedDocId,
+                                typeName: _typeName,
+                                typeIcon: _typeIcon,
+                                cardTitle: _cardTitle,
+                                onTapCard: _toggleExpand,
+                                onCollapse: _collapse,
+                                onOpenDetail: _openDetail,
+                                onDelete: _deleteDoc,
+                                onReorder: _reorderDocs,
                               ),
                             ),
-                          )
-                        : Padding(
-                            padding:
-                                const EdgeInsets.fromLTRB(16, 4, 16, 16),
-                            child: WalletStack(
-                              docs: visible,
-                              cardHeight: _cardHeight,
-                              peekHeight: _peekHeight,
-                              edgeHeight: _edgeHeight,
-                              // 展开的证件有照片时，信息面板加高一截放照片横滑区。
-                              infoHeight: _infoHeight +
-                                  ((_photoCounts[_expandedDocId] ?? 0) > 0
-                                      ? _photoStripHeight
-                                      : 0),
-                              gap: _stackGap,
-                              expandedDocId: _expandedDocId,
-                              typeName: _typeName,
-                              typeIcon: _typeIcon,
-                              cardTitle: _cardTitle,
-                              onTapCard: _toggleExpand,
-                              onCollapse: _collapse,
-                              onOpenDetail: _openDetail,
-                              onDelete: _deleteDoc,
-                              onReorder: _reorderDocs,
-                            ),
-                          ),
-              ),
-            ],
+                    ),
+                  ],
+                ),
+                // 顶部三个独立悬浮按钮（左成员选择、右设置、挨着设置的
+                // 全部类型筛选）：各自用 Positioned 浮在卡片上方，不连成
+                // 一条；这里留出它们的高度 + 间距。
+                // 顶部悬浮按钮：左成员选择（胶囊）、右设置（圆形）、
+                // 挨着设置的类型筛选（胶囊），各自独立悬浮在卡片上方，
+                // 质感与底部两个圆形悬浮按钮一致（磨砂玻璃 + 按压缩放）。
+                Positioned(
+                  top: 8,
+                  left: 16,
+                  child: _TopFloatingPill(
+                    icon: Icons.person_outline,
+                    label: _memberLabel,
+                    maxWidth: 200,
+                    tooltip: '选择成员',
+                    onPressed: _showMemberSheet,
+                  ),
+                ),
+                Positioned(
+                  top: 8,
+                  right: 80,
+                  child: _TopFloatingPill(
+                    icon: Icons.category_outlined,
+                    label: _typeLabel,
+                    maxWidth: 160,
+                    tooltip: '筛选类型',
+                    onPressed: _showTypeSheet,
+                  ),
+                ),
+                Positioned(
+                  top: 8,
+                  right: 16,
+                  child: _FloatingHomeButton(
+                    icon: Icons.settings_outlined,
+                    tooltip: '设置',
+                    onPressed: _openSettings,
+                  ),
+                ),
+                // 底部悬浮按钮：左下角添加、右下角搜索，圆形磨砂，浮在卡面之上，
+                // 不占布局位置、不把卡片顶上去。
+                Positioned(
+                  left: 24,
+                  bottom: 16,
+                  child: _FloatingHomeButton(
+                    icon: Icons.add,
+                    tooltip: '添加证件',
+                    onPressed: _openAdd,
+                  ),
+                ),
+                Positioned(
+                  right: 24,
+                  bottom: 16,
+                  child: _FloatingHomeButton(
+                    icon: Icons.search,
+                    tooltip: '搜索',
+                    onPressed: _showSearch,
+                  ),
+                ),
+              ],
+            ),
           ),
         ),
       ),
     );
   }
+}
 
-  Widget _filterChip(
-      BuildContext context, String? typeId, String label, int count) {
-    final selected = _selectedTypeId == typeId && !_expiringOnly;
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 4),
-      child: FilterChip(
-        selected: selected,
-        label: Text(count > 0 ? '$label（$count）' : label),
-        onSelected: (_) {
-          setState(() {
-            _selectedTypeId = typeId;
-            _expiringOnly = false;
-          });
-        },
+/// 首页顶部悬浮按钮（胶囊形磨砂玻璃）：成员选择 / 类型筛选。
+/// 与底部两个圆形悬浮按钮同一质感（磨砂玻璃 + 按压缩放、56 高），
+/// 顶部三个按钮各自独立悬浮、不连成一条：成员选择在最左、设置
+/// 齿轮在最右、类型筛选挨着设置。
+class _TopFloatingPill extends StatelessWidget {
+  const _TopFloatingPill({
+    required this.icon,
+    required this.label,
+    required this.maxWidth,
+    required this.tooltip,
+    required this.onPressed,
+  });
+
+  final IconData icon;
+  final String label;
+
+  /// 胶囊最大宽度（名字太长时截断，避免与旁边的按钮重叠）。
+  final double maxWidth;
+  final String tooltip;
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Tooltip(
+      message: tooltip,
+      child: PressScale(
+        child: ConstrainedBox(
+          constraints: BoxConstraints(maxWidth: maxWidth),
+          child: SizedBox(
+            height: 56,
+            child: GlassContainer(
+              borderRadius: 28,
+              blurSigma: 16,
+              child: Material(
+                color: Colors.transparent,
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(28),
+                  onTap: onPressed,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 14),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          icon,
+                          size: 20,
+                          color: theme.colorScheme.onSurface,
+                        ),
+                        const SizedBox(width: 6),
+                        Flexible(
+                          child: Text(
+                            label,
+                            style: theme.textTheme.titleMedium?.copyWith(
+                              fontWeight: FontWeight.w700,
+                            ),
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                        const SizedBox(width: 2),
+                        const Icon(Icons.keyboard_arrow_down, size: 18),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 首页底部悬浮按钮：圆形磨砂玻璃（参考卡夹 app 的底部 + /搜索），
+/// 浮在卡片堆叠之上，不占布局位置。
+class _FloatingHomeButton extends StatelessWidget {
+  const _FloatingHomeButton({
+    required this.icon,
+    required this.tooltip,
+    required this.onPressed,
+  });
+
+  final IconData icon;
+  final String tooltip;
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Tooltip(
+      message: tooltip,
+      child: PressScale(
+        child: SizedBox(
+          width: 56,
+          height: 56,
+          child: GlassContainer(
+            borderRadius: 28,
+            blurSigma: 16,
+            child: Material(
+              color: Colors.transparent,
+              child: InkWell(
+                borderRadius: BorderRadius.circular(28),
+                onTap: onPressed,
+                child: Center(
+                  child: Icon(
+                    icon,
+                    size: 26,
+                    color: theme.colorScheme.onSurface,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
       ),
     );
   }

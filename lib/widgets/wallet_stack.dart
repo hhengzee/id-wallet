@@ -50,9 +50,9 @@ int snapCarouselIndex({
 }) {
   if (count <= 1) return 0;
   // 位置换算回 px，沿速度方向投射落点（Apple 指数衰减公式），再换算回“张”。
-  final projectedPx = position * peekHeight +
-      projectMomentum(-velocityPxPerSecond,
-          decelerationRate: decelerationRate);
+  final projectedPx =
+      position * peekHeight +
+      projectMomentum(-velocityPxPerSecond, decelerationRate: decelerationRate);
   final target = (projectedPx / peekHeight).round();
   return target.clamp(0, count - 1);
 }
@@ -201,8 +201,7 @@ class _WalletStackState extends State<WalletStack>
     );
     _swipeController = AnimationController.unbounded(vsync: this, value: 0);
     _downController = AnimationController.unbounded(vsync: this, value: 0);
-    _reorderController =
-        AnimationController.unbounded(vsync: this, value: 0);
+    _reorderController = AnimationController.unbounded(vsync: this, value: 0);
   }
 
   @override
@@ -328,7 +327,8 @@ class _WalletStackState extends State<WalletStack>
         if (d.id == id) break;
         k++;
       }
-      expandedTop = widget.cardHeight +
+      expandedTop =
+          widget.cardHeight +
           widget.gap +
           _currentInfoHeight +
           widget.gap +
@@ -453,8 +453,7 @@ class _WalletStackState extends State<WalletStack>
     _swipePastThreshold = false;
   }
 
-  void _onHorizontalDragUpdate(
-      DragUpdateDetails details, DocumentRecord doc) {
+  void _onHorizontalDragUpdate(DragUpdateDetails details, DocumentRecord doc) {
     if (_swipeDocId != doc.id) return;
     var dx = _swipeController.value + details.delta.dx;
     // 向左只允许一点点（橡皮筋），向右随便滑。
@@ -469,7 +468,9 @@ class _WalletStackState extends State<WalletStack>
   }
 
   Future<void> _onHorizontalDragEnd(
-      DragEndDetails details, DocumentRecord doc) async {
+    DragEndDetails details,
+    DocumentRecord doc,
+  ) async {
     if (_swipeDocId != doc.id) return;
     final dx = _swipeController.value;
     if (dx <= kSwipeDeleteThreshold) {
@@ -541,17 +542,19 @@ class _WalletStackState extends State<WalletStack>
   }
 
   void _onLongPressMoveUpdate(
-      LongPressMoveUpdateDetails details, DocumentRecord doc) {
+    LongPressMoveUpdateDetails details,
+    DocumentRecord doc,
+  ) {
     if (_reorderDocId != doc.id) return;
     _reorderController.value = details.offsetFromOrigin.dy;
     // 越过中线就换位：被挤走的卡由位移补偿弹簧滑开。
     final draggedTop = _grabSlotTop + _reorderController.value;
     final s = _offsetController.value;
-    final targetIndex = ((draggedTop / _carouselPitch()) + s)
-        .round()
-        .clamp(0, _displayDocs.length - 1);
-    final currentIndex =
-        _displayDocs.indexWhere((d) => d.id == doc.id);
+    final targetIndex = ((draggedTop / _carouselPitch()) + s).round().clamp(
+      0,
+      _displayDocs.length - 1,
+    );
+    final currentIndex = _displayDocs.indexWhere((d) => d.id == doc.id);
     if (targetIndex != currentIndex) {
       setState(() {
         final moved = _displayDocs.removeAt(currentIndex);
@@ -567,29 +570,28 @@ class _WalletStackState extends State<WalletStack>
     // 落点：从当前屏上位置滑进新槽位（先把位移换算成“新槽位 + 余量”，
     // 再弹簧把余量收到 0）。
     final index = _displayDocs.indexWhere((d) => d.id == doc.id);
-    final slotTop =
-        (index - _offsetController.value) * _carouselPitch();
+    final slotTop = (index - _offsetController.value) * _carouselPitch();
     final visualTop = _grabSlotTop + _reorderController.value;
     _reorderSettling = true;
     _reorderController.value = visualTop - slotTop;
     final velocity = details.velocity.pixelsPerSecond.dy;
     _reorderController
         .springTo(
-      0,
-      dampingRatio: 0.8,
-      response: 0.3,
-      velocity: velocity,
-      instant: reduceMotion(context),
-    )
+          0,
+          dampingRatio: 0.8,
+          response: 0.3,
+          velocity: velocity,
+          instant: reduceMotion(context),
+        )
         .then((_) {
-      if (!mounted) return;
-      final ids = _displayDocs.map((d) => d.id).toList();
-      setState(() {
-        _reorderDocId = null;
-        _reorderSettling = false;
-      });
-      widget.onReorder(ids);
-    });
+          if (!mounted) return;
+          final ids = _displayDocs.map((d) => d.id).toList();
+          setState(() {
+            _reorderDocId = null;
+            _reorderSettling = false;
+          });
+          widget.onReorder(ids);
+        });
   }
 
   void _onLongPressCancel(DocumentRecord doc) {
@@ -607,14 +609,14 @@ class _WalletStackState extends State<WalletStack>
       builder: (context, constraints) {
         // 展开面板按可用空间压矮（内容多时内部滚动），不把底部的卡顶出屏幕。
         final others = (_displayDocs.length - 1).clamp(0, 1 << 30);
-        final maxInfo = constraints.maxHeight -
+        final maxInfo =
+            constraints.maxHeight -
             widget.cardHeight -
             widget.gap * 2 -
             others * widget.edgeHeight -
             16;
         final upper = maxInfo < 180.0 ? 180.0 : maxInfo;
-        _currentInfoHeight =
-            widget.infoHeight.clamp(180.0, upper).toDouble();
+        _currentInfoHeight = widget.infoHeight.clamp(180.0, upper).toDouble();
 
         return AnimatedBuilder(
           animation: Listenable.merge([
@@ -633,14 +635,28 @@ class _WalletStackState extends State<WalletStack>
             }
             final expandedDoc = _expanded
                 ? _displayDocs
-                    .where((d) => d.id == widget.expandedDocId)
-                    .firstOrNull
+                      .where((d) => d.id == widget.expandedDocId)
+                      .firstOrNull
                 : null;
-            // 绘制顺序：top 大的（靠下/靠后）先画，top 小的（靠前）后画盖住它；
-            // 长按拖动的卡永远在最上层。
+            // 绘制顺序（对照用户给的卡夹参考图）：静止层叠时后一张卡盖
+            // 在前一张之上——top 大的（靠下/靠后）后画，在上面；top 小
+            // 的（靠前）先画，在下面；最底下那张完整露出来。展开的那张
+            // 与长按拖动的卡永远在最上层。
             final drawOrder = List<DocumentRecord>.of(_displayDocs);
             drawOrder.sort(
-                (a, b) => _visualTop(b.id).compareTo(_visualTop(a.id)));
+              (a, b) => _visualTop(a.id).compareTo(_visualTop(b.id)),
+            );
+            // 展开的卡：展开态它在最上方 top=0，升序会把它排到最底下，
+            // 须显式置顶；展开动画全程同样置顶。
+            if (widget.expandedDocId != null) {
+              final expanded = drawOrder
+                  .where((d) => d.id == widget.expandedDocId)
+                  .firstOrNull;
+              if (expanded != null) {
+                drawOrder.remove(expanded);
+                drawOrder.add(expanded);
+              }
+            }
             if (_reorderDocId != null) {
               final dragged = drawOrder
                   .where((d) => d.id == _reorderDocId)
@@ -660,12 +676,12 @@ class _WalletStackState extends State<WalletStack>
               child: Stack(
                 clipBehavior: Clip.hardEdge,
                 children: [
-                  for (final doc in drawOrder)
-                    _positionedCard(context, doc),
+                  for (final doc in drawOrder) _positionedCard(context, doc),
                   // 展开信息面板：跟展开进度淡入，收起时不接手势。
                   if (expandedDoc != null)
                     Positioned(
-                      top: widget.cardHeight +
+                      top:
+                          widget.cardHeight +
                           widget.gap +
                           _downController.value,
                       left: 0,
@@ -697,14 +713,13 @@ class _WalletStackState extends State<WalletStack>
   }
 
   Widget _positionedCard(BuildContext context, DocumentRecord doc) {
-    final top = _visualTop(doc.id) +
+    final top =
+        _visualTop(doc.id) +
         (doc.id == widget.expandedDocId ? _downController.value : 0);
     // 记录不含下滑位移的 top：位移补偿只比较“布局目标位置”，
     // 下滑位移是临时手势量，不参与补偿计算。
     _lastVisualTop[doc.id] = _visualTop(doc.id);
-    final swipeDx =
-        doc.id == _swipeDocId ? _swipeController.value : 0.0;
-    final isReordering = doc.id == _reorderDocId;
+    final swipeDx = doc.id == _swipeDocId ? _swipeController.value : 0.0;
     final card = PressScale(
       child: WalletCard(
         doc: doc,
@@ -728,6 +743,7 @@ class _WalletStackState extends State<WalletStack>
       child: card,
     );
     return Positioned(
+      key: ValueKey(doc.id),
       top: top,
       left: 0,
       right: 0,
@@ -763,29 +779,7 @@ class _WalletStackState extends State<WalletStack>
             ),
           Transform.translate(
             offset: Offset(swipeDx, 0),
-            child: Stack(
-              children: [
-                withGestures,
-                // 长按拖动中的卡：提起来（更强的阴影；不放大，卡片始终一样大）。
-                if (isReordering)
-                  Positioned.fill(
-                    child: IgnorePointer(
-                      child: Container(
-                        decoration: BoxDecoration(
-                          borderRadius: BorderRadius.circular(20),
-                          boxShadow: [
-                            BoxShadow(
-                              color: Colors.black.withValues(alpha: 0.3),
-                              blurRadius: 24,
-                              offset: const Offset(0, 12),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-              ],
-            ),
+            child: withGestures,
           ),
         ],
       ),
@@ -848,8 +842,7 @@ class _ExpandedInfoState extends State<_ExpandedInfo> {
   }
 
   Future<void> _loadPhotos() async {
-    final load = widget.photosLoader ??
-        DocumentRepository.instance.getPhotos;
+    final load = widget.photosLoader ?? DocumentRepository.instance.getPhotos;
     final photos = await load(widget.doc.id);
     if (!mounted) return;
     setState(() => _photos = photos);
@@ -859,9 +852,8 @@ class _ExpandedInfoState extends State<_ExpandedInfo> {
     if (value.isEmpty) return;
     await Clipboard.setData(ClipboardData(text: value));
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('已复制')),
-    );
+    ScaffoldMessenger.of(context)
+        .showSnackBar(const SnackBar(content: Text('已复制')));
   }
 
   /// 去重后的 OCR 字段行：类型号码字段与核心号码重复时去掉，
@@ -869,8 +861,7 @@ class _ExpandedInfoState extends State<_ExpandedInfo> {
   /// （号码、签发日期、有效期限）不再重复出现。
   List<DisplayFieldRow> _dedupedRows() {
     final doc = widget.doc;
-    final schema =
-        documentFieldSchemas[doc.typeId] ?? genericFieldSchema;
+    final schema = documentFieldSchemas[doc.typeId] ?? genericFieldSchema;
     final covered = coreCoveredFieldKeys(doc.typeId);
     final rows = <DisplayFieldRow>[];
     for (final def in schema) {
@@ -955,7 +946,8 @@ class _ExpandedInfoState extends State<_ExpandedInfo> {
                   final photo = _photos[i];
                   return Padding(
                     padding: EdgeInsets.only(
-                        right: i == _photos.length - 1 ? 0 : 10),
+                      right: i == _photos.length - 1 ? 0 : 10,
+                    ),
                     child: GestureDetector(
                       onTap: widget.onOpenDetail,
                       child: PressScale(
@@ -964,22 +956,23 @@ class _ExpandedInfoState extends State<_ExpandedInfo> {
                           child: Stack(
                             fit: StackFit.expand,
                             children: [
-                              Image.file(
-                                File(photo.path),
-                                fit: BoxFit.cover,
-                              ),
+                              Image.file(File(photo.path), fit: BoxFit.cover),
                               Positioned(
                                 left: 0,
                                 right: 0,
                                 bottom: 0,
                                 child: Container(
                                   padding: const EdgeInsets.symmetric(
-                                      horizontal: 8, vertical: 4),
+                                    horizontal: 8,
+                                    vertical: 4,
+                                  ),
                                   color: Colors.black54,
                                   child: Text(
                                     photo.label,
                                     style: const TextStyle(
-                                        color: Colors.white, fontSize: 12),
+                                      color: Colors.white,
+                                      fontSize: 12,
+                                    ),
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
                                   ),
@@ -1005,8 +998,7 @@ class _ExpandedInfoState extends State<_ExpandedInfo> {
                     decoration: BoxDecoration(
                       color: i == _photoIndex
                           ? theme.colorScheme.primary
-                          : theme.colorScheme.outline
-                              .withValues(alpha: 0.4),
+                          : theme.colorScheme.outline.withValues(alpha: 0.4),
                       shape: BoxShape.circle,
                     ),
                   ),
@@ -1039,12 +1031,8 @@ class _ExpandedInfoState extends State<_ExpandedInfo> {
                   label: '证件号码',
                   value: doc.number.isEmpty
                       ? '未填写'
-                      : (_showNumber
-                          ? doc.number
-                          : maskNumber(doc.number)),
-                  onCopy: doc.number.isEmpty
-                      ? null
-                      : () => _copy(doc.number),
+                      : (_showNumber ? doc.number : maskNumber(doc.number)),
+                  onCopy: doc.number.isEmpty ? null : () => _copy(doc.number),
                   trailing: doc.number.isEmpty
                       ? null
                       : FieldRow.compactIconButton(
@@ -1068,13 +1056,15 @@ class _ExpandedInfoState extends State<_ExpandedInfo> {
                   ),
                   onCopy: (doc.issueDate == null && doc.expiryDate == null)
                       ? null
-                      : () => _copy(formatPeriodRange(
+                      : () => _copy(
+                          formatPeriodRange(
                             validityStartOf(
                               issueDate: doc.issueDate,
                               periodText: doc.fields['valid_period'],
                             ),
                             doc.expiryDate,
-                          )),
+                          ),
+                        ),
                 ),
                 if (doc.notes.isNotEmpty)
                   FieldRow(

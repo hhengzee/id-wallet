@@ -15,19 +15,15 @@ import 'package:id_wallet/widgets/wallet_stack.dart';
 /// 滑动切换时卡片之间间距拉开（最大 +15%），距离感只用间距表达。
 
 DocumentRecord fakeDoc(String id, String label) => DocumentRecord(
-      id: id,
-      typeId: 'id_card',
-      label: label,
-      createdAt: DateTime(2026, 1, 1),
-      updatedAt: DateTime(2026, 1, 1),
-    );
+  id: id,
+  typeId: 'id_card',
+  label: label,
+  createdAt: DateTime(2026, 1, 1),
+  updatedAt: DateTime(2026, 1, 1),
+);
 
 class _Harness extends StatefulWidget {
-  const _Harness({
-    required this.docs,
-    this.onDelete,
-    this.onReorder,
-  });
+  const _Harness({required this.docs, this.onDelete, this.onReorder});
 
   final List<DocumentRecord> docs;
   final void Function(DocumentRecord)? onDelete;
@@ -59,7 +55,8 @@ class _HarnessState extends State<_Harness> {
             typeIcon: (_) => 'id_card',
             cardTitle: (doc) => doc.label,
             onTapCard: (doc) => setState(
-                () => expandedId = expandedId == doc.id ? null : doc.id),
+              () => expandedId = expandedId == doc.id ? null : doc.id,
+            ),
             onCollapse: () => setState(() => expandedId = null),
             onOpenDetail: (_) {},
             onDelete: (doc) => widget.onDelete?.call(doc),
@@ -77,12 +74,20 @@ void main() {
     test('无速度时按位置就近吸附', () {
       expect(
         snapCarouselIndex(
-            position: 0.4, velocityPxPerSecond: 0, peekHeight: 190, count: 3),
+          position: 0.4,
+          velocityPxPerSecond: 0,
+          peekHeight: 190,
+          count: 3,
+        ),
         0,
       );
       expect(
         snapCarouselIndex(
-            position: 0.6, velocityPxPerSecond: 0, peekHeight: 190, count: 3),
+          position: 0.6,
+          velocityPxPerSecond: 0,
+          peekHeight: 190,
+          count: 3,
+        ),
         1,
       );
     });
@@ -90,10 +95,11 @@ void main() {
     test('向上猛甩：动量投射前进一张', () {
       expect(
         snapCarouselIndex(
-            position: 0,
-            velocityPxPerSecond: -2000,
-            peekHeight: 190,
-            count: 3),
+          position: 0,
+          velocityPxPerSecond: -2000,
+          peekHeight: 190,
+          count: 3,
+        ),
         1,
       );
     });
@@ -101,10 +107,11 @@ void main() {
     test('向上狠甩：动量投射到最后一张', () {
       expect(
         snapCarouselIndex(
-            position: 0,
-            velocityPxPerSecond: -4000,
-            peekHeight: 190,
-            count: 3),
+          position: 0,
+          velocityPxPerSecond: -4000,
+          peekHeight: 190,
+          count: 3,
+        ),
         2,
       );
     });
@@ -112,10 +119,11 @@ void main() {
     test('向下猛甩：动量投射回退一张', () {
       expect(
         snapCarouselIndex(
-            position: 2,
-            velocityPxPerSecond: 2000,
-            peekHeight: 190,
-            count: 3),
+          position: 2,
+          velocityPxPerSecond: 2000,
+          peekHeight: 190,
+          count: 3,
+        ),
         1,
       );
     });
@@ -123,27 +131,31 @@ void main() {
     test('只有一张卡时永远是 0', () {
       expect(
         snapCarouselIndex(
-            position: 0,
-            velocityPxPerSecond: -2000,
-            peekHeight: 190,
-            count: 1),
+          position: 0,
+          velocityPxPerSecond: -2000,
+          peekHeight: 190,
+          count: 1,
+        ),
         0,
       );
     });
   });
 
   group('WalletStack 手势', () {
-    final docs = [fakeDoc('a', '证件一'), fakeDoc('b', '证件二'), fakeDoc('c', '证件三')];
+    final docs = [
+      fakeDoc('a', '证件一'),
+      fakeDoc('b', '证件二'),
+      fakeDoc('c', '证件三'),
+    ];
 
-    Future<void> pumpStack(WidgetTester tester, {
+    Future<void> pumpStack(
+      WidgetTester tester, {
       void Function(DocumentRecord)? onDelete,
       void Function(List<String>)? onReorder,
     }) async {
-      await tester.pumpWidget(_Harness(
-        docs: docs,
-        onDelete: onDelete,
-        onReorder: onReorder,
-      ));
+      await tester.pumpWidget(
+        _Harness(docs: docs, onDelete: onDelete, onReorder: onReorder),
+      );
       await tester.pumpAndSettle();
     }
 
@@ -155,6 +167,16 @@ void main() {
       await pumpStack(tester);
       expect(topOf(tester, '证件一'), lessThan(topOf(tester, '证件二')));
       expect(topOf(tester, '证件二'), lessThan(topOf(tester, '证件三')));
+    });
+
+    testWidgets('静止态：后一张卡盖在前一张之上（重叠处点到后一张）', (tester) async {
+      await pumpStack(tester);
+      // 卡一在 0..200，卡二在 190..390，重叠带 190..200；
+      // 点重叠带中间：应点中后一张卡二（展开它），而不是卡一。
+      await tester.tapAt(const Offset(200, 195));
+      await tester.pumpAndSettle();
+      expect(find.text('复制全部'), findsOneWidget);
+      expect(topOf(tester, '证件二'), closeTo(18, 2));
     });
 
     testWidgets('上滑 200px：第二张顶上来并吸附到位', (tester) async {
@@ -218,13 +240,16 @@ void main() {
         expect(size.height, sizes.first.height);
       }
       // 卡面不压暗：没有黑色遮罩层。
-      expect(find.byWidgetPredicate((w) {
-        if (w is! Container) return false;
-        final decoration = w.decoration;
-        if (decoration is! BoxDecoration) return false;
-        final color = decoration.color;
-        return color != null && color.a > 0 && color.r == 0 && color.g == 0;
-      }), findsNothing);
+      expect(
+        find.byWidgetPredicate((w) {
+          if (w is! Container) return false;
+          final decoration = w.decoration;
+          if (decoration is! BoxDecoration) return false;
+          final color = decoration.color;
+          return color != null && color.a > 0 && color.r == 0 && color.g == 0;
+        }),
+        findsNothing,
+      );
     });
 
     testWidgets('滑动途中卡片间距拉开、卡片仍一样大', (tester) async {
@@ -239,8 +264,10 @@ void main() {
       // 切换途中（s≈0.53）：间距从 190 拉开到约 218，卡片尺寸不变。
       final gap = topOf(tester, '证件二') - topOf(tester, '证件一');
       expect(gap, greaterThan(200));
-      expect(tester.getSize(find.byType(WalletCard).at(0)),
-          tester.getSize(find.byType(WalletCard).at(1)));
+      expect(
+        tester.getSize(find.byType(WalletCard).at(0)),
+        tester.getSize(find.byType(WalletCard).at(1)),
+      );
       await gesture.up();
       await tester.pumpAndSettle();
       // 吸附到位后间距回到 190。

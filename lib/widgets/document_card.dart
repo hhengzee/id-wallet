@@ -89,17 +89,10 @@ class WalletCard extends StatelessWidget {
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(20),
         gradient: gradient.gradient,
-        // 玻璃高光描边：细白边 + 轻阴影，配色仍按证件类型区分。
+        // 玻璃高光描边：细白边；卡片不要阴影，只留圆角和类型配色。
         border: Border.all(
           color: Colors.white.withValues(alpha: 0.35),
         ),
-        boxShadow: [
-          BoxShadow(
-            color: gradient.bottom.withValues(alpha: 0.35),
-            blurRadius: 18,
-            offset: const Offset(0, 8),
-          ),
-        ],
       ),
       child: Stack(
         children: [
