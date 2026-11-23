@@ -1,0 +1,328 @@
+import 'package:flutter/material.dart';
+
+import '../models/document.dart';
+import '../services/document_repository.dart';
+import '../services/lock_service.dart';
+import 'change_pin_screen.dart';
+
+/// 设置：应用锁状态（强制开启，不可关闭）、到期提醒、证件类型管理、清空数据。
+class SettingsScreen extends StatefulWidget {
+  const SettingsScreen({super.key});
+
+  @override
+  State<SettingsScreen> createState() => _SettingsScreenState();
+}
+
+class _SettingsScreenState extends State<SettingsScreen> {
+  final _lock = LockService.instance;
+  final _settings = SettingsService.instance;
+  final _repo = DocumentRepository.instance;
+
+  bool _hasPin = false;
+  BiometricKind _bioKind = BiometricKind.none;
+  bool _remindersEnabled = true;
+  List<DocumentType> _types = [];
+  bool _loading = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    final hasPin = await _lock.hasPin;
+    final bioKind = await _lock.biometricKind;
+    final reminders = await _settings.remindersEnabled;
+    final types = await _repo.getTypes();
+    if (!mounted) return;
+    setState(() {
+      _hasPin = hasPin;
+      _bioKind = bioKind;
+      _remindersEnabled = reminders;
+      _types = types;
+      _loading = false;
+    });
+  }
+
+  Future<void> _toggleReminders(bool value) async {
+    await _settings.setRemindersEnabled(value);
+    await _repo.rescheduleAllReminders();
+    _load();
+  }
+
+  Future<void> _changePin() async {
+    await Navigator.of(context).push(
+      MaterialPageRoute(builder: (_) => const ChangePinScreen()),
+    );
+    _load();
+  }
+
+  Future<void> _addCustomType() async {
+    final nameController = TextEditingController();
+    final name = await showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('新建证件类型'),
+        content: TextField(
+          controller: nameController,
+          autofocus: true,
+          maxLength: 10,
+          decoration: const InputDecoration(
+            labelText: '类型名称',
+            hintText: '如：结婚证、房产证',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () =>
+                Navigator.of(context).pop(nameController.text.trim()),
+            child: const Text('创建'),
+          ),
+        ],
+      ),
+    );
+    nameController.dispose();
+    if (name == null || name.isEmpty) return;
+    await _repo.createCustomType(name, 'custom');
+    _load();
+  }
+
+  Future<void> _renameType(DocumentType type) async {
+    final controller = TextEditingController(text: type.name);
+    final name = await showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('重命名类型'),
+        content: TextField(
+          controller: controller,
+          autofocus: true,
+          maxLength: 10,
+          decoration: const InputDecoration(labelText: '类型名称'),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () =>
+                Navigator.of(context).pop(controller.text.trim()),
+            child: const Text('保存'),
+          ),
+        ],
+      ),
+    );
+    controller.dispose();
+    if (name == null || name.isEmpty || name == type.name) return;
+    await _repo.renameCustomType(type, name);
+    _load();
+  }
+
+  Future<void> _deleteType(DocumentType type) async {
+    final confirm = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('删除类型「${type.name}」？'),
+        content: const Text('该类型下不能有任何证件，否则无法删除。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: Theme.of(context).colorScheme.error,
+            ),
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('删除'),
+          ),
+        ],
+      ),
+    );
+    if (confirm != true) return;
+    try {
+      await _repo.deleteCustomType(type.id);
+    } on StateError catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(e.message)));
+    }
+    _load();
+  }
+
+  Future<void> _deleteAllData() async {
+    final confirm = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('删除全部数据？'),
+        content: const Text('将删除所有证件、照片和自定义类型，此操作无法恢复。应用锁设置不受影响。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: Theme.of(context).colorScheme.error,
+            ),
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('全部删除'),
+          ),
+        ],
+      ),
+    );
+    if (confirm != true) return;
+    await _repo.deleteAllData();
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+        .showSnackBar(const SnackBar(content: Text('已删除全部数据')));
+    _load();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final customTypes = _types.where((t) => !t.isBuiltin).toList();
+    final bioName = _bioKind == BiometricKind.face ? '面容 ID' : '指纹';
+    final bioSubtitle = switch (_bioKind) {
+      BiometricKind.none =>
+        '未录入面容 ID，将使用密码解锁；在系统设置中录入后自动启用',
+      _ => '已启用（跟随系统设置），打开应用时优先验证',
+    };
+    return Scaffold(
+      appBar: AppBar(title: const Text('设置')),
+      body: _loading
+          ? const Center(child: CircularProgressIndicator())
+          : ListView(
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
+              children: [
+                _sectionTitle(context, '安全'),
+                _card(context, [
+                  const ListTile(
+                    leading: Icon(Icons.lock_outline),
+                    title: Text('应用锁'),
+                    subtitle: Text('始终开启：每次打开应用或从后台返回时都需要验证身份'),
+                  ),
+                  ListTile(
+                    leading: Icon(
+                      _bioKind == BiometricKind.face
+                          ? Icons.face
+                          : _bioKind == BiometricKind.fingerprint
+                              ? Icons.fingerprint
+                              : Icons.face_outlined,
+                    ),
+                    title: Text(bioName),
+                    subtitle: Text(bioSubtitle),
+                  ),
+                  if (_hasPin)
+                    ListTile(
+                      leading: const Icon(Icons.password_outlined),
+                      title: const Text('修改解锁密码'),
+                      subtitle: const Text('面容 ID 不可用时用密码解锁'),
+                      trailing: const Icon(Icons.chevron_right),
+                      onTap: _changePin,
+                    ),
+                ]),
+                const SizedBox(height: 24),
+                _sectionTitle(context, '提醒'),
+                _card(context, [
+                  SwitchListTile(
+                    title: const Text('到期提醒'),
+                    subtitle: const Text('到期前 30 天、7 天、1 天本地提醒'),
+                    value: _remindersEnabled,
+                    onChanged: _toggleReminders,
+                  ),
+                ]),
+                const SizedBox(height: 24),
+                Row(
+                  children: [
+                    _sectionTitle(context, '自定义证件类型'),
+                    const Spacer(),
+                    TextButton.icon(
+                      onPressed: _addCustomType,
+                      icon: const Icon(Icons.add),
+                      label: const Text('新建类型'),
+                    ),
+                  ],
+                ),
+                _card(context, [
+                  if (customTypes.isEmpty)
+                    const ListTile(
+                      title: Text('暂无自定义类型'),
+                      subtitle: Text('新建类型后可在添加证件时选择'),
+                    )
+                  else
+                    for (final t in customTypes)
+                      ListTile(
+                        title: Text(t.name),
+                        trailing: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            IconButton(
+                              tooltip: '重命名',
+                              icon: const Icon(Icons.edit_outlined),
+                              onPressed: () => _renameType(t),
+                            ),
+                            IconButton(
+                              tooltip: '删除',
+                              icon: const Icon(Icons.delete_outlined),
+                              onPressed: () => _deleteType(t),
+                            ),
+                          ],
+                        ),
+                      ),
+                ]),
+                const SizedBox(height: 24),
+                _sectionTitle(context, '关于'),
+                _card(context, const [
+                  ListTile(
+                    title: Text('证件收纳'),
+                    subtitle: Text('所有证件照片与信息只保存在本机，不联网、不上传、不备份到云端。'),
+                  ),
+                ]),
+                const SizedBox(height: 24),
+                _sectionTitle(context, '危险操作'),
+                _card(context, [
+                  ListTile(
+                    title: Text(
+                      '删除全部数据',
+                      style: TextStyle(color: theme.colorScheme.error),
+                    ),
+                    trailing: const Icon(Icons.chevron_right),
+                    onTap: _deleteAllData,
+                  ),
+                ]),
+              ],
+            ),
+    );
+  }
+
+  Widget _sectionTitle(BuildContext context, String text) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Text(
+        text,
+        style: Theme.of(context).textTheme.titleSmall?.copyWith(
+              fontWeight: FontWeight.w600,
+            ),
+      ),
+    );
+  }
+
+  Widget _card(BuildContext context, List<Widget> children) {
+    final theme = Theme.of(context);
+    return Container(
+      decoration: BoxDecoration(
+        color: theme.colorScheme.surfaceContainerHighest
+            .withValues(alpha: 0.45),
+        borderRadius: BorderRadius.circular(14),
+      ),
+      child: Column(children: children),
+    );
+  }
+}

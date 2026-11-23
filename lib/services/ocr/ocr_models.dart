@@ -1,0 +1,161 @@
+// OCR 识别与结构化解析的数据模型。
+//
+// 识别本身由 iOS 端 Apple Vision 完成（平台通道），本文件只定义 Dart 层
+// 流通的数据结构；解析与校验全部是纯 Dart，可单元测试。
+
+/// Vision 返回的一行识别结果。
+class OcrLine {
+  const OcrLine({required this.text, required this.confidence});
+
+  factory OcrLine.fromMap(Map<String, dynamic> map) => OcrLine(
+        text: map['text'] as String? ?? '',
+        confidence: (map['confidence'] as num?)?.toDouble() ?? 0,
+      );
+
+  final String text;
+
+  /// Vision 给出的行置信度（0~1）。
+  final double confidence;
+}
+
+enum OcrStatus {
+  /// 识别成功且有文字。
+  ok,
+
+  /// 识别成功但没有文字。
+  empty,
+
+  /// 识别失败（读图失败 / Vision 报错等）。
+  failed,
+
+  /// 当前平台不支持本机识别（非 iOS，或通道未注册）。
+  unsupported,
+}
+
+/// 一次识别的结果。
+class OcrResult {
+  const OcrResult({required this.status, this.lines = const [], this.error});
+
+  factory OcrResult.fromLines(List<OcrLine> lines) => OcrResult(
+        status: lines.isEmpty ? OcrStatus.empty : OcrStatus.ok,
+        lines: lines,
+      );
+
+  factory OcrResult.failure(String message) =>
+      OcrResult(status: OcrStatus.failed, error: message);
+
+  factory OcrResult.unsupported() =>
+      const OcrResult(status: OcrStatus.unsupported);
+
+  final OcrStatus status;
+  final List<OcrLine> lines;
+  final String? error;
+
+  /// 全部识别文字（按行拼接）。
+  String get text => lines.map((l) => l.text).join('\n');
+
+  bool get hasText => lines.any((l) => l.text.trim().isNotEmpty);
+}
+
+/// 字段类型，决定用哪种校验。
+enum FieldKind {
+  /// 普通文字（姓名、住址、签发机关等）。
+  text,
+
+  /// 号码类（身份证号、卡号、护照号等）。
+  number,
+
+  /// 日期（出生、签发日期、有效期至等）。
+  date,
+
+  /// 月/年（银行卡有效期）。
+  monthYear,
+
+  /// 有效期限（起止日期或“长期”）。
+  period,
+}
+
+/// 一个证件类型下的字段定义。
+class FieldDef {
+  const FieldDef({
+    required this.key,
+    required this.label,
+    this.kind = FieldKind.text,
+  });
+
+  /// 字段键（稳定不变，如 'id_number'）。
+  final String key;
+
+  /// 展示标签，如“身份证号”。
+  final String label;
+  final FieldKind kind;
+}
+
+/// 解析出的一个字段。
+class ParsedField {
+  const ParsedField({
+    required this.key,
+    required this.label,
+    required this.value,
+    this.confidence = 1.0,
+    this.issue,
+  });
+
+  final String key;
+  final String label;
+  final String value;
+
+  /// 该字段来源行的 Vision 置信度；< 0.6 视为低置信度。
+  final double confidence;
+
+  /// 校验发现的问题（如“校验码不正确”）；null 表示通过校验。
+  final String? issue;
+
+  bool get hasIssue => issue != null && issue!.isNotEmpty;
+  bool get lowConfidence => confidence < 0.6;
+
+  ParsedField copyWith({
+    String? value,
+    double? confidence,
+    String? issue,
+    bool clearIssue = false,
+  }) =>
+      ParsedField(
+        key: key,
+        label: label,
+        value: value ?? this.value,
+        confidence: confidence ?? this.confidence,
+        issue: clearIssue ? null : (issue ?? this.issue),
+      );
+}
+
+/// 一次（或多次合并后）结构化解析的结果。
+class ParsedDocument {
+  const ParsedDocument({
+    required this.typeKey,
+    required this.fields,
+    required this.rawText,
+    this.segments = const [],
+  });
+
+  /// 证件类型键，如 'id_card'。
+  final String typeKey;
+
+  /// 解析出的结构化字段（按展示顺序）。
+  final List<ParsedField> fields;
+
+  /// 全部识别原文。
+  final String rawText;
+
+  /// 识别原文按行拆分的片段，供编辑页“点选填入”。
+  final List<String> segments;
+
+  ParsedField? field(String key) {
+    for (final f in fields) {
+      if (f.key == key) return f;
+    }
+    return null;
+  }
+
+  String? valueOf(String key) => field(key)?.value;
+}

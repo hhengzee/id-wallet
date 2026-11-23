@@ -1,0 +1,416 @@
+import 'package:flutter_test/flutter_test.dart';
+import 'package:id_wallet/models/document.dart';
+import 'package:id_wallet/services/ocr/ocr_models.dart';
+import 'package:id_wallet/services/ocr/parser_registry.dart';
+import 'package:id_wallet/services/ocr/parsers/bank_card_parser.dart';
+import 'package:id_wallet/services/ocr/validators.dart';
+
+/// 测试用识别行（置信度 0.9，除非特别指定）。
+List<OcrLine> lines(List<String> texts, {double confidence = 0.9}) =>
+    texts.map((t) => OcrLine(text: t, confidence: confidence)).toList();
+
+void main() {
+  group('身份证号校验（GB11643）', () {
+    test('合法 18 位通过', () {
+      expect(validateIdNumber('110101199001011237'), isNull);
+    });
+
+    test('校验码错误被发现', () {
+      expect(validateIdNumber('110101199001011234'), '校验码不正确');
+    });
+
+    test('长度错误', () {
+      expect(validateIdNumber('11010119900101123'), '长度应为 15 或 18 位');
+      expect(validateIdNumber('1101011990010112378'), '长度应为 15 或 18 位');
+    });
+
+    test('非法字符', () {
+      expect(validateIdNumber('11010119900101123A'), '末位应为数字或 X');
+      expect(validateIdNumber('1101011990010112X7'), '含有非法字符');
+    });
+
+    test('出生日期无效', () {
+      // 1990 年 13 月 40 日。
+      expect(validateIdNumber('110101199013401237'), '出生日期无效');
+    });
+
+    test('15 位老证通过', () {
+      expect(validateIdNumber('110101900101123'), isNull);
+    });
+
+    test('从号码取出生日期与性别', () {
+      expect(birthDateFromIdNumber('110101199001011237'),
+          DateTime(1990, 1, 1));
+      expect(genderFromIdNumber('110101199001011237'), '男');
+      // 第 17 位为偶数 -> 女。
+      expect(genderFromIdNumber('110101199001012242'), '女');
+    });
+  });
+
+  group('银行卡 Luhn 校验', () {
+    test('合法卡号通过', () {
+      expect(validateBankCardNumber('6222021234567894'), isNull);
+    });
+
+    test('Luhn 不通过', () {
+      expect(validateBankCardNumber('6222021234567890'), '卡号校验未通过（Luhn）');
+    });
+
+    test('长度与字符', () {
+      expect(validateBankCardNumber('123456789012'), '卡号应为 13~19 位');
+      expect(validateBankCardNumber('6222 0212 3456 7894'), isNull);
+    });
+
+    test('BIN 识别银行', () {
+      expect(bankNameFromBin('6222021234567894'), '中国工商银行');
+      expect(bankNameFromBin('6225881234567890'), '招商银行');
+      expect(bankNameFromBin('9999991234567890'), isNull);
+    });
+  });
+
+  group('日期与性别民族校验', () {
+    test('2 月 30 日不存在', () {
+      expect(validateDateText('2026年2月30日'), '日期不存在或格式非法');
+      expect(validateDateText('2026-02-29'), '日期不存在或格式非法');
+      expect(validateDateText('2024-02-29'), isNull); // 闰年
+      expect(validateDateText('2026年13月1日'), '日期不存在或格式非法');
+    });
+
+    test('性别只能是男/女', () {
+      expect(validateGender('男'), isNull);
+      expect(validateGender('女'), isNull);
+      expect(validateGender('未知'), '性别应为男或女');
+    });
+
+    test('民族校验', () {
+      expect(validateEthnicity('汉'), isNull);
+      expect(validateEthnicity('维吾尔'), isNull);
+      expect(validateEthnicity(''), '民族为空');
+      expect(validateEthnicity('汉1'), '民族应为汉字');
+    });
+
+    test('护照号码校验', () {
+      expect(validatePassportNumber('E12345678'), isNull);
+      expect(validatePassportNumber('12345678'), '护照号码应同时包含字母与数字');
+      expect(validatePassportNumber('E123'), '护照号码应为 8~9 位');
+    });
+
+    test('有效期限校验', () {
+      expect(validatePeriodText('2016.01.01-2026.01.01'), isNull);
+      expect(validatePeriodText('长期'), isNull);
+      expect(validatePeriodText('2026.01.01-2016.01.01'), '有效期起止颠倒');
+      expect(validatePeriodText('2026年2月30日-2027年1月1日'),
+          '有效期限中的日期不存在或格式非法');
+      expect(periodEndFromText('2016.01.01-2026.01.01'),
+          DateTime(2026, 1, 1));
+      expect(periodEndFromText('长期'), isNull);
+    });
+
+    test('月/年校验', () {
+      expect(validateMonthYearText('09/28'), isNull);
+      expect(validateMonthYearText('13/28'), '月份应在 1~12 之间');
+      expect(validateMonthYearText('2028年9月'), isNull);
+      expect(parseMonthYearText('09/28'), DateTime(2028, 9, 30));
+    });
+  });
+
+  group('身份证解析', () {
+    test('正面 + 背面完整解析', () {
+      final parsed = parseOcr(
+        'id_card',
+        lines([
+          '姓名张三',
+          '性别男',
+          '民族汉',
+          '出生1990年1月1日',
+          '住址北京市东城区东华门大街1号',
+          '公民身份号码110101199001011237',
+          '签发机关北京市公安局东城分局',
+          '有效期限2016.01.01-2026.01.01',
+        ]),
+      );
+      expect(parsed.valueOf('name'), '张三');
+      expect(parsed.valueOf('id_number'), '110101199001011237');
+      expect(parsed.valueOf('gender'), '男');
+      expect(parsed.valueOf('ethnicity'), '汉');
+      expect(parsed.valueOf('birth_date'), '1990-01-01');
+      expect(parsed.valueOf('address'), '北京市东城区东华门大街1号');
+      expect(parsed.valueOf('authority'), '北京市公安局东城分局');
+      expect(parsed.valueOf('valid_period'), '2016.01.01-2026.01.01');
+      expect(parsed.fields.every((f) => f.issue == null), isTrue);
+    });
+
+    test('校验码错误标出', () {
+      final parsed = parseOcr(
+        'id_card',
+        lines(['公民身份号码110101199001011234']),
+      );
+      expect(parsed.field('id_number')?.issue, '校验码不正确');
+    });
+
+    test('出生日期与号码不一致标出', () {
+      final parsed = parseOcr(
+        'id_card',
+        lines([
+          '出生1991年5月5日',
+          '公民身份号码110101199001011237',
+        ]),
+      );
+      expect(parsed.field('birth_date')?.issue, '与身份证号内嵌日期不一致');
+    });
+
+    test('性别与号码奇偶不一致标出', () {
+      final parsed = parseOcr(
+        'id_card',
+        lines([
+          '性别女',
+          '公民身份号码110101199001011237',
+        ]),
+      );
+      expect(parsed.field('gender')?.issue, '与身份证号第 17 位奇偶不一致');
+    });
+
+    test('识别不到的字段留空，不编造', () {
+      final parsed = parseOcr('id_card', lines(['姓名张三']));
+      expect(parsed.valueOf('name'), '张三');
+      expect(parsed.valueOf('id_number'), isNull);
+      expect(parsed.rawText, contains('张三'));
+    });
+
+    test('低置信度字段标记待确认', () {
+      final parsed = parseOcr(
+        'id_card',
+        lines(['姓名张三'], confidence: 0.4),
+      );
+      expect(parsed.field('name')?.lowConfidence, isTrue);
+      expect(parsed.field('name')?.confidence, 0.4);
+    });
+  });
+
+  group('护照解析', () {
+    test('个人信息页完整解析', () {
+      final parsed = parseOcr(
+        'passport',
+        lines([
+          '姓名王小明',
+          'WANG XIAOMING',
+          '护照号码E12345678',
+          '性别女',
+          '出生日期1988年3月5日',
+          '出生地点北京',
+          '签发地点北京',
+          '签发日期2018年4月1日',
+          '有效期至2028年3月31日',
+        ]),
+      );
+      expect(parsed.valueOf('name'), '王小明');
+      expect(parsed.valueOf('name_pinyin'), 'WANG XIAOMING');
+      expect(parsed.valueOf('passport_number'), 'E12345678');
+      expect(parsed.valueOf('gender'), '女');
+      expect(parsed.valueOf('birth_date'), '1988-03-05');
+      expect(parsed.valueOf('birth_place'), '北京');
+      expect(parsed.valueOf('issue_place'), '北京');
+      expect(parsed.valueOf('issue_date'), '2018-04-01');
+      expect(parsed.valueOf('expiry_date'), '2028-03-31');
+      expect(parsed.fields.every((f) => f.issue == null), isTrue);
+    });
+  });
+
+  group('驾驶证解析', () {
+    test('主页完整解析，证号做身份证校验', () {
+      final parsed = parseOcr(
+        'driver_license',
+        lines([
+          '姓名张三',
+          '证号110101199001011237',
+          '性别男',
+          '出生日期1990年1月1日',
+          '住址北京市东城区东华门大街1号',
+          '准驾车型C1',
+          '初次领证日期2010年5月20日',
+          '有效期限2016.05.20-2026.05.20',
+          '签发机关北京市公安局公安交通管理局',
+        ]),
+      );
+      expect(parsed.valueOf('license_number'), '110101199001011237');
+      expect(parsed.valueOf('vehicle_class'), 'C1');
+      expect(parsed.valueOf('first_issue_date'), '2010-05-20');
+      expect(parsed.field('license_number')?.issue, isNull);
+    });
+  });
+
+  group('银行卡解析', () {
+    test('卡号 + BIN 银行 + 有效期', () {
+      final parsed = parseOcr(
+        'bank_card',
+        lines([
+          '中国工商银行',
+          '6222 0212 3456 7894',
+          'ZHANG SAN',
+          '有效期 09/28',
+        ]),
+      );
+      expect(parsed.valueOf('card_number'), '6222021234567894');
+      expect(parsed.valueOf('bank_name'), '中国工商银行');
+      expect(parsed.valueOf('holder_name'), 'ZHANG SAN');
+      expect(parsed.valueOf('expiry_date'), '09/28');
+      expect(parsed.field('card_number')?.issue, isNull);
+    });
+
+    test('无卡面文字时用 BIN 识别银行；BIN 对不上留空', () {
+      final withBin = parseOcr(
+        'bank_card',
+        lines(['6222 0212 3456 7894']),
+      );
+      expect(withBin.valueOf('bank_name'), '中国工商银行');
+      final unknownBin = parseOcr(
+        'bank_card',
+        lines(['9999 9999 9999 9999']),
+      );
+      expect(unknownBin.valueOf('bank_name'), isNull);
+    });
+
+    test('Luhn 不通过标出', () {
+      final parsed = parseOcr(
+        'bank_card',
+        lines(['6222 0212 3456 7890']),
+      );
+      expect(parsed.field('card_number')?.issue, '卡号校验未通过（Luhn）');
+    });
+  });
+
+  group('社保卡解析', () {
+    test('姓名 + 社会保障号码 + 发卡日期 + 有效期', () {
+      final parsed = parseOcr(
+        'social_security',
+        lines([
+          '姓名张三',
+          '社会保障号码110101199001011237',
+          '发卡日期2020年1月10日',
+          '有效期2020年01月至2030年01月',
+          '发卡机构北京市社会保障卡服务中心',
+        ]),
+      );
+      expect(parsed.valueOf('name'), '张三');
+      expect(parsed.valueOf('social_number'), '110101199001011237');
+      expect(parsed.valueOf('issue_date'), '2020-01-10');
+      expect(parsed.valueOf('expiry_date'), '2030-01-31');
+      expect(parsed.field('social_number')?.issue, isNull);
+    });
+  });
+
+  group('户口本解析', () {
+    test('首页完整解析', () {
+      final parsed = parseOcr(
+        'household',
+        lines([
+          '户主姓名张大山',
+          '户号123456789',
+          '住址北京市朝阳区建国路1号',
+          '签发机关北京市公安局朝阳分局',
+          '签发日期2020年6月1日',
+          '户别家庭户',
+        ]),
+      );
+      expect(parsed.valueOf('holder_name'), '张大山');
+      expect(parsed.valueOf('household_number'), '123456789');
+      expect(parsed.valueOf('address'), '北京市朝阳区建国路1号');
+      expect(parsed.valueOf('issue_date'), '2020-06-01');
+      expect(parsed.valueOf('household_type'), '家庭户');
+    });
+
+    test('成员页提取姓名与关系', () {
+      final parsed = parseOcr(
+        'household',
+        lines([
+          '姓名张小山',
+          '与户主关系之子',
+        ]),
+      );
+      expect(parsed.valueOf('member_name'), '张小山');
+      expect(parsed.valueOf('member_relation'), '之子');
+    });
+  });
+
+  group('自定义类型通用解析', () {
+    test('提取号码与日期，保留全文', () {
+      final parsed = parseOcr(
+        'custom_type_id',
+        lines([
+          '姓名张三',
+          '编号 987654321',
+          '2020年1月1日',
+        ]),
+      );
+      expect(parsed.valueOf('name'), '张三');
+      expect(parsed.valueOf('number'), '987654321');
+      expect(parsed.valueOf('date'), '2020-01-01');
+      expect(parsed.rawText, contains('编号'));
+      expect(parsed.segments.length, 3);
+    });
+  });
+
+  group('正反面合并与映射', () {
+    test('mergeParsed 按置信度取优、字段取并集', () {
+      final front = parseOcr(
+        'id_card',
+        lines(['姓名张三', '公民身份号码110101199001011237']),
+      );
+      final back = parseOcr(
+        'id_card',
+        lines(
+          ['签发机关北京市公安局东城分局', '有效期限2016.01.01-2026.01.01'],
+          confidence: 0.5,
+        ),
+      );
+      final merged = mergeParsed(front, back);
+      expect(merged.valueOf('name'), '张三');
+      expect(merged.valueOf('authority'), '北京市公安局东城分局');
+      expect(merged.valueOf('valid_period'), '2016.01.01-2026.01.01');
+      expect(merged.field('authority')?.confidence, 0.5);
+    });
+
+    test('applyParsedToRecord 映射号码与到期日', () {
+      final now = DateTime.now();
+      final doc = DocumentRecord(
+        id: '1',
+        typeId: 'id_card',
+        label: '身份证',
+        createdAt: now,
+        updatedAt: now,
+      );
+      final parsed = parseOcr(
+        'id_card',
+        lines([
+          '姓名张三',
+          '公民身份号码110101199001011237',
+          '有效期限2016.01.01-2026.01.01',
+        ]),
+      );
+      final applied = applyParsedToRecord(doc, parsed);
+      expect(applied.number, '110101199001011237');
+      expect(applied.expiryDate, DateTime(2026, 1, 1));
+      expect(applied.fields['name'], '张三');
+      expect(applied.ocrText, contains('张三'));
+    });
+
+    test('applyParsedToRecord 不覆盖手动已填的值', () {
+      final now = DateTime.now();
+      final doc = DocumentRecord(
+        id: '1',
+        typeId: 'bank_card',
+        label: '银行卡',
+        number: '6222021234567894',
+        createdAt: now,
+        updatedAt: now,
+      );
+      final parsed = parseOcr(
+        'bank_card',
+        lines(['6222 5888 8888 8888', '有效期 09/28']),
+      );
+      final applied = applyParsedToRecord(doc, parsed);
+      expect(applied.number, '6222021234567894');
+      expect(applied.expiryDate, DateTime(2028, 9, 30));
+    });
+  });
+}

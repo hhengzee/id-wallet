@@ -1,0 +1,53 @@
+# Codemagic 配置：证件收纳 iOS 未签名构建
+#
+# 产物为未签名的 .ipa，用户用全能签等侧载工具自行签名安装。
+# 构建在 Codemagic 的云端 Mac 上完成，不需要本地 Mac。
+
+workflows:
+  ios-unsigned:
+    name: iOS unsigned build
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      flutter: stable
+      xcode: latest
+      cocoapods: default
+    cache:
+      cache_paths:
+        - $FLUTTER_ROOT/.pub-cache
+        - $HOME/Library/Caches/CocoaPods
+    triggering:
+      events:
+        - push
+      branch_patterns:
+        - pattern: main
+          include: true
+          source: true
+    scripts:
+      - name: Generate iOS placeholder icons
+        script: |
+          # 仓库里不存放二进制图标 PNG（快照推送只接受文本文件），
+          # 在此按 Contents.json 现场生成占位图；已有真实图标不会被覆盖。
+          python3 tools/generate_ios_icons.py
+      - name: Get Flutter packages
+        script: flutter pub get
+      - name: Analyze
+        script: flutter analyze
+      - name: Run tests
+        script: flutter test
+      - name: Build iOS (no code signing)
+        script: |
+          flutter build ios --release --no-codesign
+      - name: Package unsigned IPA
+        script: |
+          # 未签名的 Runner.app 打包成 Payload 结构的 .ipa，
+          # 全能签等工具可直接导入并重签名安装。
+          rm -rf Payload id-wallet-unsigned.ipa
+          mkdir Payload
+          cp -r build/ios/iphoneos/Runner.app Payload/
+          zip -r -y id-wallet-unsigned.ipa Payload
+          ls -la id-wallet-unsigned.ipa
+    artifacts:
+      - id-wallet-unsigned.ipa
+      - build/ios/iphoneos/Runner.app
+      - /tmp/xcodebuild_logs/*.log

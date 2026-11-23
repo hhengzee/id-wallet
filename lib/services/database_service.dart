@@ -1,0 +1,230 @@
+import 'package:path/path.dart' as p;
+import 'package:sqflite/sqflite.dart';
+
+import '../models/document.dart';
+
+/// 本地 SQLite 数据库（sqflite），全部数据只保存在本机。
+class DatabaseService {
+  DatabaseService._();
+
+  static final DatabaseService instance = DatabaseService._();
+
+  Database? _db;
+
+  Future<Database> get database async {
+    final db = _db;
+    if (db != null) return db;
+    _db = await _open();
+    return _db!;
+  }
+
+  Future<Database> _open() async {
+    final dir = await getDatabasesPath();
+    final path = p.join(dir, 'id_wallet.db');
+    return openDatabase(
+      path,
+      version: 2,
+      onCreate: (db, version) async {
+        await db.execute('''
+          CREATE TABLE document_types (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            icon TEXT NOT NULL,
+            is_builtin INTEGER NOT NULL DEFAULT 0,
+            sort_order INTEGER NOT NULL DEFAULT 0
+          )
+        ''');
+        await db.execute('''
+          CREATE TABLE documents (
+            id TEXT PRIMARY KEY,
+            type_id TEXT NOT NULL,
+            label TEXT NOT NULL,
+            number TEXT NOT NULL DEFAULT '',
+            issue_date INTEGER,
+            expiry_date INTEGER,
+            notes TEXT NOT NULL DEFAULT '',
+            fields_json TEXT NOT NULL DEFAULT '{}',
+            ocr_text TEXT,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            FOREIGN KEY (type_id) REFERENCES document_types (id)
+          )
+        ''');
+        await db.execute('''
+          CREATE TABLE photos (
+            id TEXT PRIMARY KEY,
+            document_id TEXT NOT NULL,
+            path TEXT NOT NULL,
+            label TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL,
+            FOREIGN KEY (document_id) REFERENCES documents (id) ON DELETE CASCADE
+          )
+        ''');
+        await db.execute(
+            'CREATE INDEX idx_documents_type ON documents (type_id)');
+        await db.execute(
+            'CREATE INDEX idx_documents_expiry ON documents (expiry_date)');
+        await db.execute(
+            'CREATE INDEX idx_photos_document ON photos (document_id)');
+
+        // 写入内置证件类型。
+        for (final t in BuiltinTypes.all) {
+          await db.insert('document_types', t.toMap());
+        }
+      },
+      onUpgrade: (db, oldVersion, newVersion) async {
+        if (oldVersion < 2) {
+          // v2：OCR 结构化字段（JSON）与识别全文。
+          await db.execute(
+              "ALTER TABLE documents ADD COLUMN fields_json TEXT NOT NULL DEFAULT '{}'");
+          await db.execute('ALTER TABLE documents ADD COLUMN ocr_text TEXT');
+        }
+      },
+    );
+  }
+
+  // ---------- 证件类型 ----------
+
+  Future<List<DocumentType>> getAllTypes() async {
+    final db = await database;
+    final rows = await db.query('document_types', orderBy: 'sort_order ASC');
+    return rows.map(DocumentType.fromMap).toList();
+  }
+
+  Future<DocumentType?> getType(String id) async {
+    final db = await database;
+    final rows =
+        await db.query('document_types', where: 'id = ?', whereArgs: [id]);
+    if (rows.isEmpty) return null;
+    return DocumentType.fromMap(rows.first);
+  }
+
+  Future<void> insertType(DocumentType type) async {
+    final db = await database;
+    await db.insert('document_types', type.toMap());
+  }
+
+  Future<void> updateType(DocumentType type) async {
+    final db = await database;
+    await db.update('document_types', type.toMap(),
+        where: 'id = ?', whereArgs: [type.id]);
+  }
+
+  /// 仅允许删除自定义类型；删除前该类型下的证件须已清空或改换类型。
+  Future<int> deleteType(String id) async {
+    final db = await database;
+    return db.delete('document_types',
+        where: 'id = ? AND is_builtin = 0', whereArgs: [id]);
+  }
+
+  Future<int> countDocumentsOfType(String typeId) async {
+    final db = await database;
+    final rows = await db.rawQuery(
+        'SELECT COUNT(*) AS c FROM documents WHERE type_id = ?', [typeId]);
+    return (rows.first['c'] as int?) ?? 0;
+  }
+
+  // ---------- 证件记录 ----------
+
+  Future<List<DocumentRecord>> getAllDocuments() async {
+    final db = await database;
+    final rows = await db.query('documents', orderBy: 'updated_at DESC');
+    return rows.map(DocumentRecord.fromMap).toList();
+  }
+
+  Future<DocumentRecord?> getDocument(String id) async {
+    final db = await database;
+    final rows =
+        await db.query('documents', where: 'id = ?', whereArgs: [id]);
+    if (rows.isEmpty) return null;
+    return DocumentRecord.fromMap(rows.first);
+  }
+
+  Future<void> insertDocument(DocumentRecord doc) async {
+    final db = await database;
+    await db.insert('documents', doc.toMap());
+  }
+
+  Future<void> updateDocument(DocumentRecord doc) async {
+    final db = await database;
+    await db.update('documents', doc.toMap(),
+        where: 'id = ?', whereArgs: [doc.id]);
+  }
+
+  Future<void> deleteDocument(String id) async {
+    final db = await database;
+    await db.transaction((txn) async {
+      await txn.delete('photos', where: 'document_id = ?', whereArgs: [id]);
+      await txn.delete('documents', where: 'id = ?', whereArgs: [id]);
+    });
+  }
+
+  Future<List<DocumentRecord>> searchDocuments(String keyword) async {
+    final db = await database;
+    final like = '%$keyword%';
+    final rows = await db.query('documents',
+        where: 'label LIKE ? OR number LIKE ?',
+        whereArgs: [like, like],
+        orderBy: 'updated_at DESC');
+    return rows.map(DocumentRecord.fromMap).toList();
+  }
+
+  /// 30 天内到期（含已过期）的证件，按到期日升序。
+  Future<List<DocumentRecord>> getExpiringSoon() async {
+    final db = await database;
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    final limit = today.add(const Duration(days: 30));
+    final rows = await db.query('documents',
+        where: 'expiry_date IS NOT NULL AND expiry_date <= ?',
+        whereArgs: [limit.millisecondsSinceEpoch],
+        orderBy: 'expiry_date ASC');
+    return rows.map(DocumentRecord.fromMap).toList();
+  }
+
+  // ---------- 照片 ----------
+
+  Future<List<DocumentPhoto>> getPhotos(String documentId) async {
+    final db = await database;
+    final rows = await db.query('photos',
+        where: 'document_id = ?',
+        whereArgs: [documentId],
+        orderBy: 'created_at ASC');
+    return rows.map(DocumentPhoto.fromMap).toList();
+  }
+
+  Future<void> insertPhoto(DocumentPhoto photo) async {
+    final db = await database;
+    await db.insert('photos', photo.toMap());
+  }
+
+  Future<void> deletePhoto(String id) async {
+    final db = await database;
+    await db.delete('photos', where: 'id = ?', whereArgs: [id]);
+  }
+
+  Future<void> updatePhotoLabel(String id, String label) async {
+    final db = await database;
+    await db.update('photos', {'label': label},
+        where: 'id = ?', whereArgs: [id]);
+  }
+
+  // ---------- 其他 ----------
+
+  /// 清空全部数据（设置页“删除全部数据”使用）。
+  Future<void> deleteAll() async {
+    final db = await database;
+    await db.transaction((txn) async {
+      await txn.delete('photos');
+      await txn.delete('documents');
+      await txn.delete('document_types',
+          where: 'is_builtin = 0', whereArgs: []);
+    });
+  }
+
+  Future<void> close() async {
+    final db = _db;
+    _db = null;
+    await db?.close();
+  }
+}
