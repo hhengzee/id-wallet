@@ -85,6 +85,8 @@ class DocumentRepository {
       ocrText: ocrText,
       createdAt: now,
       updatedAt: now,
+      // 新证件排到最后。
+      sortOrder: await _db.getMaxDocumentSortOrder() + 1,
     );
     await _db.insertDocument(doc);
     await _scheduleIfEnabled(doc);
@@ -103,6 +105,12 @@ class DocumentRepository {
     await _notifications.cancelFor(doc.id);
     await _db.deleteDocument(doc.id);
     await _photos.deleteAllFilesForDocument(photos);
+  }
+
+  /// 按 [orderedIds] 的顺序重排证件（首页长按拖动排序后调用），
+  /// 写库后下次打开仍是这个顺序。
+  Future<void> reorderDocuments(List<String> orderedIds) async {
+    await _db.updateDocumentSortOrders(orderedIds);
   }
 
   Future<void> _scheduleIfEnabled(DocumentRecord doc) async {

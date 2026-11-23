@@ -1,0 +1,248 @@
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:id_wallet/models/document.dart';
+import 'package:id_wallet/widgets/wallet_stack.dart';
+
+/// WalletStack 测试：吸附计算（纯函数）与四种手势
+/// （上下滑动切换、点卡展开、右滑删除确认、长按拖动排序）。
+///
+/// 背景：上一轮首页是 CustomScrollView 里的静态堆叠，没有跟手滑动；
+/// 这一轮按用户给的两段 Apple Wallet 视频重做（静止态卡片几乎全露、
+/// 间距约一整张卡高；展开态卡片置顶 + 信息面板 + 其余卡收到底部）。
+
+DocumentRecord fakeDoc(String id, String label) => DocumentRecord(
+      id: id,
+      typeId: 'id_card',
+      label: label,
+      createdAt: DateTime(2026, 1, 1),
+      updatedAt: DateTime(2026, 1, 1),
+    );
+
+class _Harness extends StatefulWidget {
+  const _Harness({
+    required this.docs,
+    this.onDelete,
+    this.onReorder,
+  });
+
+  final List<DocumentRecord> docs;
+  final void Function(DocumentRecord)? onDelete;
+  final void Function(List<String>)? onReorder;
+
+  @override
+  State<_Harness> createState() => _HarnessState();
+}
+
+class _HarnessState extends State<_Harness> {
+  String? expandedId;
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      home: Scaffold(
+        body: SizedBox(
+          width: 400,
+          height: 800,
+          child: WalletStack(
+            docs: widget.docs,
+            cardHeight: 200,
+            peekHeight: 190,
+            edgeHeight: 48,
+            infoHeight: 340,
+            gap: 12,
+            expandedDocId: expandedId,
+            typeName: (_) => '身份证',
+            typeIcon: (_) => 'id_card',
+            cardTitle: (doc) => doc.label,
+            onTapCard: (doc) => setState(
+                () => expandedId = expandedId == doc.id ? null : doc.id),
+            onCollapse: () => setState(() => expandedId = null),
+            onOpenDetail: (_) {},
+            onDelete: (doc) => widget.onDelete?.call(doc),
+            onReorder: (ids) => widget.onReorder?.call(ids),
+            photosLoader: (_) async => [],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+void main() {
+  group('snapCarouselIndex', () {
+    test('无速度时按位置就近吸附', () {
+      expect(
+        snapCarouselIndex(
+            position: 0.4, velocityPxPerSecond: 0, peekHeight: 190, count: 3),
+        0,
+      );
+      expect(
+        snapCarouselIndex(
+            position: 0.6, velocityPxPerSecond: 0, peekHeight: 190, count: 3),
+        1,
+      );
+    });
+
+    test('向上猛甩：动量投射前进一张', () {
+      expect(
+        snapCarouselIndex(
+            position: 0,
+            velocityPxPerSecond: -2000,
+            peekHeight: 190,
+            count: 3),
+        1,
+      );
+    });
+
+    test('向上狠甩：动量投射到最后一张', () {
+      expect(
+        snapCarouselIndex(
+            position: 0,
+            velocityPxPerSecond: -4000,
+            peekHeight: 190,
+            count: 3),
+        2,
+      );
+    });
+
+    test('向下猛甩：动量投射回退一张', () {
+      expect(
+        snapCarouselIndex(
+            position: 2,
+            velocityPxPerSecond: 2000,
+            peekHeight: 190,
+            count: 3),
+        1,
+      );
+    });
+
+    test('只有一张卡时永远是 0', () {
+      expect(
+        snapCarouselIndex(
+            position: 0,
+            velocityPxPerSecond: -2000,
+            peekHeight: 190,
+            count: 1),
+        0,
+      );
+    });
+  });
+
+  group('WalletStack 手势', () {
+    final docs = [fakeDoc('a', '证件一'), fakeDoc('b', '证件二'), fakeDoc('c', '证件三')];
+
+    Future<void> pumpStack(WidgetTester tester, {
+      void Function(DocumentRecord)? onDelete,
+      void Function(List<String>)? onReorder,
+    }) async {
+      await tester.pumpWidget(_Harness(
+        docs: docs,
+        onDelete: onDelete,
+        onReorder: onReorder,
+      ));
+      await tester.pumpAndSettle();
+    }
+
+    /// 某张卡标题行的纵坐标（越小越靠上，即越靠前）。
+    double topOf(WidgetTester tester, String label) =>
+        tester.getTopLeft(find.text(label).first).dy;
+
+    testWidgets('初始：第一张在最上', (tester) async {
+      await pumpStack(tester);
+      expect(topOf(tester, '证件一'), lessThan(topOf(tester, '证件二')));
+      expect(topOf(tester, '证件二'), lessThan(topOf(tester, '证件三')));
+    });
+
+    testWidgets('上滑 200px：第二张顶上来并吸附到位', (tester) async {
+      await pumpStack(tester);
+      await tester.timedDrag(
+        find.text('证件一').first,
+        const Offset(0, -200),
+        const Duration(milliseconds: 300),
+      );
+      await tester.pumpAndSettle();
+      // 第二张卡吸附到顶（标题行在卡片内 18px 处），第一张滑到屏幕上方。
+      expect(topOf(tester, '证件二'), closeTo(18, 2));
+      expect(topOf(tester, '证件一'), lessThan(0));
+    });
+
+    testWidgets('顶部下滑：橡皮筋回弹，仍是第一张在最上', (tester) async {
+      await pumpStack(tester);
+      await tester.timedDrag(
+        find.text('证件一').first,
+        const Offset(0, 100),
+        const Duration(milliseconds: 300),
+      );
+      await tester.pumpAndSettle();
+      expect(topOf(tester, '证件一'), lessThan(topOf(tester, '证件二')));
+      expect(topOf(tester, '证件一'), closeTo(18, 2));
+    });
+
+    testWidgets('点第二张卡：展开，出现信息面板', (tester) async {
+      await pumpStack(tester);
+      await tester.tap(find.text('证件二').first);
+      await tester.pumpAndSettle();
+      expect(find.text('复制全部'), findsOneWidget);
+      expect(topOf(tester, '证件二'), closeTo(18, 2));
+      // 其余卡收到底部（测试视口 600 高，面板被压矮到约 264，底卡约 507/555）。
+      expect(topOf(tester, '证件一'), greaterThan(450));
+      expect(topOf(tester, '证件三'), greaterThan(450));
+    });
+
+    testWidgets('展开后下滑卡片：收起', (tester) async {
+      await pumpStack(tester);
+      await tester.tap(find.text('证件一').first);
+      await tester.pumpAndSettle();
+      expect(find.text('复制全部'), findsOneWidget);
+      await tester.timedDrag(
+        find.text('证件一').first,
+        const Offset(0, 150),
+        const Duration(milliseconds: 300),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('复制全部'), findsNothing);
+    });
+
+    testWidgets('右滑超过阈值：弹出删除确认；取消则不删', (tester) async {
+      DocumentRecord? deleted;
+      await pumpStack(tester, onDelete: (d) => deleted = d);
+      await tester.timedDrag(
+        find.text('证件一').first,
+        const Offset(220, 0),
+        const Duration(milliseconds: 300),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('删除「证件一」？'), findsOneWidget);
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+      expect(find.text('删除「证件一」？'), findsNothing);
+      expect(deleted, isNull);
+      expect(find.text('证件一'), findsWidgets);
+    });
+
+    testWidgets('右滑没过阈值：弹回，不出确认框', (tester) async {
+      await pumpStack(tester);
+      await tester.timedDrag(
+        find.text('证件一').first,
+        const Offset(50, 0),
+        const Duration(milliseconds: 300),
+      );
+      await tester.pumpAndSettle();
+      expect(find.textContaining('删除'), findsNothing);
+    });
+
+    testWidgets('长按第一张往下拖过一张：换位并回调新顺序', (tester) async {
+      List<String>? reordered;
+      await pumpStack(tester, onReorder: (ids) => reordered = ids);
+      final center = tester.getCenter(find.text('证件一').first);
+      final gesture = await tester.startGesture(center);
+      await tester.pump(const Duration(milliseconds: 600));
+      await gesture.moveBy(const Offset(0, 220));
+      await tester.pump();
+      await gesture.up();
+      await tester.pumpAndSettle();
+      expect(reordered, ['b', 'a', 'c']);
+      expect(topOf(tester, '证件二'), lessThan(topOf(tester, '证件一')));
+    });
+  });
+}

@@ -65,51 +65,149 @@ void main() {
     });
   });
 
-  group('pickBestOrientation', () {
-    test('正向认得最好时选 0°', () {
-      final candidates = {
-        0: result([('北京市东城区东华门大街1号', 0.9)]),
-        90: result([('张三', 0.5)]),
-        180: result([('张三', 0.4)]),
-        270: result([('张三', 0.5)]),
-      };
-      expect(pickBestOrientation(candidates), 0);
+  group('linesLookHorizontal / looksUpright', () {
+    OcrResult boxedResult(List<(double, double)> sizes, double conf) =>
+        OcrResult.fromLines([
+          for (final (w, h) in sizes)
+            OcrLine(text: '北京市东城区', confidence: conf, width: w, height: h),
+        ]);
+
+    test('横向行（宽大于高）算正向', () {
+      final r = boxedResult([(0.5, 0.08), (0.4, 0.07)], 0.9);
+      expect(linesLookHorizontal(r), isTrue);
+      expect(looksUpright(r), isTrue);
     });
 
-    test('正向认不出、90°认得好时选 90°', () {
-      final candidates = {
-        0: result([('X', 0.3)]),
-        90: result([('北京市东城区东华门大街1号', 0.9)]),
-        180: result([('张三', 0.4)]),
-        270: result([('张三', 0.5)]),
-      };
-      expect(pickBestOrientation(candidates), 90);
+    test('竖向行（高大于宽）即使分数够也不算正向——上一轮漏转的根因', () {
+      final r = boxedResult([(0.06, 0.4), (0.05, 0.35)], 0.9);
+      expect(linesLookHorizontal(r), isFalse);
+      expect(looksUpright(r), isFalse);
     });
 
-    test('倒置（180°）认得最好时选 180°', () {
-      final candidates = {
-        0: result([('张三', 0.4)]),
-        90: result([('张三', 0.5)]),
-        180: result([('北京市东城区东华门大街1号', 0.9)]),
-        270: result([('张三', 0.5)]),
-      };
-      expect(pickBestOrientation(candidates), 180);
+    test('无包围盒时只按分数判断', () {
+      expect(looksUpright(result([('北京市东城区东华门', 0.9)])), isTrue);
     });
 
-    test('分数相同时优先 0°，避免无谓旋转', () {
-      final same = result([('张三李四王五', 0.9)]);
-      final candidates = {0: same, 90: same, 180: same, 270: same};
-      expect(pickBestOrientation(candidates), 0);
+    test('分数不够时不算正向', () {
+      final r = boxedResult([(0.5, 0.08)], 0.9);
+      expect(looksUpright(r), isFalse);
+    });
+  });
+
+  group('decideRotation', () {
+    OcrResult horizontal(String text, double conf) => OcrResult.fromLines([
+          OcrLine(text: text, confidence: conf, width: 0.5, height: 0.08),
+          OcrLine(text: text, confidence: conf, width: 0.45, height: 0.07),
+        ]);
+
+    OcrResult vertical(String text, double conf) => OcrResult.fromLines([
+          OcrLine(text: text, confidence: conf, width: 0.06, height: 0.4),
+          OcrLine(text: text, confidence: conf, width: 0.05, height: 0.35),
+        ]);
+
+    test('当前已正向时不转', () {
+      expect(
+        decideRotation(
+          current: horizontal('北京市东城区东华门大街1号', 0.9),
+          trials: {
+            90: result([('张三', 0.5)]),
+            180: result([('张三', 0.4)]),
+            270: result([('张三', 0.5)]),
+          },
+          nativeAngle: 0,
+        ),
+        0,
+      );
     });
 
-    test('都认不出时返回 0°（保持原图）', () {
-      final candidates = {
-        0: const OcrResult(status: OcrStatus.empty),
-        90: const OcrResult(status: OcrStatus.empty),
-        180: const OcrResult(status: OcrStatus.empty),
-        270: const OcrResult(status: OcrStatus.empty),
-      };
-      expect(pickBestOrientation(candidates), 0);
+    test('倒置认不出、180°认得好时转 180°', () {
+      expect(
+        decideRotation(
+          current: result([('张三', 0.4)]),
+          trials: {
+            90: result([('张三', 0.5)]),
+            180: horizontal('北京市东城区东华门大街1号', 0.9),
+            270: result([('张三', 0.5)]),
+          },
+          nativeAngle: 0,
+        ),
+        180,
+      );
+    });
+
+    test('横置但分数够、行是竖的时，转到横向最好的 90°', () {
+      expect(
+        decideRotation(
+          current: vertical('北京市东城区东华门大街1号', 0.9),
+          trials: {
+            90: horizontal('北京市东城区东华门大街1号', 0.92),
+            180: result([('张三', 0.4)]),
+            270: result([('张三', 0.5)]),
+          },
+          nativeAngle: 0,
+        ),
+        90,
+      );
+    });
+
+    test('各方向只比当前好一点时不转，避免无谓旋转', () {
+      // 当前：20 字 × 0.55 = 11 分（置信度不够，不算好）；
+      // 最好：20 字 × 0.65 = 13 分，虽够好但不到当前的 1.25 倍 → 不转。
+      expect(
+        decideRotation(
+          current: result([
+            ('张三李四王五赵六钱七', 0.55),
+            ('张三李四王五赵六钱七', 0.55),
+          ]),
+          trials: {
+            90: result([
+              ('张三李四王五赵六钱七', 0.65),
+              ('张三李四王五赵六钱七', 0.65),
+            ]),
+            180: result([('张三', 0.4)]),
+            270: result([('张三', 0.5)]),
+          },
+          nativeAngle: 0,
+        ),
+        0,
+      );
+    });
+
+    test('最好方向明显好于当前时转过去', () {
+      // 当前 20 字 × 0.55 = 11 分；最好 20 字 × 0.9 = 18 分 > 13.75 → 转。
+      expect(
+        decideRotation(
+          current: result([
+            ('张三李四王五赵六钱七', 0.55),
+            ('张三李四王五赵六钱七', 0.55),
+          ]),
+          trials: {
+            90: result([
+              ('张三李四王五赵六钱七', 0.9),
+              ('张三李四王五赵六钱七', 0.9),
+            ]),
+            180: result([('张三', 0.4)]),
+            270: result([('张三', 0.5)]),
+          },
+          nativeAngle: 0,
+        ),
+        90,
+      );
+    });
+
+    test('都认不出时不转，保持原图', () {
+      expect(
+        decideRotation(
+          current: const OcrResult(status: OcrStatus.empty),
+          trials: {
+            90: const OcrResult(status: OcrStatus.empty),
+            180: const OcrResult(status: OcrStatus.empty),
+            270: const OcrResult(status: OcrStatus.empty),
+          },
+          nativeAngle: 0,
+        ),
+        0,
+      );
     });
   });
 }

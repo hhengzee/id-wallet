@@ -2,11 +2,11 @@ import 'ocr_models.dart';
 
 /// 照片文字方向判断（纯函数，可单元测试）。
 ///
-/// 思路：先用系统自带的方向（EXIF）认一次；认得好就直接用（常见情况
-/// 不多花一次识别）；认得不好时，对 0°/90°/180°/270° 各试一次，
-/// 取识别效果（字符数 × 平均置信度）最好的方向；都认不好时保持原图。
-/// 方向判断本身不依赖 EXIF（很多截图/转发图的方向信息不可靠），
-/// 只拿 EXIF 当第一候选的起点。
+/// 思路：先用系统自带的方向（EXIF）认一次；看起来已正向（认得好且
+/// 行横向）就直接用（常见情况不多花一次识别）；否则对 0°/90°/180°/270°
+/// 各试一次，取识别效果（字符数 × 平均置信度）明显最好的方向；
+/// 都认不好时保持原图。方向判断本身不依赖 EXIF（很多截图/转发图的
+/// 方向信息不可靠），只拿 EXIF 当第一候选的起点。
 
 /// EXIF 方向值（CGImagePropertyOrientation）→ 顺时针旋转角。
 /// 1 = 正向（0°），6 = 顺时针 90°，3 = 180°，8 = 逆时针 90°；
@@ -54,19 +54,78 @@ bool isGoodEnoughOrientation(OcrResult result) =>
     orientationCharCount(result) >= 8 &&
     orientationAvgConfidence(result) >= 0.6;
 
-/// 从各方向的识别结果中挑最好的方向（键为顺时针角度）。
-/// 分数相同时优先 0°（其次 90°、180°、270°），避免无谓旋转。
-int pickBestOrientation(Map<int, OcrResult> candidates) {
-  var bestAngle = 0;
-  var bestScore = -1.0;
-  for (final angle in [0, 90, 180, 270]) {
-    final result = candidates[angle];
-    if (result == null) continue;
-    final score = orientationScore(result);
+/// 一行文字是否横向：包围盒宽度明显大于高度（横排文字的行都是扁的）。
+/// 无包围盒的行不参与判断。
+bool _isHorizontalLine(OcrLine line) =>
+    line.hasBox && line.width > line.height * 1.5;
+
+/// 识别结果里带包围盒的行是否多数横向。
+/// 无包围盒可用时返回 null（无法从几何上判断）。
+bool? linesLookHorizontal(OcrResult result) {
+  final boxed = result.lines.where((l) => l.hasBox).toList();
+  if (boxed.isEmpty) return null;
+  final horizontal = boxed.where(_isHorizontalLine).length;
+  return horizontal * 2 >= boxed.length;
+}
+
+/// 当前方向是否“看起来就是正向”：认得够好，且行是横向的。
+/// 只有分数过关时才看几何——分数不够时本来就要试其他方向。
+/// 无包围盒信息时只按分数判断（Vision 没给盒子就没法看几何）。
+///
+/// 只按分数判断会漏掉一种情况：Vision 对横置/倒置的文字也能认出
+/// 不少字（分数过线），于是 autoOrient 提前返回 0、照片永远不转——
+/// 上一轮用户实测“功能根本不存在”就是这么来的。
+bool looksUpright(OcrResult result) {
+  if (!isGoodEnoughOrientation(result)) return false;
+  final horizontal = linesLookHorizontal(result);
+  if (horizontal == null) return true;
+  return horizontal;
+}
+
+/// 根据各方向试认结果决定要旋转的角度（0 表示不转）。
+/// - [current]：当前方向（EXIF 修正后）的识别结果；
+/// - [trials]：其余方向的识别结果（键为顺时针角度）；
+/// - [nativeAngle]：当前方向对应的角度键。
+/// 规则：当前看起来已正向（认得好且行横向）→ 不转；否则取分数最高
+/// 的方向，仅当它认得够好、且分数明显高于当前（> 1.25 倍）时才转过去，
+/// 避免噪声导致无谓旋转。
+int decideRotation({
+  required OcrResult current,
+  required Map<int, OcrResult> trials,
+  required int nativeAngle,
+}) {
+  if (looksUpright(current)) return 0;
+  // 几何已证明当前是横置的（行是竖的）：当前方向本身就是错的，
+  // 直接在试认里挑认得最好的方向，不用跟当前比分数。
+  if (linesLookHorizontal(current) == false) {
+    var bestAngle = 0;
+    var bestScore = -1.0;
+    for (final entry in trials.entries) {
+      final score = orientationScore(entry.value);
+      if (score > bestScore) {
+        bestScore = score;
+        bestAngle = entry.key;
+      }
+    }
+    final best = trials[bestAngle];
+    if (best != null && isGoodEnoughOrientation(best)) return bestAngle;
+    return 0;
+  }
+  // 其余情况（分数不够，或倒置——几何上和正向一样，只能看分数）：
+  // 取分数最高的方向，仅当它认得够好、且分数明显高于当前（> 1.25 倍）
+  // 时才转，避免噪声导致无谓旋转。
+  var bestAngle = nativeAngle;
+  var bestScore = orientationScore(current);
+  for (final entry in trials.entries) {
+    final score = orientationScore(entry.value);
     if (score > bestScore) {
       bestScore = score;
-      bestAngle = angle;
+      bestAngle = entry.key;
     }
   }
+  if (bestAngle == nativeAngle) return 0;
+  final best = trials[bestAngle];
+  if (best == null || !isGoodEnoughOrientation(best)) return 0;
+  if (bestScore <= orientationScore(current) * 1.25) return 0;
   return bestAngle;
 }

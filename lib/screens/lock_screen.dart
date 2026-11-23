@@ -8,19 +8,25 @@ import '../widgets/pin_pad.dart';
 /// 应用锁屏：面容 ID 优先且必需，PIN 码仅作兜底。
 ///
 /// - 首次启动：设置 6 位 PIN（兜底凭证）；设备已录入面容 ID 时自动启用面容 ID。
-/// - 每次解锁：有面容 ID 可用时自动弹出验证，失败或取消停留在锁定页，
-///   不提供跳过入口；仅当设备未录入面容 ID、或面容 ID 被系统锁定时，
-///   才显示 PIN 键盘。
+/// - 每次解锁：有面容 ID 可用时，首帧渲染后自动弹出验证（不在 initState 里
+///   直接调——iOS 上首帧前调 LAContext 弹窗可能不出或立即被取消，
+///   上一轮用户仍需手动点就是这么来的）；从后台返回时再自动弹一次。
+/// - 生物识别连续失败 3 次（或被系统锁定、或设备未录入）时自动切到 PIN，
+///   不让用户卡在生物识别页；PIN 页可点“改用面容 ID 验证”回去重试。
 class LockScreen extends StatefulWidget {
   const LockScreen({
     super.key,
     required this.isSetup,
     required this.onUnlocked,
+    this.lockAuth,
   });
 
   /// true：首次设置 PIN；false：解锁。
   final bool isSetup;
   final VoidCallback onUnlocked;
+
+  /// 认证能力（默认 LockService.instance；测试注入 FakeLockAuth）。
+  final LockAuth? lockAuth;
 
   @override
   State<LockScreen> createState() => _LockScreenState();
@@ -28,8 +34,11 @@ class LockScreen extends StatefulWidget {
 
 enum _UnlockMode { biometric, pin }
 
-class _LockScreenState extends State<LockScreen> {
-  final _lock = LockService.instance;
+/// 生物识别连续失败几次后自动切到 PIN。
+const int kBiometricFailuresBeforePin = 3;
+
+class _LockScreenState extends State<LockScreen> with WidgetsBindingObserver {
+  late final LockAuth _lock;
 
   String _entered = '';
   String? _firstPin;
@@ -41,7 +50,13 @@ class _LockScreenState extends State<LockScreen> {
   BiometricKind _bioKind = BiometricKind.none;
   bool _checkingBio = true;
 
-  /// PIN 兜底的原因说明（未录入 / 被锁定）。
+  /// 生物识别连续失败次数（成功或切到 PIN 后清零）。
+  int _bioFailures = 0;
+
+  /// 当前前台会话里是否已自动弹过一次生物识别（防重复弹）。
+  bool _autoAttempted = false;
+
+  /// PIN 兜底的原因说明（未录入 / 被锁定 / 多次失败）。
   String? _pinFallbackNote;
 
   bool get _isFace => _bioKind == BiometricKind.face;
@@ -51,7 +66,27 @@ class _LockScreenState extends State<LockScreen> {
   @override
   void initState() {
     super.initState();
+    _lock = widget.lockAuth ?? LockService.instance;
+    WidgetsBinding.instance.addObserver(this);
     _init();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // 从后台返回：必须重新过生物识别，自动再弹一次。
+    if (state == AppLifecycleState.resumed &&
+        !widget.isSetup &&
+        _mode == _UnlockMode.biometric &&
+        !_busy) {
+      _autoAttempted = false;
+      _tryBiometric(auto: true);
+    }
   }
 
   Future<void> _init() async {
@@ -71,12 +106,18 @@ class _LockScreenState extends State<LockScreen> {
       }
     });
     if (kind != BiometricKind.none) {
-      _tryBiometric();
+      // 首帧渲染完成后再弹：首帧前调 LAContext.evaluatePolicy，
+      // 系统弹窗可能不出或立即被取消，用户就得手动点。
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _tryBiometric(auto: true);
+      });
     }
   }
 
-  Future<void> _tryBiometric() async {
+  Future<void> _tryBiometric({bool auto = false}) async {
     if (_busy) return;
+    if (auto && _autoAttempted) return;
+    if (auto) _autoAttempted = true;
     setState(() {
       _busy = true;
       _error = null;
@@ -86,12 +127,28 @@ class _LockScreenState extends State<LockScreen> {
     setState(() => _busy = false);
     switch (result) {
       case BiometricResult.success:
+        _bioFailures = 0;
         widget.onUnlocked();
       case BiometricResult.failed:
-        // 验证失败或用户取消：停留在锁定页，可重试，不提供跳过入口。
-        setState(() => _error = '验证未通过，请重试');
+        // 验证失败或用户取消：连续失败 3 次后自动切到 PIN，
+        // 不让用户卡在生物识别页（上一轮失败分支只显示错误、
+        // 没有任何进 PIN 的入口）。
+        _bioFailures++;
+        if (_bioFailures >= kBiometricFailuresBeforePin) {
+          _bioFailures = 0;
+          setState(() {
+            _mode = _UnlockMode.pin;
+            _pinFallbackNote = '$_bioName 多次验证未通过，请使用密码解锁。';
+            _error = null;
+          });
+        } else {
+          setState(() => _error = _bioFailures >= 2
+              ? '验证未通过，请重试（再失败一次将切换到密码解锁）'
+              : '验证未通过，请重试');
+        }
       case BiometricResult.lockedOut:
         // 被系统锁定：改走 PIN 兜底。
+        _bioFailures = 0;
         setState(() {
           _mode = _UnlockMode.pin;
           _pinFallbackNote = '$_bioName 多次验证失败已被系统锁定，请使用密码解锁。';
@@ -308,7 +365,7 @@ class _LockScreenState extends State<LockScreen> {
       const SizedBox(height: 20),
       _lockTitle(context, theme, '请输入解锁密码'),
       const SizedBox(height: 8),
-      _lockSubtitle(context, theme, _pinFallbackNote ?? '证件收纳已锁定'),
+      _lockSubtitle(context, theme, _pinFallbackNote ?? '证件夹夹已锁定'),
       const SizedBox(height: 12),
       _lockError(context, theme),
       const SizedBox(height: 24),
@@ -318,7 +375,24 @@ class _LockScreenState extends State<LockScreen> {
         onDelete: _onDelete,
         enabled: !_busy,
       ),
-      const SizedBox(height: 24),
+      const SizedBox(height: 8),
+      if (_bioKind != BiometricKind.none)
+        TextButton(
+          onPressed: _busy
+              ? null
+              : () {
+                  setState(() {
+                    _mode = _UnlockMode.biometric;
+                    _bioFailures = 0;
+                    _autoAttempted = false;
+                    _error = null;
+                    _entered = '';
+                  });
+                  _tryBiometric(auto: true);
+                },
+          child: Text('改用$_bioName验证'),
+        ),
+      const SizedBox(height: 16),
       _lockFootnote(context, theme),
     ]);
   }

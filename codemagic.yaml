@@ -1,4 +1,4 @@
-# Codemagic 配置：证件收纳 iOS 未签名构建
+# Codemagic 配置：证件夹夹 iOS 未签名构建
 #
 # 产物为未签名的 .ipa，用户用全能签等侧载工具自行签名安装。
 # 构建在 Codemagic 的云端 Mac 上完成，不需要本地 Mac。

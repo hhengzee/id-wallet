@@ -7,7 +7,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
-	<string>证件收纳</string>
+	<string>证件夹夹</string>
 	<key>NSCameraUsageDescription</key>
 	<string>拍摄证件照片，用于存档与识别证件信息。照片只保存在本机，不会上传。</string>
 	<key>NSPhotoLibraryUsageDescription</key>

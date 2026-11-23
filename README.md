@@ -1,6 +1,6 @@
-# 证件收纳
+# 证件夹夹
 
-一款完全跑在本机的 iPhone 证件收纳应用，界面参考 Apple Wallet：证件以一叠圆角卡片的形式收在钱包里，点一张卡展开查看详情。
+一款完全跑在本机的 iPhone 证件夹夹应用，界面参考 Apple Wallet：证件以一叠圆角卡片的形式收在钱包里，点一张卡展开查看详情。
 
 ## 功能
 
@@ -46,7 +46,7 @@
 ```bash
 git init
 git add .
-git commit -m "证件收纳"
+git commit -m "证件夹夹"
 git remote add origin https://github.com/<你的账号>/id-wallet.git
 git push -u origin main
 ```

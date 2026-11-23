@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart';
 
@@ -8,6 +9,16 @@ class DatabaseService {
   DatabaseService._();
 
   static final DatabaseService instance = DatabaseService._();
+
+  /// 测试用：覆盖数据库文件路径（仅测试使用）。
+  @visibleForTesting
+  static String? debugDatabasePath;
+
+  /// 测试用：丢弃已打开的数据库连接（仅测试使用）。
+  @visibleForTesting
+  void debugReset() {
+    _db = null;
+  }
 
   Database? _db;
 
@@ -20,10 +31,10 @@ class DatabaseService {
 
   Future<Database> _open() async {
     final dir = await getDatabasesPath();
-    final path = p.join(dir, 'id_wallet.db');
+    final path = debugDatabasePath ?? p.join(dir, 'id_wallet.db');
     return openDatabase(
       path,
-      version: 2,
+      version: 3,
       onCreate: (db, version) async {
         await db.execute('''
           CREATE TABLE document_types (
@@ -47,6 +58,7 @@ class DatabaseService {
             ocr_text TEXT,
             created_at INTEGER NOT NULL,
             updated_at INTEGER NOT NULL,
+            sort_order INTEGER NOT NULL DEFAULT 0,
             FOREIGN KEY (type_id) REFERENCES document_types (id)
           )
         ''');
@@ -78,6 +90,25 @@ class DatabaseService {
           await db.execute(
               "ALTER TABLE documents ADD COLUMN fields_json TEXT NOT NULL DEFAULT '{}'");
           await db.execute('ALTER TABLE documents ADD COLUMN ocr_text TEXT');
+        }
+        if (oldVersion < 3) {
+          // v3：卡片手动排序。先加列，再按现有展示顺序（updated_at 倒序，
+          // 即老用户现在看到的顺序）回填 sort_order，保证升级后顺序不变。
+          await db.execute(
+              'ALTER TABLE documents ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0');
+          final rows = await db.query(
+            'documents',
+            columns: ['id'],
+            orderBy: 'updated_at DESC',
+          );
+          for (var i = 0; i < rows.length; i++) {
+            await db.update(
+              'documents',
+              {'sort_order': i + 1},
+              where: 'id = ?',
+              whereArgs: [rows[i]['id']],
+            );
+          }
         }
       },
     );
@@ -128,7 +159,9 @@ class DatabaseService {
 
   Future<List<DocumentRecord>> getAllDocuments() async {
     final db = await database;
-    final rows = await db.query('documents', orderBy: 'updated_at DESC');
+    // 手动顺序优先（sort_order 越小越靠前）；未排过序的（0）按更新时间倒序。
+    final rows = await db.query('documents',
+        orderBy: 'sort_order ASC, updated_at DESC');
     return rows.map(DocumentRecord.fromMap).toList();
   }
 
@@ -165,11 +198,34 @@ class DatabaseService {
     final rows = await db.query('documents',
         where: 'label LIKE ? OR number LIKE ?',
         whereArgs: [like, like],
-        orderBy: 'updated_at DESC');
+        orderBy: 'sort_order ASC, updated_at DESC');
     return rows.map(DocumentRecord.fromMap).toList();
   }
 
-  /// 30 天内到期（含已过期）的证件，按到期日升序。
+  /// 当前最大的 sort_order（新证件排到最后时用）。
+  Future<int> getMaxDocumentSortOrder() async {
+    final db = await database;
+    final rows = await db
+        .rawQuery('SELECT MAX(sort_order) AS m FROM documents');
+    return (rows.first['m'] as int?) ?? 0;
+  }
+
+  /// 按 [orderedIds] 的顺序重排证件（长按拖动排序后调用）：
+  /// 第 1 个 sort_order = 1，第 2 个 = 2……一次事务内写完。
+  Future<void> updateDocumentSortOrders(List<String> orderedIds) async {
+    final db = await database;
+    await db.transaction((txn) async {
+      for (var i = 0; i < orderedIds.length; i++) {
+        await txn.update(
+          'documents',
+          {'sort_order': i + 1},
+          where: 'id = ?',
+          whereArgs: [orderedIds[i]],
+        );
+      }
+    });
+  }
+
   Future<List<DocumentRecord>> getExpiringSoon() async {
     final db = await database;
     final now = DateTime.now();

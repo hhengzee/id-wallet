@@ -81,7 +81,7 @@ class _IdWalletAppState extends State<IdWalletApp> {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: '证件收纳',
+      title: '证件夹夹',
       debugShowCheckedModeBanner: false,
       locale: const Locale('zh', 'CN'),
       supportedLocales: const [Locale('zh', 'CN'), Locale('en', 'US')],

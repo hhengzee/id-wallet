@@ -57,9 +57,9 @@ class PhotoAddFailure implements Exception {
   static const String icloudMissingFileMessage =
       '没有取到这张照片的文件。这张照片的原图可能还在 iCloud 上，请先在相册里打开它、等原图下载完成后再添加。';
   static const String galleryPermissionMessage =
-      '没有相册访问权限。请在系统设置 → 证件收纳里允许访问相册，然后再试一次。';
+      '没有相册访问权限。请在系统设置 → 证件夹夹里允许访问相册，然后再试一次。';
   static const String cameraPermissionMessage =
-      '没有相机权限。请在系统设置 → 证件收纳里允许使用相机，然后再试一次。';
+      '没有相机权限。请在系统设置 → 证件夹夹里允许使用相机，然后再试一次。';
 
   /// 把 image_picker / 文件系统的底层错误翻译成用户能看懂的原因。
   /// image_picker iOS 端的错误码（image_picker_ios 0.8.13）：

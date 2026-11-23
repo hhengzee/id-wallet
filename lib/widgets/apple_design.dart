@@ -53,18 +53,20 @@ SpringSimulation appleSpring({
 
 /// 控制器用弹簧跳到目标值：从当前值起跳、带上当前速度，中途改目标也不会跳变。
 /// [instant] 为 true（系统减弱动效）时直接跳到目标值。
+/// 返回 [TickerFuture]，调用方可在动画跑完后接后续动作（如排序落点后写库）。
 extension SpringAnimation on AnimationController {
-  void springTo(
+  TickerFuture springTo(
     double target, {
     double dampingRatio = 1.0,
     double response = 0.35,
+    double velocity = 0.0,
     bool instant = false,
   }) {
     if (instant) {
       value = target;
-      return;
+      return TickerFuture.complete();
     }
-    animateWith(
+    return animateWith(
       appleSpring(
         from: value,
         to: target,

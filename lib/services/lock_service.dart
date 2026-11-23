@@ -17,7 +17,15 @@ enum BiometricKind { face, fingerprint, none }
 
 enum BiometricResult { success, failed, lockedOut, unavailable, error }
 
-class LockService {
+/// 锁屏用到的认证能力抽象：LockService 实现它；widget 测试用 FakeLockAuth。
+abstract class LockAuth {
+  Future<BiometricKind> get biometricKind;
+  Future<BiometricResult> authenticateWithBiometrics();
+  Future<bool> verifyPin(String pin);
+  Future<void> setPin(String pin);
+}
+
+class LockService implements LockAuth {
   LockService._();
 
   static final LockService instance = LockService._();
@@ -40,11 +48,13 @@ class LockService {
   }
 
   /// 设置 / 修改 PIN。
+  @override
   Future<void> setPin(String pin) async {
     await _secureStorage.write(key: _pinHashKey, value: _hashPin(pin));
   }
 
   /// 校验 PIN。
+  @override
   Future<bool> verifyPin(String pin) async {
     final stored = await _secureStorage.read(key: _pinHashKey);
     if (stored == null) return false;
@@ -58,6 +68,7 @@ class LockService {
 
   /// 设备当前可用的生物识别类型（面容 ID 优先）。
   /// 未录入或不支持时返回 [BiometricKind.none]。
+  @override
   Future<BiometricKind> get biometricKind async {
     try {
       final canCheck = await _auth.canCheckBiometrics;
@@ -83,6 +94,7 @@ class LockService {
       await biometricKind != BiometricKind.none;
 
   /// 生物识别验证。返回结果区分成功 / 失败（或用户取消）/ 系统锁定 / 不可用。
+  @override
   Future<BiometricResult> authenticateWithBiometrics() async {
     try {
       final ok = await _auth.authenticate(

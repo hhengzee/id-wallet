@@ -103,6 +103,7 @@ class DocumentRecord {
     this.ocrText,
     required this.createdAt,
     required this.updatedAt,
+    this.sortOrder = 0,
   });
 
   final String id;
@@ -127,6 +128,10 @@ class DocumentRecord {
   final String? ocrText;
   final DateTime createdAt;
   final DateTime updatedAt;
+
+  /// 手动排序序号（越小越靠前）：长按拖动排序后写入数据库；
+  /// 0 表示未排过序（按更新时间倒序兜底）。
+  final int sortOrder;
 
   /// 距到期天数（按日期比较，忽略时分秒）。无有效期返回 null。
   int? get daysUntilExpiry {
@@ -163,6 +168,7 @@ class DocumentRecord {
         'ocr_text': ocrText,
         'created_at': createdAt.millisecondsSinceEpoch,
         'updated_at': updatedAt.millisecondsSinceEpoch,
+        'sort_order': sortOrder,
       };
 
   factory DocumentRecord.fromMap(Map<String, dynamic> map) {
@@ -211,6 +217,7 @@ class DocumentRecord {
           DateTime.fromMillisecondsSinceEpoch(map['created_at'] as int),
       updatedAt:
           DateTime.fromMillisecondsSinceEpoch(map['updated_at'] as int),
+      sortOrder: map['sort_order'] as int? ?? 0,
     );
   }
 
@@ -228,6 +235,7 @@ class DocumentRecord {
     String? ocrText,
     bool clearOcrText = false,
     DateTime? updatedAt,
+    int? sortOrder,
   }) =>
       DocumentRecord(
         id: id,
@@ -242,6 +250,7 @@ class DocumentRecord {
         ocrText: clearOcrText ? null : (ocrText ?? this.ocrText),
         createdAt: createdAt,
         updatedAt: updatedAt ?? this.updatedAt,
+        sortOrder: sortOrder ?? this.sortOrder,
       );
 }
 

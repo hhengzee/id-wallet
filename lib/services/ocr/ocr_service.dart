@@ -22,7 +22,15 @@ class OcrService {
   static const _channel = MethodChannel('com.home.idwallet/vision_ocr');
 
   /// 当前平台是否支持本机识别。
-  bool get isSupported => !kIsWeb && Platform.isIOS;
+  ///
+  /// 测试用 [debugOverrideSupported] 可强制指定（单元测试在 Linux 上跑，
+  /// Platform.isIOS 为 false；设为 true 后可配合 mock 的平台通道
+  /// 走完整 autoOrient 流程）。
+  @visibleForTesting
+  static bool? debugOverrideSupported;
+
+  bool get isSupported =>
+      debugOverrideSupported ?? (!kIsWeb && Platform.isIOS);
 
   /// 方向判断时缓存的识别结果（路径 -> 结果）：autoOrient 的试认
   /// 本身就是一次完整识别，缓存起来供随后紧跟的 recognize 直接用，
@@ -87,11 +95,17 @@ class OcrService {
   /// 判断照片里的文字方向，自动把图片旋转到正向（就地重写文件）。
   /// 在照片存入沙盒后、OCR 之前调用；返回实际旋转的角度（0 表示未动）。
   ///
-  /// - 先按文件自带方向（EXIF）认一次：认得好就直接用，这次试认的
-  ///   结果会缓存起来供随后的 recognize 使用，不多花识别次数；
-  /// - 认得不好时，对其余三个方向各试认一次，取效果最好的；
+  /// - 先按文件自带方向（EXIF）认一次：看起来已正向（认得好且行横向）
+  ///   就直接用，这次试认的结果会缓存起来供随后的 recognize 使用，
+  ///   不多花识别次数；
+  /// - 否则对其余三个方向各试认一次，按 [decideRotation] 取分数明显
+  ///   最好的方向转过去；
   /// - 都认不好（无文字或无法确定方向）时保持原图不动；
   /// - 方向判断或旋转失败时保持原图、不抛错，不阻塞照片添加。
+  ///
+  /// 注意：只按分数判断会漏转——Vision 对横置/倒置的文字也能认出
+  /// 不少字，分数过线就提前返回 0、照片永远不转。上一轮就是这么坏的，
+  /// 所以这里必须同时看行包围盒的几何形状（见 [looksUpright]）。
   Future<int> autoOrient(String imagePath) async {
     if (!isSupported) return 0;
     try {
@@ -102,24 +116,22 @@ class OcrService {
           1;
       final nativeAngle = angleForExifOrientation(exif);
       final first = await recognize(imagePath);
-      if (isGoodEnoughOrientation(first)) {
+      if (looksUpright(first)) {
         _cacheResult(imagePath, first);
         return 0;
       }
-      final candidates = <int, OcrResult>{nativeAngle: first};
+      final trials = <int, OcrResult>{};
       for (final angle in [0, 90, 180, 270]) {
         if (angle == nativeAngle) continue;
-        candidates[angle] =
-            await _recognizeWithOrientation(imagePath, angle);
+        trials[angle] = await _recognizeWithOrientation(imagePath, angle);
       }
-      final bestAngle = pickBestOrientation(candidates);
-      final best = candidates[bestAngle]!;
-      if (!isGoodEnoughOrientation(best)) {
+      final bestAngle = decideRotation(
+        current: first,
+        trials: trials,
+        nativeAngle: nativeAngle,
+      );
+      if (bestAngle == 0) {
         // 无法确定方向：保持原图，缓存第一次的结果供随后识别用。
-        _cacheResult(imagePath, first);
-        return 0;
-      }
-      if (bestAngle == nativeAngle) {
         _cacheResult(imagePath, first);
         return 0;
       }

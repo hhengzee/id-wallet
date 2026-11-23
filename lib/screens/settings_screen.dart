@@ -287,7 +287,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 _sectionTitle(context, '关于'),
                 _card(context, const [
                   ListTile(
-                    title: Text('证件收纳'),
+                    title: Text('证件夹夹'),
                     subtitle: Text('所有证件照片与信息只保存在本机，不联网、不上传、不备份到云端。'),
                   ),
                 ]),
