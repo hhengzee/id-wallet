@@ -73,8 +73,12 @@ class PassportParser extends DocumentParser {
         defOf(typeKey, 'issue_place'),
         findPlace(lines, ['签发地点', '签发地']),
       ),
-      dateField('issue_date', findDate(lines, afterLabels: ['签发日期'])),
-      dateField('expiry_date', findDate(lines, afterLabels: ['有效期至', '有效期'])),
+      // 有效期限是一个字段：签发日期 — 有效期至。
+      buildPeriodField(
+        typeKey,
+        findDate(lines, afterLabels: ['签发日期']),
+        findDate(lines, afterLabels: ['有效期至', '有效期']),
+      ),
     ];
     return buildResult(typeKey, lines, fields);
   }

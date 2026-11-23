@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../models/document.dart';
 import '../services/document_repository.dart';
 import '../services/lock_service.dart';
+import '../widgets/apple_design.dart';
 import 'change_pin_screen.dart';
 
 /// 设置：应用锁状态（强制开启，不可关闭）、到期提醒、证件类型管理、清空数据。
@@ -53,7 +54,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   Future<void> _changePin() async {
     await Navigator.of(context).push(
-      MaterialPageRoute(builder: (_) => const ChangePinScreen()),
+      ApplePageRoute(builder: (_) => const ChangePinScreen()),
     );
     _load();
   }
@@ -195,7 +196,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _ => '已启用（跟随系统设置），打开应用时优先验证',
     };
     return Scaffold(
-      appBar: AppBar(title: const Text('设置')),
+      appBar: AppBar(
+        backgroundColor: Colors.transparent,
+        surfaceTintColor: Colors.transparent,
+        flexibleSpace: frostedBarBackground(context),
+        title: Text('设置', style: AppText.title(context)),
+      ),
       body: _loading
           ? const Center(child: CircularProgressIndicator())
           : ListView(
@@ -307,9 +313,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       padding: const EdgeInsets.only(bottom: 8),
       child: Text(
         text,
-        style: Theme.of(context).textTheme.titleSmall?.copyWith(
-              fontWeight: FontWeight.w600,
-            ),
+        style: AppText.section(context),
       ),
     );
   }

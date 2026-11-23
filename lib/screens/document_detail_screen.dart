@@ -14,6 +14,7 @@ import '../services/photo_add_flow.dart';
 import '../services/photo_service.dart';
 import '../services/photo_share.dart';
 import '../utils/format.dart';
+import '../widgets/apple_design.dart';
 import '../widgets/document_card.dart';
 import '../widgets/field_row.dart';
 import '../widgets/glass.dart';
@@ -170,7 +171,7 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
 
   Future<void> _openViewer(int index) async {
     await Navigator.of(context).push(
-      MaterialPageRoute(
+      ApplePageRoute(
         builder: (_) => _PhotoViewer(
           photos: _photos,
           initialIndex: index,
@@ -183,7 +184,7 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
 
   Future<void> _openEdit() async {
     await Navigator.of(context).push(
-      MaterialPageRoute(
+      ApplePageRoute(
           builder: (_) => DocumentEditScreen(doc: _doc)),
     );
     _load();
@@ -205,8 +206,8 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
       '证件类型：$_typeName',
       '证件名称：${_doc.label}',
       if (_doc.number.isNotEmpty) '证件号码：${_doc.number}',
-      if (_doc.issueDate != null) '签发日期：${formatDate(_doc.issueDate)}',
-      if (_doc.expiryDate != null) '有效期至：${formatDate(_doc.expiryDate)}',
+      if (_doc.issueDate != null || _doc.expiryDate != null)
+        '有效期限：${formatPeriodRange(validityStartOf(issueDate: _doc.issueDate, periodText: _doc.fields['valid_period']), _doc.expiryDate)}',
       if (_doc.notes.isNotEmpty) '备注：${_doc.notes}',
     ];
     for (final row in _dedupedOcrRows()) {
@@ -216,18 +217,22 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
   }
 
   /// 去重后的 OCR 字段行：类型号码字段与核心号码重复时去掉，
-  /// 号码类字段值相同时只留标签更具体的。
+  /// 号码类字段值相同时只留标签更具体的；核心行已展示的字段
+  /// （号码、签发日期、有效期限）不再重复出现。
   List<DisplayFieldRow> _dedupedOcrRows() {
     final schema =
         documentFieldSchemas[_doc.typeId] ?? genericFieldSchema;
+    final covered = coreCoveredFieldKeys(_doc.typeId);
     final rows = <DisplayFieldRow>[];
     for (final def in schema) {
+      if (covered.contains(def.key)) continue;
       final value = _doc.fields[def.key];
       if (value == null || value.isEmpty) continue;
       rows.add((key: def.key, label: def.label, value: value));
     }
     for (final entry in _doc.fields.entries) {
       if (schema.any((d) => d.key == entry.key)) continue;
+      if (covered.contains(entry.key)) continue;
       if (entry.value.isEmpty) continue;
       rows.add((key: entry.key, label: entry.key, value: entry.value));
     }
@@ -270,7 +275,10 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
     final theme = Theme.of(context);
     return Scaffold(
       appBar: AppBar(
-        title: Text(_doc.label),
+        backgroundColor: Colors.transparent,
+        surfaceTintColor: Colors.transparent,
+        flexibleSpace: frostedBarBackground(context),
+        title: Text(_doc.label, style: AppText.title(context)),
         actions: [
           Builder(
             builder: (buttonContext) => IconButton(
@@ -343,19 +351,26 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
                                 () => _showNumber = !_showNumber),
                           ),
                   ),
+                  // 有效期限是一个字段：[开始日期] — [结束日期]。
                   FieldRow(
-                    label: '签发日期',
-                    value: formatDate(_doc.issueDate),
-                    onCopy: _doc.issueDate == null
+                    label: '有效期限',
+                    value: formatPeriodRange(
+                      validityStartOf(
+                        issueDate: _doc.issueDate,
+                        periodText: _doc.fields['valid_period'],
+                      ),
+                      _doc.expiryDate,
+                    ),
+                    onCopy: (_doc.issueDate == null &&
+                            _doc.expiryDate == null)
                         ? null
-                        : () => _copyText(formatDate(_doc.issueDate)),
-                  ),
-                  FieldRow(
-                    label: '有效期至',
-                    value: formatDate(_doc.expiryDate),
-                    onCopy: _doc.expiryDate == null
-                        ? null
-                        : () => _copyText(formatDate(_doc.expiryDate)),
+                        : () => _copyText(formatPeriodRange(
+                              validityStartOf(
+                                issueDate: _doc.issueDate,
+                                periodText: _doc.fields['valid_period'],
+                              ),
+                              _doc.expiryDate,
+                            )),
                     valueColor: _doc.isExpiringSoon
                         ? theme.colorScheme.error
                         : null,
@@ -375,9 +390,7 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
                   const SizedBox(height: 24),
                   Text(
                     '识别信息',
-                    style: theme.textTheme.titleMedium?.copyWith(
-                      fontWeight: FontWeight.w600,
-                    ),
+                    style: AppText.headline(context),
                   ),
                   const SizedBox(height: 12),
                   _infoCard(context, [
@@ -410,9 +423,7 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
                   children: [
                     Text(
                       '证件照片',
-                      style: theme.textTheme.titleMedium?.copyWith(
-                        fontWeight: FontWeight.w600,
-                      ),
+                      style: AppText.headline(context),
                     ),
                     const Spacer(),
                     Text(
@@ -493,8 +504,8 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
     );
   }
 
-  /// OCR 识别字段行（按类型字段顺序，已去重）：值有问题时整行橙色，
-  /// 低置信度字段旁显示橙色小点与“待确认”。
+  /// OCR 识别字段行（按类型字段顺序，已去重）：值有问题时整行橙色
+  /// （数据校验，不是识别区分；识别结果直接填入，不标“待确认”）。
   List<Widget> _ocrFieldRows() {
     final schema =
         documentFieldSchemas[_doc.typeId] ?? genericFieldSchema;
@@ -504,12 +515,10 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
       final issue = def == null
           ? null
           : validateParsedValue(_doc.typeId, def, row.value);
-      final confidence = _doc.fieldConfidence[row.key] ?? 1.0;
       rows.add(FieldRow(
         label: row.label,
         value: row.value,
         issue: issue,
-        lowConfidence: confidence < 0.6,
         onCopy: () => _copyText(row.value),
       ));
     }

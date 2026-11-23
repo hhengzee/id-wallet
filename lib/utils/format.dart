@@ -1,5 +1,7 @@
 // 日期格式化与证件号码打码工具。
 
+import '../services/ocr/validators.dart';
+
 String formatDate(DateTime? date) {
   if (date == null) return '未填写';
   return '${date.year}年${date.month}月${date.day}日';
@@ -37,4 +39,26 @@ String expiryText(DateTime? expiryDate) {
   if (days == 0) return '今天到期';
   if (days == 1) return '明天到期';
   return '还有 $days 天到期';
+}
+
+/// 有效期限展示文案：[起始] — [截止]，缺的一边留空；
+/// 两边都没有返回“未填写”。
+String formatPeriodRange(DateTime? start, DateTime? end) {
+  if (start != null && end != null) {
+    return '${formatDate(start)} — ${formatDate(end)}';
+  }
+  if (start != null) return '${formatDate(start)} — ';
+  if (end != null) return '— ${formatDate(end)}';
+  return '未填写';
+}
+
+/// 有效期限的起始日：优先用记录的签发日期；老记录的签发日期为空时，
+/// 从 valid_period 字段文本里取起始日期兜底。
+DateTime? validityStartOf({
+  required DateTime? issueDate,
+  String? periodText,
+}) {
+  if (issueDate != null) return issueDate;
+  if (periodText == null || periodText.isEmpty) return null;
+  return periodStartFromText(periodText);
 }

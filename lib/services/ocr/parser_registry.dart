@@ -63,6 +63,8 @@ ParsedDocument mergeParsed(ParsedDocument a, ParsedDocument b) {
 /// 把解析结果映射回核心记录字段：
 /// 号码 / 签发日期 / 有效期至，并把全部结构化字段存入 fields，
 /// 识别全文存入 ocrText。已有的手动填写值不被覆盖（只填空）。
+/// - 证件名称为空时，识别到的姓名直接作为默认显示名字；
+/// - 有效期限类字段的起始日期同时作为签发日期（起日）。
 DocumentRecord applyParsedToRecord(
   DocumentRecord doc,
   ParsedDocument parsed,
@@ -72,6 +74,12 @@ DocumentRecord applyParsedToRecord(
   for (final f in parsed.fields) {
     fields.putIfAbsent(f.key, () => f.value);
     confidences.putIfAbsent(f.key, () => f.confidence);
+  }
+
+  var label = doc.label;
+  if (label.trim().isEmpty) {
+    final nameKey = nameFieldByType[doc.typeId] ?? 'name';
+    label = parsed.valueOf(nameKey) ?? '';
   }
 
   var number = doc.number;
@@ -96,6 +104,9 @@ DocumentRecord applyParsedToRecord(
         expiryDate = parseMonthYearText(raw);
       } else if (expiryKey == 'valid_period') {
         expiryDate = periodEndFromText(raw);
+        // 有效期限的起始日期就是签发日期（户口本等有单独签发日期
+        // 字段的类型已在上面取过，不会被覆盖）。
+        issueDate ??= periodStartFromText(raw);
       } else {
         expiryDate = parseDateText(raw);
       }
@@ -103,6 +114,7 @@ DocumentRecord applyParsedToRecord(
   }
 
   return doc.copyWith(
+    label: label,
     number: number,
     issueDate: issueDate,
     expiryDate: expiryDate,

@@ -24,10 +24,12 @@ workflows:
           include: true
           source: true
     scripts:
-      - name: Generate iOS placeholder icons
+      - name: Generate iOS app icons
         script: |
-          # 仓库里不存放二进制图标 PNG（快照推送只接受文本文件），
-          # 在此按 Contents.json 现场生成占位图；已有真实图标不会被覆盖。
+          # 1024 图标母版以 base64 文本存在仓库 assets/icon/app_icon_1024.png.b64
+          # （快照推送只接受文本文件，二进制 PNG 无法入库），在此解码并按
+          # Contents.json 生成各尺寸：macOS 用系统自带 sips，其他平台用 Pillow。
+          # 母版缺失时回退到深蓝色占位图。
           python3 tools/generate_ios_icons.py
       - name: Get Flutter packages
         script: flutter pub get
@@ -43,7 +45,15 @@ workflows:
         script: flutter test
       - name: Build iOS (no code signing)
         script: |
-          flutter build ios --release --no-codesign
+          # 版本号自动递增：Codemagic 每次构建都会把 PROJECT_BUILD_NUMBER
+          # （本项目的总构建次数，含本次）加 1；版本名与 build 号都取它，
+          # 每次构建的安装包版本号都不同，手机上能分清是第几版。
+          # pubspec.yaml 里的 version（本轮 1.0.0+2）是本地构建的默认值，
+          # CI 构建以 PROJECT_BUILD_NUMBER 为准，不用手动改。
+          echo "Building version 1.0.$PROJECT_BUILD_NUMBER ($PROJECT_BUILD_NUMBER)"
+          flutter build ios --release --no-codesign \
+            --build-name=1.0.$PROJECT_BUILD_NUMBER \
+            --build-number=$PROJECT_BUILD_NUMBER
       - name: Package unsigned IPA
         script: |
           # 未签名的 Runner.app 打包成 Payload 结构的 .ipa，

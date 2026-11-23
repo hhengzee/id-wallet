@@ -16,6 +16,7 @@ import '../services/ocr/validators.dart';
 import '../services/photo_add_flow.dart';
 import '../services/photo_service.dart';
 import '../utils/format.dart';
+import '../widgets/apple_design.dart';
 import '../widgets/glass.dart';
 
 /// 添加 / 编辑证件。照片在保存时才入库；取消时删除已暂存的新照片文件。
@@ -83,15 +84,8 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
   /// 已提示过“有字段可能有误”；再点一次保存即保存（不强制拦截）。
   bool _saveConfirmedWithIssues = false;
 
-  /// 识别原文片段（供点选填入）。
-  List<String> _ocrSegments = [];
+  /// 识别全文（随记录保存，不再单独展示点选）。
   String? _ocrRawText;
-
-  /// 当前获得焦点的字段键（核心字段用 'label'/'number'/'notes'）。
-  String? _focusedFieldKey;
-
-  /// 有效期限原文（用于判断用户是否改过它；改过则以它重新推导到期日）。
-  String? _originalPeriodText;
 
   bool _loading = true;
   bool _saving = false;
@@ -101,18 +95,7 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
   @override
   void initState() {
     super.initState();
-    _labelFocus.addListener(() => _onFocusChanged('label', _labelFocus));
-    _numberFocus.addListener(() => _onFocusChanged('number', _numberFocus));
-    _notesFocus.addListener(() => _onFocusChanged('notes', _notesFocus));
     _init();
-  }
-
-  void _onFocusChanged(String key, FocusNode node) {
-    if (node.hasFocus) {
-      setState(() => _focusedFieldKey = key);
-    } else if (_focusedFieldKey == key) {
-      setState(() => _focusedFieldKey = null);
-    }
   }
 
   Future<void> _init() async {
@@ -129,12 +112,9 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
       _fields = Map<String, String>.from(doc.fields);
       _fieldConfidence = Map<String, double>.from(doc.fieldConfidence);
       _ocrRawText = doc.ocrText;
-      _ocrSegments = (doc.ocrText ?? '')
-          .split('\n')
-          .map((s) => s.trim())
-          .where((s) => s.isNotEmpty)
-          .toList();
-      _originalPeriodText = doc.fields['valid_period'];
+      // 老记录的签发日期可能为空：从有效期限文本里取起始日兜底。
+      _issueDate ??=
+          validityStartOf(issueDate: _issueDate, periodText: doc.fields['valid_period']);
     }
     if (!mounted) return;
     setState(() {
@@ -179,17 +159,9 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
     return key;
   }
 
-  /// 核心输入框已覆盖的字段键（不重复展示）。
-  Set<String> get _coveredKeys {
-    final typeKey = _typeId ?? '';
-    return {
-      if (numberFieldByType[typeKey] != null) numberFieldByType[typeKey]!,
-      if (issueDateFieldByType[typeKey] != null) issueDateFieldByType[typeKey]!,
-      if (expiryFieldByType[typeKey] != null &&
-          expiryFieldByType[typeKey] != 'valid_period')
-        expiryFieldByType[typeKey]!,
-    };
-  }
+  /// 核心输入框已覆盖的字段键（不重复展示）：号码、签发日期、
+  /// 有效期（有效期限）都已由核心行展示。
+  Set<String> get _coveredKeys => coreCoveredFieldKeys(_typeId ?? '');
 
   /// 结构化字段（去掉核心输入框已覆盖的，以及与核心号码重复的号码类字段，
   /// 如通用“号码”与“证件号码”输入框值相同就不重复展示）。
@@ -221,7 +193,6 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
       final controller =
           TextEditingController(text: _fields[def.key] ?? '');
       final node = FocusNode();
-      node.addListener(() => _onFocusChanged(def.key, node));
       _fieldControllers[def.key] = controller;
       _fieldFocusNodes[def.key] = node;
     }
@@ -365,10 +336,11 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
               ))
           .toList(),
       rawText: _ocrRawText ?? '',
-      segments: _ocrSegments,
+      segments: const [],
     );
     final merged = mergeParsed(current, parsed);
-    // 用草稿记录把解析字段映射到核心字段（号码/签发日期/有效期至）。
+    // 用草稿记录把解析字段映射到核心字段（号码/签发日期/有效期至/
+    // 显示名字：名称为空时识别到的姓名直接作为默认证件名称）。
     final draft = DocumentRecord(
       id: widget.doc?.id ?? 'draft',
       typeId: parsed.typeKey,
@@ -389,16 +361,11 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
     setState(() {
       _fields = Map<String, String>.from(applied.fields);
       _fieldConfidence = Map<String, double>.from(applied.fieldConfidence);
+      _labelController.text = applied.label;
       _numberController.text = applied.number;
       _issueDate = applied.issueDate;
       _expiryDate = applied.expiryDate;
       _ocrRawText = applied.ocrText;
-      _ocrSegments = (applied.ocrText ?? '')
-          .split('\n')
-          .map((s) => s.trim())
-          .where((s) => s.isNotEmpty)
-          .toList();
-      _originalPeriodText = applied.fields['valid_period'];
     });
     _rebuildFieldControllers();
     // 识别后重新校验一次，让有问题的字段立刻标橙色。
@@ -434,60 +401,6 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
       if (showErrors) _showFieldErrors = true;
     });
     return count;
-  }
-
-  /// 点选识别原文片段填入字段：有焦点字段时直接填入，
-  /// 否则弹出字段选择。
-  Future<void> _fillFromSegment(String segment) async {
-    final focused = _focusedFieldKey;
-    if (focused != null) {
-      _fillField(focused, segment);
-      return;
-    }
-    final targets = <({String key, String label})>[
-      (key: 'label', label: '证件名称'),
-      (key: 'number', label: '证件号码'),
-      for (final d in _structuredFields) (key: d.key, label: d.label),
-      (key: 'notes', label: '备注'),
-    ];
-    final chosen = await showModalBottomSheet<String>(
-      context: context,
-      builder: (context) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const Padding(
-              padding: EdgeInsets.all(16),
-              child: Text('填入哪个字段？',
-                  style: TextStyle(fontWeight: FontWeight.w600)),
-            ),
-            for (final t in targets)
-              ListTile(
-                title: Text(t.label),
-                onTap: () => Navigator.of(context).pop(t.key),
-              ),
-          ],
-        ),
-      ),
-    );
-    if (chosen == null) return;
-    _fillField(chosen, segment);
-  }
-
-  void _fillField(String key, String value) {
-    setState(() {
-      if (key == 'label') {
-        _labelController.text = value;
-      } else if (key == 'number') {
-        _numberController.text = value;
-      } else if (key == 'notes') {
-        _notesController.text = value;
-      } else if (_fieldControllers.containsKey(key)) {
-        _fieldControllers[key]!.text = value;
-        _fields[key] = value;
-      }
-    });
-    _validateStructured(showErrors: _showFieldErrors);
   }
 
   void _showAddPhotoSheet() {
@@ -625,14 +538,15 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
       );
       return;
     }
-    // 用户改过有效期限时，以新期限的截止日作为到期日。
-    var expiryDate = _expiryDate;
-    final periodText = _fields['valid_period'];
-    if (periodText != null &&
-        periodText.isNotEmpty &&
-        periodText != _originalPeriodText) {
-      final end = periodEndFromText(periodText);
-      if (end != null) expiryDate = end;
+    // 有效期限字段由两个日期框同步：起止日期即该字段的起止，
+    // 缺一边时序列化里空着（见 formatPeriodText）。
+    if (_schema.any((d) => d.key == 'valid_period')) {
+      final periodText = formatPeriodText(_issueDate, _expiryDate);
+      if (periodText.isEmpty) {
+        _fields.remove('valid_period');
+      } else {
+        _fields['valid_period'] = periodText;
+      }
     }
     setState(() => _saving = true);
     try {
@@ -647,7 +561,7 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
           label: _labelController.text,
           number: _numberController.text,
           issueDate: _issueDate,
-          expiryDate: expiryDate,
+          expiryDate: _expiryDate,
           notes: _notesController.text,
           fields: fields,
           fieldConfidence: confidences,
@@ -659,7 +573,7 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
           label: _labelController.text.trim(),
           number: _numberController.text.trim(),
           issueDate: _issueDate,
-          expiryDate: expiryDate,
+          expiryDate: _expiryDate,
           notes: _notesController.text.trim(),
           fields: fields,
           fieldConfidence: confidences,
@@ -712,7 +626,11 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
     final theme = Theme.of(context);
     return Scaffold(
       appBar: AppBar(
-        title: Text(_isNew ? '添加证件' : '编辑证件'),
+        backgroundColor: Colors.transparent,
+        surfaceTintColor: Colors.transparent,
+        flexibleSpace: frostedBarBackground(context),
+        title: Text(_isNew ? '添加证件' : '编辑证件',
+            style: AppText.title(context)),
         actions: [
           TextButton(
             onPressed: _saving ? null : _save,
@@ -946,17 +864,10 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
                       keyboardType: TextInputType.visiblePassword,
                     ),
                     const SizedBox(height: 20),
-                    _sectionTitle(context, '签发日期'),
-                    _dateRow(context, _issueDate, '选择签发日期',
-                        () => _pickDate(isIssue: true), () {
-                      setState(() => _issueDate = null);
-                    }),
-                    const SizedBox(height: 20),
-                    _sectionTitle(context, '有效期至'),
-                    _dateRow(context, _expiryDate, '选择到期日期',
-                        () => _pickDate(isIssue: false), () {
-                      setState(() => _expiryDate = null);
-                    }),
+                    // 有效期限是一个字段：两个日期框中间一个横杠，
+                    // [开始日期] — [结束日期]，缺的一边留空。
+                    _sectionTitle(context, '有效期限'),
+                    _periodRow(context),
                     if (_expiryDate != null)
                       Padding(
                         padding: const EdgeInsets.only(top: 8),
@@ -983,7 +894,7 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
                       const SizedBox(height: 24),
                       _sectionTitle(context, '识别信息'),
                       Text(
-                        '由本机识别自动填写，可手动修改；橙色小点为待确认字段',
+                        '由本机识别自动填写，可手动修改；橙色为校验出的问题，请核对',
                         style: theme.textTheme.bodySmall?.copyWith(
                           color: theme.colorScheme.onSurfaceVariant,
                         ),
@@ -992,33 +903,6 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
                       for (final def in _structuredFields)
                         _structuredField(context, def),
                     ],
-                    // ---- 识别原文（点选填入） ----
-                    if (_ocrSegments.isNotEmpty) ...[
-                      const SizedBox(height: 24),
-                      _sectionTitle(context, '识别原文'),
-                      Text(
-                        '点一段文字，可填入当前正在编辑的字段；未点中字段时可选择填入哪个字段',
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          color: theme.colorScheme.onSurfaceVariant,
-                        ),
-                      ),
-                      const SizedBox(height: 12),
-                      Wrap(
-                        spacing: 8,
-                        runSpacing: 8,
-                        children: [
-                          for (final segment in _ocrSegments)
-                            ActionChip(
-                              label: Text(
-                                segment,
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis,
-                              ),
-                              onPressed: () => _fillFromSegment(segment),
-                            ),
-                        ],
-                      ),
-                    ],
                   ],
                 ),
               ),
@@ -1026,12 +910,11 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
     );
   }
 
-  /// 一个结构化字段输入框：低置信度时字段旁显示橙色小点与“待确认”，
-  /// 校验有问题时整行橙色（值橙色 + 一行小字说明）。
+  /// 一个结构化字段输入框：校验有问题时整行橙色
+  /// （值橙色 + 一行小字说明）。识别结果直接填入，不再区分
+  /// 识别与手动输入（不标“待确认”）。
   Widget _structuredField(BuildContext context, FieldDef def) {
     final theme = Theme.of(context);
-    final confidence = _fieldConfidence[def.key] ?? 1.0;
-    final lowConfidence = confidence < 0.6;
     final issue = _showFieldErrors ? _fieldIssues[def.key] : null;
     return Padding(
       padding: const EdgeInsets.only(bottom: 12),
@@ -1046,22 +929,6 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
                   fontWeight: FontWeight.w600,
                 ),
               ),
-              if (lowConfidence) ...[
-                const SizedBox(width: 6),
-                Container(
-                  width: 8,
-                  height: 8,
-                  decoration: const BoxDecoration(
-                    color: Colors.orange,
-                    shape: BoxShape.circle,
-                  ),
-                ),
-                const SizedBox(width: 4),
-                const Text(
-                  '待确认',
-                  style: TextStyle(color: Colors.orange, fontSize: 12),
-                ),
-              ],
               const Spacer(),
               // 复制按钮与标签同一行、收紧到 32×28，不撑高行高。
               SizedBox(
@@ -1114,21 +981,60 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
       padding: const EdgeInsets.only(bottom: 8),
       child: Text(
         text,
-        style: Theme.of(context).textTheme.titleSmall?.copyWith(
-              fontWeight: FontWeight.w600,
-            ),
+        style: AppText.section(context),
       ),
     );
   }
 
-  Widget _dateRow(BuildContext context, DateTime? date, String hint,
-      VoidCallback onPick, VoidCallback onClear) {
+  /// 有效期限行：两个日期框中间一个横杠，[开始日期] — [结束日期]。
+  /// 点框选日期；已选的日期可点 × 清除，缺的一边留空。
+  Widget _periodRow(BuildContext context) {
+    final theme = Theme.of(context);
+    return Row(
+      children: [
+        Expanded(
+          child: _dateBox(
+            context,
+            date: _issueDate,
+            hint: '开始日期',
+            onPick: () => _pickDate(isIssue: true),
+            onClear: () => setState(() => _issueDate = null),
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 10),
+          child: Text(
+            '—',
+            style: theme.textTheme.titleMedium?.copyWith(
+              color: theme.colorScheme.onSurfaceVariant,
+            ),
+          ),
+        ),
+        Expanded(
+          child: _dateBox(
+            context,
+            date: _expiryDate,
+            hint: '结束日期',
+            onPick: () => _pickDate(isIssue: false),
+            onClear: () => setState(() => _expiryDate = null),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _dateBox(BuildContext context, {
+    required DateTime? date,
+    required String hint,
+    required VoidCallback onPick,
+    required VoidCallback onClear,
+  }) {
     final theme = Theme.of(context);
     return InkWell(
       onTap: onPick,
       borderRadius: BorderRadius.circular(8),
       child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 16),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 16),
         decoration: BoxDecoration(
           border: Border.all(
               color: theme.colorScheme.outline.withValues(alpha: 0.5)),
@@ -1147,13 +1053,12 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
               ),
             ),
             if (date != null)
-              IconButton(
-                tooltip: '清除日期',
-                icon: const Icon(Icons.clear),
-                onPressed: onClear,
+              InkWell(
+                onTap: onClear,
+                child: const Icon(Icons.clear, size: 20),
               )
             else
-              const Icon(Icons.calendar_today_outlined),
+              const Icon(Icons.calendar_today_outlined, size: 20),
           ],
         ),
       ),

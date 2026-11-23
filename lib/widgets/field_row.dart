@@ -13,7 +13,6 @@ class FieldRow extends StatelessWidget {
     this.valueColor,
     this.subValue,
     this.issue,
-    this.lowConfidence = false,
     this.onCopy,
     this.copyTooltip,
     this.trailing,
@@ -33,9 +32,6 @@ class FieldRow extends StatelessWidget {
 
   /// 值下方的问题说明，橙色显示。
   final String? issue;
-
-  /// 低置信度时在值旁显示橙色小点与“待确认”。
-  final bool lowConfidence;
 
   /// 复制回调；为 null 时不显示复制按钮。
   final VoidCallback? onCopy;
@@ -105,28 +101,6 @@ class FieldRow extends StatelessWidget {
               ],
             ),
           ),
-          if (lowConfidence) ...[
-            const SizedBox(width: 6),
-            Padding(
-              padding: const EdgeInsets.only(top: 8),
-              child: Container(
-                width: 8,
-                height: 8,
-                decoration: const BoxDecoration(
-                  color: Colors.orange,
-                  shape: BoxShape.circle,
-                ),
-              ),
-            ),
-            const SizedBox(width: 4),
-            const Padding(
-              padding: EdgeInsets.only(top: 3),
-              child: Text(
-                '待确认',
-                style: TextStyle(color: Colors.orange, fontSize: 12),
-              ),
-            ),
-          ],
           if (onCopy != null)
             SizedBox(
               width: 32,

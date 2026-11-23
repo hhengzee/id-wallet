@@ -7,6 +7,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:uuid/uuid.dart';
 
 import '../models/document.dart';
+import 'ocr/ocr_service.dart';
 
 /// 按证件类型的一次可上传照片上限：
 /// 身份证 / 护照 / 驾驶证 / 银行卡 / 社保卡各 2 张（正反面），
@@ -157,6 +158,13 @@ class PhotoService {
       await source.copy(target.path);
     } on FileSystemException catch (e) {
       throw PhotoAddFailure.fromPickError(e);
+    }
+    // 存入沙盒后、OCR 之前：按照片里的文字方向自动旋转到正向；
+    // 方向无法确定或旋转失败时保持原图不动，不阻塞照片添加。
+    try {
+      await OcrService.instance.autoOrient(target.path);
+    } catch (_) {
+      // 保持原图。
     }
     return DocumentPhoto(
       id: _uuid.v4(),

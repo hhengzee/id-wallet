@@ -9,6 +9,7 @@ import '../services/document_repository.dart';
 import '../services/ocr/field_dedup.dart';
 import '../services/ocr/schemas.dart';
 import '../utils/format.dart';
+import '../widgets/apple_design.dart';
 import '../widgets/document_card.dart';
 import '../widgets/field_row.dart';
 import '../widgets/glass.dart';
@@ -162,21 +163,21 @@ class _HomeScreenState extends State<HomeScreen> {
 
   Future<void> _openDetail(DocumentRecord doc) async {
     await Navigator.of(context).push(
-      MaterialPageRoute(builder: (_) => DocumentDetailScreen(doc: doc)),
+      ApplePageRoute(builder: (_) => DocumentDetailScreen(doc: doc)),
     );
     _load();
   }
 
   Future<void> _openAdd() async {
     await Navigator.of(context).push(
-      MaterialPageRoute(builder: (_) => const DocumentEditScreen()),
+      ApplePageRoute(builder: (_) => const DocumentEditScreen()),
     );
     _load();
   }
 
   Future<void> _openSettings() async {
     await Navigator.of(context).push(
-      MaterialPageRoute(builder: (_) => const SettingsScreen()),
+      ApplePageRoute(builder: (_) => const SettingsScreen()),
     );
     _load();
   }
@@ -199,11 +200,13 @@ class _HomeScreenState extends State<HomeScreen> {
             controller: _scrollController,
             slivers: [
               // 标准高度标题栏（不用 large：large 标题太靠下、上方留白太多）。
+              // 磨砂栏：半透明底色 + 高斯模糊，内容在其下滚动时透出。
               SliverAppBar(
                 pinned: true,
                 backgroundColor: Colors.transparent,
                 surfaceTintColor: Colors.transparent,
-                title: const Text('证件收纳'),
+                flexibleSpace: frostedBarBackground(context),
+                title: Text('证件收纳', style: AppText.title(context)),
                 actions: [
                   IconButton(
                     tooltip: '设置',
@@ -236,7 +239,8 @@ class _HomeScreenState extends State<HomeScreen> {
                 SliverToBoxAdapter(
                   child: Padding(
                     padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
-                    child: GlassContainer(
+                    child: PressScale(
+                      child: GlassContainer(
                       borderRadius: 14,
                       blurSigma: 14,
                       tint: theme.colorScheme.errorContainer,
@@ -286,6 +290,7 @@ class _HomeScreenState extends State<HomeScreen> {
                           ),
                         ),
                       ),
+                    ),
                     ),
                   ),
                 ),
@@ -405,8 +410,13 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 }
 
-/// 苹果钱包式卡片堆叠：Stack + AnimatedPositioned 实现展开/收起动效；
+/// 苹果钱包式卡片堆叠：Stack + 弹簧驱动实现展开/收起动效；
 /// 滚动时按卡片在屏幕中的位置做轻微缩放与视差位移。
+///
+/// 动效（apple-design Skill）：展开高度与各卡的 top 位置都由
+/// [SpringValue]（临界阻尼弹簧、响应 0.35s）驱动——点另一张卡
+/// 切换展开目标时，每张卡都从当前位置起跳、带上当前速度；
+/// 信息面板入场用 [SpringAppear]（淡入 + 从 0.96 放大）。
 class _CardStack extends StatelessWidget {
   const _CardStack({
     super.key,
@@ -444,9 +454,6 @@ class _CardStack extends StatelessWidget {
   final ValueChanged<DocumentRecord> onTapCard;
   final VoidCallback onCollapse;
   final ValueChanged<DocumentRecord> onOpenDetail;
-
-  static const _animDuration = Duration(milliseconds: 350);
-  static const _animCurve = Curves.easeInOutCubic;
 
   bool get _expanded => expandedDocId != null;
 
@@ -493,10 +500,10 @@ class _CardStack extends StatelessWidget {
         final viewportHeight = MediaQuery.of(context).size.height;
         final originY = stackOriginY;
         final totalHeight = _expanded ? _expandedHeight : _collapsedHeight;
-        return AnimatedContainer(
-          duration: _animDuration,
-          curve: _animCurve,
-          height: totalHeight,
+        return SpringValue(
+          value: totalHeight,
+          builder: (context, height, child) =>
+              SizedBox(height: height, child: child),
           child: Stack(
             children: [
               // 先放非选中卡（按原顺序倒序，后放的在上层），最后放选中卡。
@@ -507,18 +514,14 @@ class _CardStack extends StatelessWidget {
               if (expandedDoc != null)
                 _positionedCard(context, _expandedIndex, offset,
                     viewportHeight, originY),
-              // 展开信息面板：收起时移到堆叠下方（被裁掉）并淡出。
+              // 展开信息面板：入场用弹簧淡入 + 从 0.96 放大；收起时随卡片复位消失。
               if (expandedDoc != null)
-                AnimatedPositioned(
-                  duration: _animDuration,
-                  curve: _animCurve,
+                Positioned(
                   top: _infoTop,
                   left: 0,
                   right: 0,
                   height: infoHeight,
-                  child: AnimatedOpacity(
-                    duration: _animDuration,
-                    opacity: 1,
+                  child: SpringAppear(
                     child: _ExpandedInfo(
                       doc: expandedDoc,
                       typeName: typeName(expandedDoc.typeId),
@@ -555,25 +558,30 @@ class _CardStack extends StatelessWidget {
       translateY = ((cardCenterY - viewportHeight / 2) * 0.02)
           .clamp(-8.0, 8.0);
     }
-    return AnimatedPositioned(
-      duration: _animDuration,
-      curve: _animCurve,
-      top: top,
-      left: 0,
-      right: 0,
-      height: cardHeight,
+    return SpringValue(
+      value: top,
+      builder: (context, topValue, child) => Positioned(
+        top: topValue,
+        left: 0,
+        right: 0,
+        height: cardHeight,
+        child: child!,
+      ),
       child: Transform.translate(
         offset: Offset(0, translateY),
         child: Transform.scale(
           scale: scale,
           alignment: Alignment.center,
-          child: WalletCard(
-            doc: doc,
-            typeName: typeName(doc.typeId),
-            typeIcon: typeIcon(doc.typeId),
-            title: cardTitle(doc),
-            heroTag: 'card-${doc.id}',
-            onTap: () => onTapCard(doc),
+          // 按下即时反馈（Listener 直接收指针按下事件，不等手势裁决）。
+          child: PressScale(
+            child: WalletCard(
+              doc: doc,
+              typeName: typeName(doc.typeId),
+              typeIcon: typeIcon(doc.typeId),
+              title: cardTitle(doc),
+              heroTag: 'card-${doc.id}',
+              onTap: () => onTapCard(doc),
+            ),
           ),
         ),
       ),
@@ -649,19 +657,23 @@ class _ExpandedInfoState extends State<_ExpandedInfo> {
   }
 
   /// 去重后的 OCR 字段行：类型号码字段与核心号码重复时去掉，
-  /// 号码类字段值相同时只留标签更具体的。
+  /// 号码类字段值相同时只留标签更具体的；核心行已展示的字段
+  /// （号码、签发日期、有效期限）不再重复出现。
   List<DisplayFieldRow> _dedupedRows() {
     final doc = widget.doc;
     final schema =
         documentFieldSchemas[doc.typeId] ?? genericFieldSchema;
+    final covered = coreCoveredFieldKeys(doc.typeId);
     final rows = <DisplayFieldRow>[];
     for (final def in schema) {
+      if (covered.contains(def.key)) continue;
       final value = doc.fields[def.key];
       if (value == null || value.isEmpty) continue;
       rows.add((key: def.key, label: def.label, value: value));
     }
     for (final entry in doc.fields.entries) {
       if (schema.any((d) => d.key == entry.key)) continue;
+      if (covered.contains(entry.key)) continue;
       if (entry.value.isEmpty) continue;
       rows.add((key: entry.key, label: entry.key, value: entry.value));
     }
@@ -678,8 +690,8 @@ class _ExpandedInfoState extends State<_ExpandedInfo> {
       '证件类型：${widget.typeName}',
       '证件名称：${doc.label}',
       if (doc.number.isNotEmpty) '证件号码：${doc.number}',
-      if (doc.issueDate != null) '签发日期：${formatDate(doc.issueDate)}',
-      if (doc.expiryDate != null) '有效期至：${formatDate(doc.expiryDate)}',
+      if (doc.issueDate != null || doc.expiryDate != null)
+        '有效期限：${formatPeriodRange(validityStartOf(issueDate: doc.issueDate, periodText: doc.fields['valid_period']), doc.expiryDate)}',
       if (doc.notes.isNotEmpty) '备注：${doc.notes}',
     ];
     for (final row in _dedupedRows()) {
@@ -734,33 +746,35 @@ class _ExpandedInfoState extends State<_ExpandedInfo> {
                         right: i == _photos.length - 1 ? 0 : 10),
                     child: GestureDetector(
                       onTap: widget.onOpenDetail,
-                      child: ClipRRect(
-                        borderRadius: BorderRadius.circular(12),
-                        child: Stack(
-                          fit: StackFit.expand,
-                          children: [
-                            Image.file(
-                              File(photo.path),
-                              fit: BoxFit.cover,
-                            ),
-                            Positioned(
-                              left: 0,
-                              right: 0,
-                              bottom: 0,
-                              child: Container(
-                                padding: const EdgeInsets.symmetric(
-                                    horizontal: 8, vertical: 4),
-                                color: Colors.black54,
-                                child: Text(
-                                  photo.label,
-                                  style: const TextStyle(
-                                      color: Colors.white, fontSize: 12),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
+                      child: PressScale(
+                        child: ClipRRect(
+                          borderRadius: BorderRadius.circular(12),
+                          child: Stack(
+                            fit: StackFit.expand,
+                            children: [
+                              Image.file(
+                                File(photo.path),
+                                fit: BoxFit.cover,
+                              ),
+                              Positioned(
+                                left: 0,
+                                right: 0,
+                                bottom: 0,
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 8, vertical: 4),
+                                  color: Colors.black54,
+                                  child: Text(
+                                    photo.label,
+                                    style: const TextStyle(
+                                        color: Colors.white, fontSize: 12),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
                                 ),
                               ),
-                            ),
-                          ],
+                            ],
+                          ),
                         ),
                       ),
                     ),
@@ -830,19 +844,25 @@ class _ExpandedInfoState extends State<_ExpandedInfo> {
                               setState(() => _showNumber = !_showNumber),
                         ),
                 ),
+                // 有效期限是一个字段：[开始日期] — [结束日期]。
                 FieldRow(
-                  label: '签发日期',
-                  value: formatDate(doc.issueDate),
-                  onCopy: doc.issueDate == null
+                  label: '有效期限',
+                  value: formatPeriodRange(
+                    validityStartOf(
+                      issueDate: doc.issueDate,
+                      periodText: doc.fields['valid_period'],
+                    ),
+                    doc.expiryDate,
+                  ),
+                  onCopy: (doc.issueDate == null && doc.expiryDate == null)
                       ? null
-                      : () => _copy(formatDate(doc.issueDate)),
-                ),
-                FieldRow(
-                  label: '有效期至',
-                  value: formatDate(doc.expiryDate),
-                  onCopy: doc.expiryDate == null
-                      ? null
-                      : () => _copy(formatDate(doc.expiryDate)),
+                      : () => _copy(formatPeriodRange(
+                            validityStartOf(
+                              issueDate: doc.issueDate,
+                              periodText: doc.fields['valid_period'],
+                            ),
+                            doc.expiryDate,
+                          )),
                 ),
                 if (doc.notes.isNotEmpty)
                   FieldRow(

@@ -186,17 +186,51 @@ String? validateMonthYearText(String raw) {
 
 /// 校验有效期限：接受“yyyy.MM.dd-yyyy.MM.dd”“yyyy-MM-dd 至 yyyy-MM-dd”
 /// 或“长期”；起止颠倒时报错。
+///
+/// 有效期限是起止范围，但允许只认出一边：单个日期（只认出截止日）、
+/// “起始日 — ”（只认出起始日）都算有效，不算事实性错误——缺的那边
+/// 在界面上留空、用户可补。起止都有的才比较顺序。
 String? validatePeriodText(String raw) {
   final value = raw.trim();
   if (value.isEmpty) return '有效期限为空';
-  if (value.contains('长期')) return null;
+  if (value.contains('长期') && value.replaceAll('长期', '').trim().isEmpty) {
+    return null;
+  }
   final parts = value.split(RegExp(r'\s*(?:-|—|–|至|~)\s*'));
+  if (parts.length == 1) {
+    // 只有一边：单个日期有效；“长期”单独出现也有效。
+    if (parts[0].trim() == '长期') return null;
+    return parseDateText(parts[0]) == null ? '有效期限格式应为起止日期' : null;
+  }
   if (parts.length != 2) return '有效期限格式应为起止日期';
-  final start = parseDateText(parts[0]);
-  final end = parseDateText(parts[1]);
-  if (start == null || end == null) return '有效期限中的日期不存在或格式非法';
-  if (start.isAfter(end)) return '有效期起止颠倒';
+  final startText = parts[0].trim();
+  final endText = parts[1].trim();
+  DateTime? start;
+  DateTime? end;
+  if (startText.isNotEmpty && startText != '长期') {
+    start = parseDateText(startText);
+    if (start == null) return '有效期限中的日期不存在或格式非法';
+  }
+  if (endText.isNotEmpty && endText != '长期') {
+    end = parseDateText(endText);
+    if (end == null) return '有效期限中的日期不存在或格式非法';
+  }
+  if (start != null && end != null && start.isAfter(end)) {
+    return '有效期起止颠倒';
+  }
   return null;
+}
+
+/// 由起止日期拼有效期限文本（编辑页两个日期框的序列化格式）：
+/// 两边都有为“起始 — 截止”；只有起始为“起始 —”；只有截止为单个日期；
+/// 两边都没有为空串。分隔用全角破折号，避免与日期内的连字符混淆。
+String formatPeriodText(DateTime? start, DateTime? end) {
+  String fmt(DateTime d) =>
+      '${d.year}年${d.month.toString().padLeft(2, '0')}月${d.day.toString().padLeft(2, '0')}日';
+  if (start != null && end != null) return '${fmt(start)} — ${fmt(end)}';
+  if (start != null) return '${fmt(start)} —';
+  if (end != null) return fmt(end);
+  return '';
 }
 
 /// 从有效期限文本中取截止日期（“长期”返回 null）。

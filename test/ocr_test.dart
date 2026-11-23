@@ -178,13 +178,16 @@ void main() {
       expect(parsed.rawText, contains('张三'));
     });
 
-    test('低置信度字段标记待确认', () {
+    test('低置信度字段也直接填入，不做区分标记', () {
       final parsed = parseOcr(
         'id_card',
         lines(['姓名张三'], confidence: 0.4),
       );
-      expect(parsed.field('name')?.lowConfidence, isTrue);
+      // 识别结果直接填入字段，不再用“待确认”区分识别与手动输入；
+      // 置信度只保留在数据里供正反面合并时取优。
+      expect(parsed.valueOf('name'), '张三');
       expect(parsed.field('name')?.confidence, 0.4);
+      expect(parsed.field('name')?.issue, isNull);
     });
   });
 
@@ -211,8 +214,10 @@ void main() {
       expect(parsed.valueOf('birth_date'), '1988-03-05');
       expect(parsed.valueOf('birth_place'), '北京');
       expect(parsed.valueOf('issue_place'), '北京');
-      expect(parsed.valueOf('issue_date'), '2018-04-01');
-      expect(parsed.valueOf('expiry_date'), '2028-03-31');
+      // 有效期限是一个字段：签发日期 — 有效期至。
+      expect(parsed.valueOf('valid_period'), '2018年04月01日 — 2028年03月31日');
+      expect(parsed.valueOf('issue_date'), isNull);
+      expect(parsed.valueOf('expiry_date'), isNull);
       expect(parsed.fields.every((f) => f.issue == null), isTrue);
     });
   });
@@ -294,8 +299,10 @@ void main() {
       );
       expect(parsed.valueOf('name'), '张三');
       expect(parsed.valueOf('social_number'), '110101199001011237');
-      expect(parsed.valueOf('issue_date'), '2020-01-10');
-      expect(parsed.valueOf('expiry_date'), '2030-01-31');
+      // 有效期限是一个字段：发卡日期 — 有效期（年月区间取截止月最后一天）。
+      expect(parsed.valueOf('valid_period'), '2020年01月10日 — 2030年01月31日');
+      expect(parsed.valueOf('issue_date'), isNull);
+      expect(parsed.valueOf('expiry_date'), isNull);
       expect(parsed.field('social_number')?.issue, isNull);
     });
   });
@@ -412,6 +419,114 @@ void main() {
       final applied = applyParsedToRecord(doc, parsed);
       expect(applied.number, '6222021234567894');
       expect(applied.expiryDate, DateTime(2028, 9, 30));
+    });
+
+    test('applyParsedToRecord 名称为空时识别到的姓名作为默认显示名字', () {
+      final now = DateTime.now();
+      final doc = DocumentRecord(
+        id: '1',
+        typeId: 'id_card',
+        label: '',
+        createdAt: now,
+        updatedAt: now,
+      );
+      final parsed = parseOcr(
+        'id_card',
+        lines(['姓名张三', '公民身份号码110101199001011237']),
+      );
+      final applied = applyParsedToRecord(doc, parsed);
+      expect(applied.label, '张三');
+    });
+
+    test('applyParsedToRecord 已有名称时不被识别姓名覆盖', () {
+      final now = DateTime.now();
+      final doc = DocumentRecord(
+        id: '1',
+        typeId: 'id_card',
+        label: '我的身份证',
+        createdAt: now,
+        updatedAt: now,
+      );
+      final parsed = parseOcr('id_card', lines(['姓名张三']));
+      final applied = applyParsedToRecord(doc, parsed);
+      expect(applied.label, '我的身份证');
+    });
+
+    test('applyParsedToRecord 有效期限起日作为签发日期', () {
+      final now = DateTime.now();
+      final doc = DocumentRecord(
+        id: '1',
+        typeId: 'passport',
+        label: '',
+        createdAt: now,
+        updatedAt: now,
+      );
+      final parsed = parseOcr(
+        'passport',
+        lines(['姓名王小明', '签发日期2018年4月1日', '有效期至2028年3月31日']),
+      );
+      final applied = applyParsedToRecord(doc, parsed);
+      expect(applied.label, '王小明');
+      expect(applied.issueDate, DateTime(2018, 4, 1));
+      expect(applied.expiryDate, DateTime(2028, 3, 31));
+    });
+
+    test('applyParsedToRecord 银行卡用持卡人姓名作默认显示名字', () {
+      final now = DateTime.now();
+      final doc = DocumentRecord(
+        id: '1',
+        typeId: 'bank_card',
+        label: '',
+        createdAt: now,
+        updatedAt: now,
+      );
+      final parsed = parseOcr(
+        'bank_card',
+        lines(['中国工商银行', '6222 0212 3456 7894', 'ZHANG SAN']),
+      );
+      final applied = applyParsedToRecord(doc, parsed);
+      expect(applied.label, 'ZHANG SAN');
+    });
+  });
+
+  group('有效期限（一个字段）', () {
+    test('只认出一边也算有效，不算事实性错误', () {
+      expect(validatePeriodText('2028年03月31日'), isNull);
+      expect(validatePeriodText('2018年04月01日 — '), isNull);
+      expect(validatePeriodText('长期'), isNull);
+      expect(validatePeriodText('2018年04月01日 — 长期'), isNull);
+    });
+
+    test('起止颠倒与非法日期仍标出', () {
+      expect(validatePeriodText('2028年03月31日 — 2018年04月01日'),
+          '有效期起止颠倒');
+      expect(validatePeriodText('2018年13月01日 — 2028年03月31日'),
+          '有效期限中的日期不存在或格式非法');
+    });
+
+    test('formatPeriodText 按缺边情况序列化', () {
+      expect(
+        formatPeriodText(DateTime(2018, 4, 1), DateTime(2028, 3, 31)),
+        '2018年04月01日 — 2028年03月31日',
+      );
+      expect(
+        formatPeriodText(DateTime(2018, 4, 1), null),
+        '2018年04月01日 —',
+      );
+      expect(
+        formatPeriodText(null, DateTime(2028, 3, 31)),
+        '2028年03月31日',
+      );
+      expect(formatPeriodText(null, null), '');
+    });
+
+    test('护照只认出签发日期时期限只含起始', () {
+      final parsed = parseOcr(
+        'passport',
+        lines(['姓名王小明', '签发日期2018年4月1日']),
+      );
+      expect(parsed.valueOf('valid_period'), '2018年04月01日 —');
+      expect(parsed.field('valid_period')?.issue, isNull);
     });
   });
 

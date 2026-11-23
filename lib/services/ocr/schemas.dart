@@ -23,8 +23,8 @@ const Map<String, List<FieldDef>> documentFieldSchemas = {
     FieldDef(key: 'birth_date', label: '出生日期', kind: FieldKind.date),
     FieldDef(key: 'birth_place', label: '出生地点'),
     FieldDef(key: 'issue_place', label: '签发地点'),
-    FieldDef(key: 'issue_date', label: '签发日期', kind: FieldKind.date),
-    FieldDef(key: 'expiry_date', label: '有效期至', kind: FieldKind.date),
+    // 有效期限是一个字段（起止两个日期），不拆成“签发日期”和“有效期至”。
+    FieldDef(key: 'valid_period', label: '有效期限', kind: FieldKind.period),
   ],
   'driver_license': [
     FieldDef(key: 'name', label: '姓名'),
@@ -46,8 +46,8 @@ const Map<String, List<FieldDef>> documentFieldSchemas = {
   'social_security': [
     FieldDef(key: 'name', label: '姓名'),
     FieldDef(key: 'social_number', label: '社会保障号码', kind: FieldKind.number),
-    FieldDef(key: 'issue_date', label: '发卡日期', kind: FieldKind.date),
-    FieldDef(key: 'expiry_date', label: '有效期', kind: FieldKind.date),
+    // 有效期限是一个字段（发卡日期—有效期），不拆成两个日期字段。
+    FieldDef(key: 'valid_period', label: '有效期限', kind: FieldKind.period),
     FieldDef(key: 'authority', label: '发卡机构'),
   ],
   'household': [
@@ -95,10 +95,9 @@ const Map<String, String> numberFieldByType = {
 };
 
 /// 解析出的签发日期字段（按类型）映射到记录的 issueDate。
+/// 只有户口本用单独的签发日期字段；其余类型的有效期限起日
+/// 从 valid_period 字段的起始日期取（见 applyParsedToRecord）。
 const Map<String, String> issueDateFieldByType = {
-  'passport': 'issue_date',
-  'driver_license': 'first_issue_date',
-  'social_security': 'issue_date',
   'household': 'issue_date',
 };
 
@@ -106,8 +105,30 @@ const Map<String, String> issueDateFieldByType = {
 /// 有效期限类字段取截止日期；银行卡月/年取该月最后一天。
 const Map<String, String> expiryFieldByType = {
   'id_card': 'valid_period',
-  'passport': 'expiry_date',
+  'passport': 'valid_period',
   'driver_license': 'valid_period',
   'bank_card': 'expiry_date',
-  'social_security': 'expiry_date',
+  'social_security': 'valid_period',
 };
+
+/// 各类型用于显示姓名的字段键：识别到的姓名默认作为证件的显示名字。
+const Map<String, String> nameFieldByType = {
+  'id_card': 'name',
+  'passport': 'name',
+  'driver_license': 'name',
+  'bank_card': 'holder_name',
+  'social_security': 'name',
+  'household': 'holder_name',
+};
+
+/// 核心记录字段已覆盖的结构化字段键（详情/首页的结构化字段列表
+/// 与编辑页的结构化字段列表都不再重复展示这些键）：
+/// 号码、签发日期、有效期（有效期限）都已由核心行展示。
+Set<String> coreCoveredFieldKeys(String typeKey) {
+  return {
+    if (numberFieldByType[typeKey] != null) numberFieldByType[typeKey]!,
+    if (issueDateFieldByType[typeKey] != null)
+      issueDateFieldByType[typeKey]!,
+    if (expiryFieldByType[typeKey] != null) expiryFieldByType[typeKey]!,
+  };
+}

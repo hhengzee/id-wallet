@@ -142,7 +142,6 @@ class ParsedField {
   final String? issue;
 
   bool get hasIssue => issue != null && issue!.isNotEmpty;
-  bool get lowConfidence => confidence < 0.6;
 
   ParsedField copyWith({
     String? value,

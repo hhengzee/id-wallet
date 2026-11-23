@@ -2,6 +2,8 @@ import 'dart:ui';
 
 import 'package:flutter/material.dart';
 
+import 'apple_design.dart';
+
 /// 液态玻璃风格（拟态实现）。
 ///
 /// Flutter 没有原生 Liquid Glass 控件，这里用 [BackdropFilter] 高斯模糊 +
@@ -82,7 +84,7 @@ class GlassContainer extends StatelessWidget {
   }
 }
 
-/// 液态玻璃按钮：磨砂圆角胶囊，点击有水波纹。
+/// 液态玻璃按钮：磨砂圆角胶囊，点击有水波纹 + 按下即时缩放反馈。
 class GlassButton extends StatelessWidget {
   const GlassButton({
     super.key,
@@ -107,34 +109,36 @@ class GlassButton extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final fg = foregroundColor ?? theme.colorScheme.onSurface;
-    return GlassContainer(
-      borderRadius: 999,
-      blurSigma: 14,
-      tint: tint,
-      child: Material(
-        color: Colors.transparent,
-        child: InkWell(
-          borderRadius: BorderRadius.circular(999),
-          onTap: onPressed,
-          child: Padding(
-            padding:
-                const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                if (icon != null) ...[
-                  Icon(icon, size: 18, color: fg),
-                  const SizedBox(width: 6),
-                ],
-                Text(
-                  label,
-                  style: theme.textTheme.labelLarge?.copyWith(
-                    color: fg,
-                    fontWeight: FontWeight.w600,
+    return PressScale(
+      child: GlassContainer(
+        borderRadius: 999,
+        blurSigma: 14,
+        tint: tint,
+        child: Material(
+          color: Colors.transparent,
+          child: InkWell(
+            borderRadius: BorderRadius.circular(999),
+            onTap: onPressed,
+            child: Padding(
+              padding:
+                  const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  if (icon != null) ...[
+                    Icon(icon, size: 18, color: fg),
+                    const SizedBox(width: 6),
+                  ],
+                  Text(
+                    label,
+                    style: theme.textTheme.labelLarge?.copyWith(
+                      color: fg,
+                      fontWeight: FontWeight.w600,
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
         ),

@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../services/lock_service.dart';
+import '../widgets/apple_design.dart';
 import '../widgets/pin_pad.dart';
 
 /// 修改解锁密码：先验证旧密码，再输入两次新密码。
@@ -111,7 +112,12 @@ class _ChangePinScreenState extends State<ChangePinScreen> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     return Scaffold(
-      appBar: AppBar(title: const Text('修改解锁密码')),
+      appBar: AppBar(
+        backgroundColor: Colors.transparent,
+        surfaceTintColor: Colors.transparent,
+        flexibleSpace: frostedBarBackground(context),
+        title: Text('修改解锁密码', style: AppText.title(context)),
+      ),
       body: SafeArea(
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 32),

@@ -65,6 +65,47 @@ ParsedField? buildField(
   );
 }
 
+/// 由起止两个日期命中结果构造一个 valid_period 字段：
+/// 两边都有为“起始 — 截止”；只有起始为“起始 — ”；只有截止为单个日期；
+/// 两边都没有返回 null（留空，不编造）。日期命中但解析失败时保留
+/// 原文、由校验标出，不编造、不静默丢掉。
+ParsedField? buildPeriodField(
+  String typeKey,
+  ({String value, double confidence})? startHit,
+  ({String value, double confidence})? endHit,
+) {
+  if (startHit == null && endHit == null) return null;
+  String? startText;
+  String? endText;
+  var confidence = 1.0;
+  if (startHit != null) {
+    startText = parseDateText(startHit.value) == null
+        ? cleanFieldValue(startHit.value)
+        : normalizeDateText(startHit.value);
+    confidence = startHit.confidence;
+  }
+  if (endHit != null) {
+    endText = parseDateText(endHit.value) == null
+        ? cleanFieldValue(endHit.value)
+        : normalizeDateText(endHit.value);
+    if (startHit == null) {
+      confidence = endHit.confidence;
+    } else if (endHit.confidence < confidence) {
+      confidence = endHit.confidence;
+    }
+  }
+  final text = startText != null && endText != null
+      ? '$startText — $endText'
+      : startText != null
+          ? '$startText — '
+          : endText!;
+  return buildField(
+    typeKey,
+    defOf(typeKey, 'valid_period'),
+    (value: text, confidence: confidence),
+  );
+}
+
 /// 从字段定义列表中取某个字段的定义。
 FieldDef defOf(String typeKey, String key) {
   final schema = documentFieldSchemas[typeKey] ?? genericFieldSchema;

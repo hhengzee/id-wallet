@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../services/lock_service.dart';
+import '../widgets/apple_design.dart';
 import '../widgets/glass.dart';
 import '../widgets/pin_pad.dart';
 
@@ -234,8 +235,7 @@ class _LockScreenState extends State<LockScreen> {
     return Text(
       text,
       textAlign: TextAlign.center,
-      style: theme.textTheme.headlineSmall
-          ?.copyWith(fontWeight: FontWeight.w600),
+      style: AppText.display(context),
     );
   }
 
@@ -243,7 +243,7 @@ class _LockScreenState extends State<LockScreen> {
     return Text(
       text,
       textAlign: TextAlign.center,
-      style: theme.textTheme.bodyMedium?.copyWith(
+      style: AppText.subhead(context).copyWith(
         color: theme.colorScheme.onSurfaceVariant,
       ),
     );
@@ -268,7 +268,7 @@ class _LockScreenState extends State<LockScreen> {
     return Text(
       '密码与证件数据只保存在本机，不会上传到任何服务器。',
       textAlign: TextAlign.center,
-      style: theme.textTheme.bodySmall?.copyWith(
+      style: AppText.footnote(context).copyWith(
         color: theme.colorScheme.onSurfaceVariant,
       ),
     );
