@@ -60,7 +60,12 @@ class PinPad extends StatelessWidget {
         Row(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            const SizedBox(width: 76, height: 76),
+            // 占位块与按键同宽（含两侧各 10 的边距），否则 0 键与删除键
+            // 会比上面三行左移 10（之前缺了这层 Padding）。
+            const Padding(
+              padding: EdgeInsets.symmetric(horizontal: 10),
+              child: SizedBox(width: 76, height: 76),
+            ),
             _keyButton(context, '0'),
             _iconButton(
               context,
@@ -74,6 +79,7 @@ class PinPad extends StatelessWidget {
     );
   }
 
+  /// 玻璃质感圆键：半透明白底 + 高光描边 + 轻阴影。
   Widget _keyButton(BuildContext context, String digit) {
     final theme = Theme.of(context);
     return Padding(
@@ -81,17 +87,35 @@ class PinPad extends StatelessWidget {
       child: SizedBox(
         width: 76,
         height: 76,
-        child: FilledButton(
-          style: FilledButton.styleFrom(
-            backgroundColor: theme.colorScheme.surfaceContainerHighest,
-            foregroundColor: theme.colorScheme.onSurface,
-            shape: const CircleBorder(),
-            padding: EdgeInsets.zero,
-          ),
-          onPressed: enabled ? () => onDigit(digit) : null,
-          child: Text(
-            digit,
-            style: theme.textTheme.headlineMedium,
+        child: Material(
+          color: Colors.transparent,
+          shape: const CircleBorder(),
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            customBorder: const CircleBorder(),
+            onTap: enabled ? () => onDigit(digit) : null,
+            child: Container(
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: Colors.white.withValues(alpha: 0.4),
+                border: Border.all(
+                  color: Colors.white.withValues(alpha: 0.65),
+                ),
+                boxShadow: [
+                  BoxShadow(
+                    color: Colors.black.withValues(alpha: 0.06),
+                    blurRadius: 12,
+                    offset: const Offset(0, 4),
+                  ),
+                ],
+              ),
+              child: Center(
+                child: Text(
+                  digit,
+                  style: theme.textTheme.headlineMedium,
+                ),
+              ),
+            ),
           ),
         ),
       ),
@@ -110,12 +134,38 @@ class PinPad extends StatelessWidget {
       child: SizedBox(
         width: 76,
         height: 76,
-        child: IconButton(
-          tooltip: tooltip,
-          iconSize: 32,
-          color: theme.colorScheme.onSurfaceVariant,
-          onPressed: enabled ? onPressed : null,
-          icon: Icon(icon),
+        child: Material(
+          color: Colors.transparent,
+          shape: const CircleBorder(),
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            customBorder: const CircleBorder(),
+            onTap: enabled ? onPressed : null,
+            child: Tooltip(
+              message: tooltip,
+              child: Container(
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: Colors.white.withValues(alpha: 0.4),
+                  border: Border.all(
+                    color: Colors.white.withValues(alpha: 0.65),
+                  ),
+                  boxShadow: [
+                    BoxShadow(
+                      color: Colors.black.withValues(alpha: 0.06),
+                      blurRadius: 12,
+                      offset: const Offset(0, 4),
+                    ),
+                  ],
+                ),
+                child: Icon(
+                  icon,
+                  size: 32,
+                  color: theme.colorScheme.onSurfaceVariant,
+                ),
+              ),
+            ),
+          ),
         ),
       ),
     );

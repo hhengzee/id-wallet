@@ -54,7 +54,7 @@ ParsedField? buildField(
   ({String value, double confidence})? hit,
 ) {
   if (hit == null) return null;
-  final value = hit.value.trim();
+  final value = cleanFieldValue(hit.value);
   if (value.isEmpty) return null;
   return ParsedField(
     key: def.key,

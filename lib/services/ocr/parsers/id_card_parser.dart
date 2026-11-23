@@ -32,7 +32,7 @@ class IdCardParser extends DocumentParser {
         birthField = ParsedField(
           key: 'birth_date',
           label: '出生',
-          value: birthHit.value,
+          value: cleanFieldValue(birthHit.value),
           confidence: birthHit.confidence,
           issue: validateDateText(birthHit.value),
         );

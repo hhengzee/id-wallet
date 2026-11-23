@@ -12,6 +12,8 @@
 	<string>拍摄证件照片，用于存档与识别证件信息。照片只保存在本机，不会上传。</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>从相册选择证件照片，用于存档与识别证件信息。照片只保存在本机，不会上传。</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>保存证件照片到相册，方便你在其他应用中使用。只在你主动点“保存到相册”时才会写入。</string>
 	<key>NSFaceIDUsageDescription</key>
 	<string>使用面容 ID 验证身份后才能查看您的证件</string>
 	<key>CFBundleExecutable</key>

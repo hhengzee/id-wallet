@@ -25,6 +25,16 @@ IconData iconForType(String iconKey) {
   }
 }
 
+/// 卡片左上角主信息：持有人姓名 + 证件类型；没有识别到姓名时用证件名称。
+String cardTitleFor(DocumentRecord doc, String typeName) {
+  final name = doc.fields['name'] ??
+      doc.fields['holder_name'] ??
+      doc.fields['member_name'];
+  final trimmed = (name ?? '').trim();
+  if (trimmed.isEmpty) return doc.label;
+  return '$trimmed $typeName';
+}
+
 /// 钱包风格的证件卡片：圆角、渐变配色、柔和阴影，样式参考 Apple Wallet。
 class WalletCard extends StatelessWidget {
   const WalletCard({
@@ -32,6 +42,7 @@ class WalletCard extends StatelessWidget {
     required this.doc,
     required this.typeName,
     required this.typeIcon,
+    this.title,
     this.showNumber = false,
     this.onTap,
     this.heroTag,
@@ -40,6 +51,9 @@ class WalletCard extends StatelessWidget {
   final DocumentRecord doc;
   final String typeName;
   final String typeIcon;
+
+  /// 卡片左上角主信息；不传时显示证件类型名。
+  final String? title;
 
   /// true 显示完整号码，false 打码显示。
   final bool showNumber;
@@ -54,6 +68,10 @@ class WalletCard extends StatelessWidget {
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(20),
         gradient: gradient.gradient,
+        // 玻璃高光描边：细白边 + 轻阴影，配色仍按证件类型区分。
+        border: Border.all(
+          color: Colors.white.withValues(alpha: 0.35),
+        ),
         boxShadow: [
           BoxShadow(
             color: gradient.bottom.withValues(alpha: 0.35),
@@ -64,6 +82,24 @@ class WalletCard extends StatelessWidget {
       ),
       child: Stack(
         children: [
+          // 液态玻璃高光：左上斜向的柔和反光（不做内层模糊，
+          // 避免把卡片本身的渐变配色洗淡）。
+          Positioned.fill(
+            child: Container(
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(20),
+                gradient: LinearGradient(
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
+                  colors: [
+                    Colors.white.withValues(alpha: 0.22),
+                    Colors.white.withValues(alpha: 0.0),
+                  ],
+                  stops: const [0.0, 0.55],
+                ),
+              ),
+            ),
+          ),
           // 右下角淡淡的大图标装饰，保持克制。
           Positioned(
             right: -12,
@@ -84,16 +120,19 @@ class WalletCard extends StatelessWidget {
                     Icon(iconForType(typeIcon),
                         color: Colors.white.withValues(alpha: 0.9), size: 20),
                     const SizedBox(width: 8),
-                    Text(
-                      typeName,
-                      style: TextStyle(
-                        color: Colors.white.withValues(alpha: 0.9),
-                        fontSize: 14,
-                        fontWeight: FontWeight.w500,
-                        letterSpacing: 1.5,
+                    Expanded(
+                      child: Text(
+                        title ?? typeName,
+                        style: TextStyle(
+                          color: Colors.white.withValues(alpha: 0.9),
+                          fontSize: 14,
+                          fontWeight: FontWeight.w500,
+                          letterSpacing: 1.5,
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
                       ),
                     ),
-                    const Spacer(),
                     if (doc.isExpiringSoon)
                       Container(
                         padding: const EdgeInsets.symmetric(

@@ -1,15 +1,24 @@
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../models/document.dart';
 import '../services/document_repository.dart';
+import '../services/ocr/schemas.dart';
+import '../utils/format.dart';
 import '../widgets/document_card.dart';
+import '../widgets/glass.dart';
 import 'document_detail_screen.dart';
 import 'document_edit_screen.dart';
 import 'settings_screen.dart';
 
-/// 首页：Apple Wallet 风格的卡片堆叠。
-/// 每张证件是一张圆角渐变卡片，上下层叠、微微错开；点一张卡展开查看详情。
+/// 首页：苹果钱包式卡片堆叠。
+///
+/// - 未点开：证件竖向层叠，每张卡露出上半部分，左上角显示“持有人姓名 + 证件类型”；
+/// - 上下滑动时卡片跟随滚动，靠近屏幕边缘的卡片轻微缩小、位移（视差过渡）；
+/// - 点开一张：该卡移到上方展开，下方显示信息面板（字段列表、可复制），
+///   其余卡片收拢到堆叠下方、只露出标题边缘；再点一次或按返回收起。
+/// 卡片本身为液态玻璃风格，按证件类型配色。
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
 
@@ -21,8 +30,17 @@ class _HomeScreenState extends State<HomeScreen> {
   static const double _cardHeight = 200;
   static const double _peekHeight = 76;
 
+  /// 展开时其余卡片露出的边缘高度（刚好露出标题行）。
+  static const double _edgeHeight = 48;
+
+  /// 展开信息面板的固定高度（内容多时内部滚动）。
+  static const double _infoHeight = 340;
+  static const double _stackGap = 12;
+
   final _repo = DocumentRepository.instance;
   final _searchController = TextEditingController();
+  final _scrollController = ScrollController();
+  final _stackKey = GlobalKey();
 
   List<DocumentType> _types = [];
   List<DocumentRecord> _docs = [];
@@ -32,15 +50,24 @@ class _HomeScreenState extends State<HomeScreen> {
   bool _expiringOnly = false;
   bool _loading = true;
 
+  /// 当前展开的证件 id；null 表示堆叠状态。
+  String? _expandedDocId;
+
+  /// 卡片堆叠在屏幕上的位置（滚动缩放动效用，布局变化后重新测量）。
+  double? _stackOriginY;
+  double _stackOriginOffset = 0;
+
   @override
   void initState() {
     super.initState();
     _load();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _measureStackOrigin());
   }
 
   @override
   void dispose() {
     _searchController.dispose();
+    _scrollController.dispose();
     super.dispose();
   }
 
@@ -56,6 +83,25 @@ class _HomeScreenState extends State<HomeScreen> {
       _docs = docs;
       _expiring = expiring;
       _loading = false;
+      // 展开的证件被删掉或筛掉后，回到堆叠状态。
+      if (_expandedDocId != null &&
+          !docs.any((d) => d.id == _expandedDocId)) {
+        _expandedDocId = null;
+      }
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) => _measureStackOrigin());
+  }
+
+  void _measureStackOrigin() {
+    final box = _stackKey.currentContext?.findRenderObject();
+    if (box is! RenderBox || !box.hasSize) return;
+    final y = box.localToGlobal(Offset.zero).dy;
+    final offset =
+        _scrollController.hasClients ? _scrollController.offset : 0.0;
+    if (_stackOriginY == y && _stackOriginOffset == offset) return;
+    setState(() {
+      _stackOriginY = y;
+      _stackOriginOffset = offset;
     });
   }
 
@@ -79,6 +125,24 @@ class _HomeScreenState extends State<HomeScreen> {
   String _typeIcon(String typeId) {
     final t = _types.where((t) => t.id == typeId);
     return t.isEmpty ? 'custom' : t.first.icon;
+  }
+
+  /// 卡片左上角主信息：持有人姓名 + 证件类型；没有识别到姓名时用证件名称。
+  String _cardTitle(DocumentRecord doc) =>
+      cardTitleFor(doc, _typeName(doc.typeId));
+
+  void _toggleExpand(DocumentRecord doc) {
+    setState(() {
+      _expandedDocId =
+          _expandedDocId == doc.id ? null : doc.id;
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) => _measureStackOrigin());
+  }
+
+  void _collapse() {
+    if (_expandedDocId == null) return;
+    setState(() => _expandedDocId = null);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _measureStackOrigin());
   }
 
   Future<void> _openDetail(DocumentRecord doc) async {
@@ -107,165 +171,196 @@ class _HomeScreenState extends State<HomeScreen> {
     final theme = Theme.of(context);
     final visible = _visibleDocs;
 
-    return Scaffold(
-      backgroundColor: theme.colorScheme.surface,
-      body: CustomScrollView(
-        slivers: [
-          SliverAppBar.large(
-            title: const Text('证件收纳'),
-            actions: [
-              IconButton(
-                tooltip: '设置',
-                icon: const Icon(Icons.settings_outlined),
-                onPressed: _openSettings,
+    return PopScope(
+      // 展开时按返回先收起，不直接退出。
+      canPop: _expandedDocId == null,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) _collapse();
+      },
+      child: Scaffold(
+        backgroundColor: Colors.transparent,
+        body: GlassBackground(
+          child: CustomScrollView(
+            controller: _scrollController,
+            slivers: [
+              SliverAppBar.large(
+                backgroundColor: Colors.transparent,
+                surfaceTintColor: Colors.transparent,
+                title: const Text('证件收纳'),
+                actions: [
+                  IconButton(
+                    tooltip: '设置',
+                    icon: const Icon(Icons.settings_outlined),
+                    onPressed: _openSettings,
+                  ),
+                  IconButton(
+                    tooltip: '添加证件',
+                    icon: const Icon(Icons.add),
+                    onPressed: _openAdd,
+                  ),
+                ],
               ),
-              IconButton(
-                tooltip: '添加证件',
-                icon: const Icon(Icons.add),
-                onPressed: _openAdd,
-              ),
-            ],
-          ),
-          // 搜索框。
-          SliverToBoxAdapter(
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
-              child: CupertinoSearchTextField(
-                controller: _searchController,
-                placeholder: '搜索证件名称或号码',
-                onChanged: (value) {
-                  setState(() => _query = value);
-                  _load();
-                },
-              ),
-            ),
-          ),
-          // 即将到期提醒条（钱包风格的提示卡）。
-          if (_expiring.isNotEmpty && _query.isEmpty)
-            SliverToBoxAdapter(
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
-                child: Material(
-                  color: theme.colorScheme.errorContainer,
-                  borderRadius: BorderRadius.circular(14),
-                  child: InkWell(
-                    borderRadius: BorderRadius.circular(14),
-                    onTap: () {
-                      setState(() {
-                        _expiringOnly = !_expiringOnly;
-                        if (_expiringOnly) _selectedTypeId = null;
-                      });
+              // 搜索框。
+              SliverToBoxAdapter(
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+                  child: CupertinoSearchTextField(
+                    controller: _searchController,
+                    placeholder: '搜索证件名称或号码',
+                    onChanged: (value) {
+                      setState(() => _query = value);
+                      _load();
                     },
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 14, vertical: 12),
-                      child: Row(
-                        children: [
-                          Icon(Icons.warning_amber_rounded,
-                              color: theme.colorScheme.onErrorContainer,
-                              size: 20),
-                          const SizedBox(width: 10),
-                          Expanded(
-                            child: Text(
-                              _expiringOnly
-                                  ? '正在只看即将到期的证件，点一下恢复全部'
-                                  : '${_expiring.length} 张证件即将到期',
-                              style: theme.textTheme.bodyMedium?.copyWith(
-                                color: theme.colorScheme.onErrorContainer,
-                                fontWeight: FontWeight.w600,
-                              ),
+                  ),
+                ),
+              ),
+              // 即将到期提醒条（玻璃质感提示卡）。
+              if (_expiring.isNotEmpty && _query.isEmpty)
+                SliverToBoxAdapter(
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
+                    child: GlassContainer(
+                      borderRadius: 14,
+                      blurSigma: 14,
+                      tint: theme.colorScheme.errorContainer,
+                      child: Material(
+                        color: Colors.transparent,
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(14),
+                          onTap: () {
+                            setState(() {
+                              _expiringOnly = !_expiringOnly;
+                              if (_expiringOnly) _selectedTypeId = null;
+                            });
+                            WidgetsBinding.instance.addPostFrameCallback(
+                                (_) => _measureStackOrigin());
+                          },
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 14, vertical: 12),
+                            child: Row(
+                              children: [
+                                Icon(Icons.warning_amber_rounded,
+                                    color: theme.colorScheme.onErrorContainer,
+                                    size: 20),
+                                const SizedBox(width: 10),
+                                Expanded(
+                                  child: Text(
+                                    _expiringOnly
+                                        ? '正在只看即将到期的证件，点一下恢复全部'
+                                        : '${_expiring.length} 张证件即将到期',
+                                    style: theme.textTheme.bodyMedium
+                                        ?.copyWith(
+                                      color: theme
+                                          .colorScheme.onErrorContainer,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                ),
+                                Icon(
+                                  _expiringOnly
+                                      ? Icons.close
+                                      : Icons.chevron_right,
+                                  color: theme.colorScheme.onErrorContainer,
+                                  size: 20,
+                                ),
+                              ],
                             ),
                           ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              // 类型筛选。
+              SliverToBoxAdapter(
+                child: SizedBox(
+                  height: 40,
+                  child: ListView(
+                    scrollDirection: Axis.horizontal,
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                    children: [
+                      _filterChip(context, null, '全部', _docs.length),
+                      for (final t in _types)
+                        _filterChip(
+                          context,
+                          t.id,
+                          t.name,
+                          _docs.where((d) => d.typeId == t.id).length,
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+              const SliverToBoxAdapter(child: SizedBox(height: 12)),
+              // 卡片堆叠。
+              if (_loading)
+                const SliverFillRemaining(
+                  child: Center(child: CircularProgressIndicator()),
+                )
+              else if (visible.isEmpty)
+                SliverFillRemaining(
+                  hasScrollBody: false,
+                  child: Center(
+                    child: Padding(
+                      padding: const EdgeInsets.all(32),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
                           Icon(
-                            _expiringOnly
-                                ? Icons.close
-                                : Icons.chevron_right,
-                            color: theme.colorScheme.onErrorContainer,
-                            size: 20,
+                            Icons.credit_card_outlined,
+                            size: 64,
+                            color: theme.colorScheme.onSurfaceVariant,
+                          ),
+                          const SizedBox(height: 16),
+                          Text(
+                            _query.isNotEmpty || _expiringOnly
+                                ? '没有找到相关证件'
+                                : '钱包还是空的',
+                            style: theme.textTheme.titleMedium,
+                          ),
+                          const SizedBox(height: 8),
+                          Text(
+                            _query.isNotEmpty || _expiringOnly
+                                ? '换个条件试试'
+                                : '点右上角 + 添加你的第一张证件',
+                            style: theme.textTheme.bodyMedium?.copyWith(
+                              color: theme.colorScheme.onSurfaceVariant,
+                            ),
                           ),
                         ],
                       ),
                     ),
                   ),
-                ),
-              ),
-            ),
-          // 类型筛选。
-          SliverToBoxAdapter(
-            child: SizedBox(
-              height: 40,
-              child: ListView(
-                scrollDirection: Axis.horizontal,
-                padding: const EdgeInsets.symmetric(horizontal: 12),
-                children: [
-                  _filterChip(context, null, '全部', _docs.length),
-                  for (final t in _types)
-                    _filterChip(
-                      context,
-                      t.id,
-                      t.name,
-                      _docs.where((d) => d.typeId == t.id).length,
+                )
+              else
+                SliverToBoxAdapter(
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 4, 16, 40),
+                    child: _CardStack(
+                      key: _stackKey,
+                      docs: visible,
+                      cardHeight: _cardHeight,
+                      peekHeight: _peekHeight,
+                      edgeHeight: _edgeHeight,
+                      infoHeight: _infoHeight,
+                      gap: _stackGap,
+                      expandedDocId: _expandedDocId,
+                      typeName: _typeName,
+                      typeIcon: _typeIcon,
+                      cardTitle: _cardTitle,
+                      scrollController: _scrollController,
+                      stackOriginY: _stackOriginY,
+                      stackOriginOffset: _stackOriginOffset,
+                      onTapCard: _toggleExpand,
+                      onCollapse: _collapse,
+                      onOpenDetail: _openDetail,
                     ),
-                ],
-              ),
-            ),
-          ),
-          const SliverToBoxAdapter(child: SizedBox(height: 12)),
-          // 卡片堆叠。
-          if (_loading)
-            const SliverFillRemaining(
-              child: Center(child: CircularProgressIndicator()),
-            )
-          else if (visible.isEmpty)
-            SliverFillRemaining(
-              hasScrollBody: false,
-              child: Center(
-                child: Padding(
-                  padding: const EdgeInsets.all(32),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(
-                        Icons.credit_card_outlined,
-                        size: 64,
-                        color: theme.colorScheme.onSurfaceVariant,
-                      ),
-                      const SizedBox(height: 16),
-                      Text(
-                        _query.isNotEmpty || _expiringOnly
-                            ? '没有找到相关证件'
-                            : '钱包还是空的',
-                        style: theme.textTheme.titleMedium,
-                      ),
-                      const SizedBox(height: 8),
-                      Text(
-                        _query.isNotEmpty || _expiringOnly
-                            ? '换个条件试试'
-                            : '点右上角 + 添加你的第一张证件',
-                        style: theme.textTheme.bodyMedium?.copyWith(
-                          color: theme.colorScheme.onSurfaceVariant,
-                        ),
-                      ),
-                    ],
                   ),
                 ),
-              ),
-            )
-          else
-            SliverToBoxAdapter(
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(16, 4, 16, 40),
-                child: _CardStack(
-                  docs: visible,
-                  cardHeight: _cardHeight,
-                  peekHeight: _peekHeight,
-                  typeName: _typeName,
-                  typeIcon: _typeIcon,
-                  onTap: _openDetail,
-                ),
-              ),
-            ),
-        ],
+            ],
+          ),
+        ),
       ),
     );
   }
@@ -289,48 +384,380 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 }
 
-/// 卡片堆叠：每张卡向下错开一个 peek 高度，第一张在最上层。
-/// 用 Stack + Positioned 实现，保证点按区域与视觉层叠一致。
+/// 苹果钱包式卡片堆叠：Stack + AnimatedPositioned 实现展开/收起动效；
+/// 滚动时按卡片在屏幕中的位置做轻微缩放与视差位移。
 class _CardStack extends StatelessWidget {
   const _CardStack({
+    super.key,
     required this.docs,
     required this.cardHeight,
     required this.peekHeight,
+    required this.edgeHeight,
+    required this.infoHeight,
+    required this.gap,
+    required this.expandedDocId,
     required this.typeName,
     required this.typeIcon,
-    required this.onTap,
+    required this.cardTitle,
+    required this.scrollController,
+    required this.stackOriginY,
+    required this.stackOriginOffset,
+    required this.onTapCard,
+    required this.onCollapse,
+    required this.onOpenDetail,
   });
 
   final List<DocumentRecord> docs;
   final double cardHeight;
   final double peekHeight;
+  final double edgeHeight;
+  final double infoHeight;
+  final double gap;
+  final String? expandedDocId;
   final String Function(String) typeName;
   final String Function(String) typeIcon;
-  final ValueChanged<DocumentRecord> onTap;
+  final String Function(DocumentRecord) cardTitle;
+  final ScrollController scrollController;
+  final double? stackOriginY;
+  final double stackOriginOffset;
+  final ValueChanged<DocumentRecord> onTapCard;
+  final VoidCallback onCollapse;
+  final ValueChanged<DocumentRecord> onOpenDetail;
+
+  static const _animDuration = Duration(milliseconds: 350);
+  static const _animCurve = Curves.easeInOutCubic;
+
+  bool get _expanded => expandedDocId != null;
+
+  int get _expandedIndex {
+    if (expandedDocId == null) return -1;
+    final i = docs.indexWhere((d) => d.id == expandedDocId);
+    return i < 0 ? -1 : i;
+  }
+
+  double get _collapsedHeight =>
+      (docs.length - 1) * peekHeight + cardHeight;
+
+  double get _infoTop => cardHeight + gap;
+
+  double get _expandedHeight {
+    final others = docs.length - 1;
+    return _infoTop + infoHeight + gap + others * edgeHeight;
+  }
+
+  /// 某张卡在当前状态下的目标 top。
+  double _cardTop(int index) {
+    if (!_expanded) return index * peekHeight;
+    if (index == _expandedIndex) return 0;
+    // 其余卡按原顺序收拢到信息面板下方，只露出标题边缘。
+    var k = 0;
+    for (var i = 0; i < docs.length; i++) {
+      if (i == _expandedIndex) continue;
+      if (i == index) break;
+      k++;
+    }
+    return _infoTop + infoHeight + gap + k * edgeHeight;
+  }
 
   @override
   Widget build(BuildContext context) {
-    final totalHeight =
-        (docs.length - 1) * peekHeight + cardHeight;
-    return SizedBox(
-      height: totalHeight,
-      child: Stack(
-        // 先放后面的卡，最后放第一张卡，第一张在最上层。
+    final expandedDoc = _expanded
+        ? docs[_expandedIndex]
+        : null;
+    return AnimatedBuilder(
+      animation: scrollController,
+      builder: (context, _) {
+        final offset =
+            scrollController.hasClients ? scrollController.offset : 0.0;
+        final viewportHeight = MediaQuery.of(context).size.height;
+        final originY = stackOriginY;
+        final totalHeight = _expanded ? _expandedHeight : _collapsedHeight;
+        return AnimatedContainer(
+          duration: _animDuration,
+          curve: _animCurve,
+          height: totalHeight,
+          child: Stack(
+            children: [
+              // 先放非选中卡（按原顺序倒序，后放的在上层），最后放选中卡。
+              for (var i = docs.length - 1; i >= 0; i--)
+                if (i != _expandedIndex)
+                  _positionedCard(context, i, offset, viewportHeight,
+                      originY),
+              if (expandedDoc != null)
+                _positionedCard(context, _expandedIndex, offset,
+                    viewportHeight, originY),
+              // 展开信息面板：收起时移到堆叠下方（被裁掉）并淡出。
+              if (expandedDoc != null)
+                AnimatedPositioned(
+                  duration: _animDuration,
+                  curve: _animCurve,
+                  top: _infoTop,
+                  left: 0,
+                  right: 0,
+                  height: infoHeight,
+                  child: AnimatedOpacity(
+                    duration: _animDuration,
+                    opacity: 1,
+                    child: _ExpandedInfo(
+                      doc: expandedDoc,
+                      typeName: typeName(expandedDoc.typeId),
+                      onOpenDetail: () => onOpenDetail(expandedDoc),
+                      onCollapse: onCollapse,
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _positionedCard(
+    BuildContext context,
+    int index,
+    double offset,
+    double viewportHeight,
+    double? originY,
+  ) {
+    final doc = docs[index];
+    final top = _cardTop(index);
+    // 滚动动效（仅堆叠状态）：卡片离屏幕中心越远，缩放越小、位移越大。
+    var scale = 1.0;
+    var translateY = 0.0;
+    if (!_expanded && originY != null && viewportHeight > 0) {
+      final cardCenterY =
+          originY - (offset - stackOriginOffset) + top + cardHeight / 2;
+      final dist = (cardCenterY - viewportHeight / 2).abs();
+      final f = (dist / viewportHeight).clamp(0.0, 1.0);
+      scale = 1.0 - f * 0.06;
+      translateY = ((cardCenterY - viewportHeight / 2) * 0.02)
+          .clamp(-8.0, 8.0);
+    }
+    return AnimatedPositioned(
+      duration: _animDuration,
+      curve: _animCurve,
+      top: top,
+      left: 0,
+      right: 0,
+      height: cardHeight,
+      child: Transform.translate(
+        offset: Offset(0, translateY),
+        child: Transform.scale(
+          scale: scale,
+          alignment: Alignment.center,
+          child: WalletCard(
+            doc: doc,
+            typeName: typeName(doc.typeId),
+            typeIcon: typeIcon(doc.typeId),
+            title: cardTitle(doc),
+            heroTag: 'card-${doc.id}',
+            onTap: () => onTapCard(doc),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 展开后显示在卡片下方的信息面板：字段列表（可单项复制）+ 操作按钮。
+class _ExpandedInfo extends StatefulWidget {
+  const _ExpandedInfo({
+    required this.doc,
+    required this.typeName,
+    required this.onOpenDetail,
+    required this.onCollapse,
+  });
+
+  final DocumentRecord doc;
+  final String typeName;
+  final VoidCallback onOpenDetail;
+  final VoidCallback onCollapse;
+
+  @override
+  State<_ExpandedInfo> createState() => _ExpandedInfoState();
+}
+
+class _ExpandedInfoState extends State<_ExpandedInfo> {
+  bool _showNumber = false;
+
+  Future<void> _copy(String value) async {
+    if (value.isEmpty) return;
+    await Clipboard.setData(ClipboardData(text: value));
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('已复制')),
+    );
+  }
+
+  Future<void> _copyAll() async {
+    final doc = widget.doc;
+    final lines = <String>[
+      '证件类型：${widget.typeName}',
+      '证件名称：${doc.label}',
+      if (doc.number.isNotEmpty) '证件号码：${doc.number}',
+      if (doc.issueDate != null) '签发日期：${formatDate(doc.issueDate)}',
+      if (doc.expiryDate != null) '有效期至：${formatDate(doc.expiryDate)}',
+      if (doc.notes.isNotEmpty) '备注：${doc.notes}',
+    ];
+    final schema =
+        documentFieldSchemas[doc.typeId] ?? genericFieldSchema;
+    for (final def in schema) {
+      final value = doc.fields[def.key];
+      if (value == null || value.isEmpty) continue;
+      lines.add('${def.label}：$value');
+    }
+    for (final entry in doc.fields.entries) {
+      if (schema.any((d) => d.key == entry.key)) continue;
+      if (entry.value.isEmpty) continue;
+      lines.add('${entry.key}：${entry.value}');
+    }
+    await _copy(lines.join('\n'));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final doc = widget.doc;
+    final theme = Theme.of(context);
+    final schema =
+        documentFieldSchemas[doc.typeId] ?? genericFieldSchema;
+    return GlassContainer(
+      borderRadius: 20,
+      blurSigma: 16,
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          for (var i = docs.length - 1; i >= 0; i--)
-            Positioned(
-              top: i * peekHeight,
-              left: 0,
-              right: 0,
-              height: cardHeight,
-              child: WalletCard(
-                doc: docs[i],
-                typeName: typeName(docs[i].typeId),
-                typeIcon: typeIcon(docs[i].typeId),
-                heroTag: 'card-${docs[i].id}',
-                onTap: () => onTap(docs[i]),
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  doc.label,
+                  style: theme.textTheme.titleMedium?.copyWith(
+                    fontWeight: FontWeight.w700,
+                  ),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              IconButton(
+                tooltip: '收起',
+                icon: const Icon(Icons.keyboard_arrow_up),
+                onPressed: widget.onCollapse,
+              ),
+            ],
+          ),
+          Expanded(
+            child: ListView(
+              padding: EdgeInsets.zero,
+              children: [
+                _infoRow('证件类型', widget.typeName,
+                    copyValue: widget.typeName),
+                _infoRow('证件名称', doc.label, copyValue: doc.label),
+                _infoRow(
+                  '证件号码',
+                  doc.number.isEmpty
+                      ? '未填写'
+                      : (_showNumber
+                          ? doc.number
+                          : maskNumber(doc.number)),
+                  copyValue: doc.number.isEmpty ? null : doc.number,
+                  trailing: doc.number.isEmpty
+                      ? null
+                      : IconButton(
+                          tooltip: _showNumber ? '隐藏号码' : '显示号码',
+                          icon: Icon(
+                            _showNumber
+                                ? Icons.visibility_off_outlined
+                                : Icons.visibility_outlined,
+                            size: 20,
+                          ),
+                          onPressed: () =>
+                              setState(() => _showNumber = !_showNumber),
+                        ),
+                ),
+                _infoRow('签发日期', formatDate(doc.issueDate),
+                    copyValue: doc.issueDate == null
+                        ? null
+                        : formatDate(doc.issueDate)),
+                _infoRow('有效期至', formatDate(doc.expiryDate),
+                    copyValue: doc.expiryDate == null
+                        ? null
+                        : formatDate(doc.expiryDate)),
+                if (doc.notes.isNotEmpty)
+                  _infoRow('备注', doc.notes, copyValue: doc.notes),
+                for (final def in schema)
+                  if (doc.fields[def.key]?.isNotEmpty == true)
+                    _infoRow(def.label, doc.fields[def.key]!,
+                        copyValue: doc.fields[def.key]),
+                for (final entry in doc.fields.entries)
+                  if (!schema.any((d) => d.key == entry.key) &&
+                      entry.value.isNotEmpty)
+                    _infoRow(entry.key, entry.value,
+                        copyValue: entry.value),
+              ],
+            ),
+          ),
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              Expanded(
+                child: GlassButton(
+                  label: '复制全部',
+                  icon: Icons.copy_outlined,
+                  onPressed: _copyAll,
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: FilledButton.icon(
+                  onPressed: widget.onOpenDetail,
+                  icon: const Icon(Icons.open_in_new_outlined),
+                  label: const Text('查看详情'),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _infoRow(
+    String label,
+    String value, {
+    String? copyValue,
+    Widget? trailing,
+  }) {
+    final theme = Theme.of(context);
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 5),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SizedBox(
+            width: 84,
+            child: Text(
+              label,
+              style: theme.textTheme.bodyMedium?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
               ),
             ),
+          ),
+          Expanded(
+            child: Padding(
+              padding: const EdgeInsets.only(top: 1),
+              child: Text(value, style: theme.textTheme.bodyMedium),
+            ),
+          ),
+          if (copyValue != null && copyValue.isNotEmpty)
+            IconButton(
+              tooltip: '复制$label',
+              icon: const Icon(Icons.copy_outlined, size: 18),
+              visualDensity: VisualDensity.compact,
+              onPressed: () => _copy(copyValue),
+            ),
+          ?trailing,
         ],
       ),
     );

@@ -3,6 +3,7 @@ import 'package:id_wallet/models/document.dart';
 import 'package:id_wallet/services/ocr/ocr_models.dart';
 import 'package:id_wallet/services/ocr/parser_registry.dart';
 import 'package:id_wallet/services/ocr/parsers/bank_card_parser.dart';
+import 'package:id_wallet/services/ocr/type_detector.dart';
 import 'package:id_wallet/services/ocr/validators.dart';
 
 /// 测试用识别行（置信度 0.9，除非特别指定）。
@@ -411,6 +412,178 @@ void main() {
       final applied = applyParsedToRecord(doc, parsed);
       expect(applied.number, '6222021234567894');
       expect(applied.expiryDate, DateTime(2028, 9, 30));
+    });
+  });
+
+  group('智能填入去脏数据', () {
+    test('签发机关重复前缀被剥离', () {
+      final parsed = parseOcr(
+        'id_card',
+        lines(['签发机关：签发机关北京市公安局东城分局']),
+      );
+      expect(parsed.valueOf('authority'), '北京市公安局东城分局');
+    });
+
+    test('姓名含乱码字符时乱码被去掉', () {
+      final parsed = parseOcr(
+        'id_card',
+        lines(['姓名张�三']),
+      );
+      expect(parsed.valueOf('name'), '张三');
+      expect(parsed.field('name')?.issue, isNull);
+    });
+  });
+
+  group('日期跨行识别', () {
+    test('出生日期拆成两行能拼回', () {
+      final parsed = parseOcr(
+        'id_card',
+        lines(['出生1990年5月', '12日']),
+      );
+      expect(parsed.valueOf('birth_date'), '1990-05-12');
+    });
+
+    test('带空格的日期能解析', () {
+      final parsed = parseOcr(
+        'id_card',
+        lines(['出生 1990 年 5 月 12 日']),
+      );
+      expect(parsed.valueOf('birth_date'), '1990-05-12');
+    });
+
+    test('有效期限拆成两行能拼回，格式保持原样', () {
+      final parsed = parseOcr(
+        'id_card',
+        lines(['有效期限2016.01.01-', '2026.01.01']),
+      );
+      expect(parsed.valueOf('valid_period'), '2016.01.01-2026.01.01');
+    });
+  });
+
+  group('地址跨行识别', () {
+    test('住址拆成两行拼成完整地址', () {
+      final parsed = parseOcr(
+        'id_card',
+        lines(['住址北京市东城区东华门', '大街1号']),
+      );
+      expect(parsed.valueOf('address'), '北京市东城区东华门大街1号');
+    });
+
+    test('下一行是公民身份号码时不被误拼', () {
+      final parsed = parseOcr(
+        'id_card',
+        lines([
+          '住址北京市东城区东华门',
+          '大街1号',
+          '公民身份号码110101199001011237',
+        ]),
+      );
+      expect(parsed.valueOf('address'), '北京市东城区东华门大街1号');
+      expect(parsed.valueOf('id_number'), '110101199001011237');
+    });
+
+    test('住址后紧跟字段标签行时不续拼', () {
+      final parsed = parseOcr(
+        'id_card',
+        lines(['住址北京市', '公民身份号码110101199001011237']),
+      );
+      expect(parsed.valueOf('address'), '北京市');
+    });
+  });
+
+  group('证件类型自动识别', () {
+    test('身份证', () {
+      expect(
+        detectDocumentType([
+          '姓名张三',
+          '性别男',
+          '民族汉',
+          '出生1990年1月1日',
+          '住址北京市东城区东华门大街1号',
+          '公民身份号码110101199001011237',
+          '签发机关北京市公安局东城分局',
+          '有效期限2016.01.01-2026.01.01',
+        ]),
+        'id_card',
+      );
+    });
+
+    test('护照', () {
+      expect(
+        detectDocumentType([
+          '姓名王小明',
+          'WANG XIAOMING',
+          '护照号码E12345678',
+          '性别女',
+          '出生日期1988年3月5日',
+          '出生地点北京',
+          '签发地点北京',
+          '签发日期2018年4月1日',
+          '有效期至2028年3月31日',
+        ]),
+        'passport',
+      );
+    });
+
+    test('驾驶证', () {
+      expect(
+        detectDocumentType([
+          '姓名张三',
+          '证号110101199001011237',
+          '性别男',
+          '出生日期1990年1月1日',
+          '住址北京市东城区东华门大街1号',
+          '准驾车型C1',
+          '初次领证日期2010年5月20日',
+          '有效期限2016.05.20-2026.05.20',
+          '签发机关北京市公安局公安交通管理局',
+        ]),
+        'driver_license',
+      );
+    });
+
+    test('银行卡', () {
+      expect(
+        detectDocumentType([
+          '中国工商银行',
+          '6222 0212 3456 7894',
+          'ZHANG SAN',
+          '有效期 09/28',
+        ]),
+        'bank_card',
+      );
+    });
+
+    test('社保卡', () {
+      expect(
+        detectDocumentType([
+          '姓名张三',
+          '社会保障号码110101199001011237',
+          '发卡日期2020年1月10日',
+          '有效期2020年01月至2030年01月',
+          '发卡机构北京市社会保障卡服务中心',
+        ]),
+        'social_security',
+      );
+    });
+
+    test('户口本', () {
+      expect(
+        detectDocumentType([
+          '户主姓名张大山',
+          '户号123456789',
+          '住址北京市朝阳区建国路1号',
+          '签发机关北京市公安局朝阳分局',
+          '签发日期2020年6月1日',
+          '户别家庭户',
+        ]),
+        'household',
+      );
+    });
+
+    test('模糊输入无法判断返回 null', () {
+      expect(detectDocumentType(['姓名张三']), isNull);
+      expect(detectDocumentType([]), isNull);
     });
   });
 }

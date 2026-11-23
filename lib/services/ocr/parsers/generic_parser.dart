@@ -31,14 +31,14 @@ class GenericParser extends DocumentParser {
         ParsedField(
           key: 'number',
           label: '号码',
-          value: numberHit.value,
+          value: cleanFieldValue(numberHit.value),
           confidence: numberHit.confidence,
         ),
       if (dateHit != null)
         ParsedField(
           key: 'date',
           label: '日期',
-          value: dateHit.value,
+          value: cleanFieldValue(dateHit.value),
           confidence: dateHit.confidence,
           issue: validateDateText(dateHit.value),
         ),

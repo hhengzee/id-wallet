@@ -27,7 +27,7 @@ class DriverLicenseParser extends DocumentParser {
       return ParsedField(
         key: key,
         label: defOf(typeKey, key).label,
-        value: hit.value,
+        value: cleanFieldValue(hit.value),
         confidence: hit.confidence,
         issue: validateDateText(hit.value),
       );

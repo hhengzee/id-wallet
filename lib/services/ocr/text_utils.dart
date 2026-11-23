@@ -26,8 +26,119 @@ String normalizeLine(String line) =>
 String joinLines(List<OcrLine> lines) =>
     lines.map((l) => normalizeLine(l.text)).where((t) => t.isNotEmpty).join('\n');
 
+/// 字段标签前缀（按长度降序排列，保证先剥离最长的标签，
+/// 如“出生日期”优先于“出生”、“有效期至”优先于“有效期”）。
+const List<String> _fieldLabels = [
+  // 6 字
+  '公民身份号码',
+  '社会保障号码',
+  '初次领证日期',
+  '与户主的关系',
+  // 5 字
+  '与户主关系',
+  // 4 字
+  '出生日期',
+  '签发机关',
+  '发证机关',
+  '签发地点',
+  '出生地点',
+  '有效期限',
+  '有效期至',
+  '户主姓名',
+  '准驾车型',
+  '初次领证',
+  '发卡日期',
+  '发卡机构',
+  '发卡单位',
+  '证件号码',
+  '身份证号',
+  '护照号码',
+  '签发日期',
+  // 3 字
+  '现住址',
+  '签发地',
+  '出生地',
+  '有效期',
+  '持卡人',
+  // 2 字
+  '姓名',
+  '性别',
+  '民族',
+  '出生',
+  '住址',
+  '地址',
+  '户号',
+  '户别',
+  '户主',
+  '发卡',
+];
+
+/// 清洗一个字段值：去掉乱码字符（U+FFFD 等）与控制字符（含零宽字符），
+/// 剥离值开头重复出现的字段标签前缀（标签后可跟冒号/空格，最多剥离 3 次），
+/// 把连续空白折叠成单个空格。
+///
+/// 号码类字段（身份证号、卡号等）本身不含标签与乱码，清洗是 no-op。
+String cleanFieldValue(String value) {
+  // 去掉 U+FFFD（�）、零宽字符、控制字符。
+  var v = value.replaceAll(
+    RegExp(r'[\uFFFD\u200B-\u200D\uFEFF\u0000-\u001F\u007F-\u009F]'),
+    '',
+  );
+  v = v.trim();
+  for (var i = 0; i < 3; i++) {
+    // 标签前可能有冒号/空格分隔符，先去掉再判断标签。
+    v = v.replaceAll(RegExp(r'^[:：\s·•\-]+'), '').trim();
+    var stripped = false;
+    for (final label in _fieldLabels) {
+      if (v.startsWith(label)) {
+        v = v
+            .substring(label.length)
+            .replaceAll(RegExp(r'^[:：\s·•\-]+'), '')
+            .trim();
+        stripped = true;
+        break;
+      }
+    }
+    if (!stripped) break;
+  }
+  v = v.replaceAll(RegExp(r'\s+'), ' ').trim();
+  return v;
+}
+
+/// 把日期文本归一化为零填充中文格式，如“1990年5月12日”→“1990年05月12日”。
+/// 解析失败时返回原值。
+String normalizeDateText(String raw) {
+  final parsed = parseDateText(raw);
+  if (parsed == null) return raw;
+  return '${parsed.year}年${parsed.month.toString().padLeft(2, '0')}月${parsed.day.toString().padLeft(2, '0')}日';
+}
+
+/// 全文去空白拼接：各行归一化后去掉全部空白拼成一段，
+/// 用于日期/有效期限被拆行或中间插空格时的跨行匹配。
+String _compactText(List<OcrLine> lines) => lines
+    .map((l) => normalizeLine(l.text))
+    .join('')
+    .replaceAll(RegExp(r'\s+'), '');
+
+/// 跨行匹配的置信度：取包含该匹配年份数字的那一行的置信度；
+/// 找不到则取全部行的最低置信度。
+double _crossLineConfidence(List<OcrLine> lines, String matched) {
+  final yearMatch = RegExp(r'\d{4}').firstMatch(matched);
+  if (yearMatch != null) {
+    final year = yearMatch.group(0)!;
+    for (final line in lines) {
+      if (normalizeLine(line.text).contains(year)) {
+        return line.confidence;
+      }
+    }
+  }
+  if (lines.isEmpty) return 0;
+  return lines.map((l) => l.confidence).reduce((a, b) => a < b ? a : b);
+}
+
 /// 查找某标签所在的行，返回该行去掉标签后的内容（以及该行置信度）。
 /// 如在“姓名张三”中找标签“姓名”得到“张三”。
+/// 返回值经过 [cleanFieldValue] 清洗（去乱码、剥离重复标签前缀）。
 ({String value, double confidence})? valueAfterLabel(
   List<OcrLine> lines,
   List<String> labels,
@@ -40,6 +151,8 @@ String joinLines(List<OcrLine> lines) =>
       var rest = text.substring(idx + label.length);
       // 去掉标签与值之间的冒号、空格、分隔符。
       rest = rest.replaceAll(RegExp(r'^[:：\s·•\-]+'), '').trim();
+      if (rest.isEmpty) continue;
+      rest = cleanFieldValue(rest);
       if (rest.isEmpty) continue;
       // 同行可能还有下一个字段，只取第一个字段值：按常见分隔截断。
       return (value: rest, confidence: line.confidence);
@@ -97,6 +210,9 @@ String joinLines(List<OcrLine> lines) =>
 }
 
 /// 查找日期：yyyy 年 M 月 d 日 / yyyy-MM-dd / yyyy/MM/dd / yyyy.MM.dd。
+/// 先逐行匹配；逐行匹配不到时，对全文去空白拼接后再匹配
+/// （日期被拆成多行或中间插空格时能拼回），匹配结果归一化为
+/// 零填充中文格式。
 ({String value, double confidence})? findDate(
   List<OcrLine> lines, {
   List<String>? afterLabels,
@@ -113,12 +229,39 @@ String joinLines(List<OcrLine> lines) =>
         return (value: m.group(0)!, confidence: hit.confidence);
       }
     }
+    // 跨行兜底：在拼接后的全文里找“标签+日期”。
+    final compact = _compactText(lines);
+    for (final label in afterLabels) {
+      final idx = compact.indexOf(label);
+      if (idx < 0) continue;
+      final after = compact.substring(idx + label.length);
+      final m = pattern.firstMatch(after);
+      if (m != null) {
+        final matched = m.group(0)!;
+        return (
+          value: normalizeDateText(matched),
+          confidence: _crossLineConfidence(lines, matched),
+        );
+      }
+    }
     return null;
   }
-  return firstMatchInLines(lines, pattern);
+  final perLine = firstMatchInLines(lines, pattern);
+  if (perLine != null) return perLine;
+  // 跨行兜底：全文去空白拼接后匹配。
+  final compact = _compactText(lines);
+  final m = pattern.firstMatch(compact);
+  if (m == null) return null;
+  final matched = m.group(0)!;
+  return (
+    value: normalizeDateText(matched),
+    confidence: _crossLineConfidence(lines, matched),
+  );
 }
 
 /// 查找有效期限：起止日期或“长期”。
+/// 先逐行匹配；逐行匹配不到时，对全文去空白拼接后再匹配
+/// （有效期限被拆成两行时能拼回）。返回值格式保持原样。
 ({String value, double confidence})? findPeriod(List<OcrLine> lines) {
   final datePattern =
       r'\d{4}年\d{1,2}月\d{1,2}日|\d{4}[-/.]\d{1,2}[-/.]\d{1,2}';
@@ -127,6 +270,16 @@ String joinLines(List<OcrLine> lines) =>
   );
   final found = firstMatchInLines(lines, periodPattern);
   if (found != null) return found;
+  // 跨行兜底：全文去空白拼接后匹配。
+  final compact = _compactText(lines);
+  final m = periodPattern.firstMatch(compact);
+  if (m != null) {
+    final matched = m.group(0)!;
+    return (
+      value: matched,
+      confidence: _crossLineConfidence(lines, matched),
+    );
+  }
   // 单独出现“长期”时也算有效期限。
   for (final line in lines) {
     final text = normalizeLine(line.text);
@@ -171,25 +324,95 @@ String joinLines(List<OcrLine> lines) =>
   return null;
 }
 
-/// 查找住址：标签后的整行内容。
+/// 下一字段的标签开头（用于截断地址延续行）。
+bool _startsWithFieldLabel(String text) {
+  const labels = [
+    '公民身份号码',
+    '社会保障号码',
+    '初次领证日期',
+    '与户主的关系',
+    '与户主关系',
+    '出生日期',
+    '签发机关',
+    '发证机关',
+    '签发地点',
+    '出生地点',
+    '有效期限',
+    '有效期至',
+    '户主姓名',
+    '准驾车型',
+    '初次领证',
+    '发卡日期',
+    '发卡机构',
+    '发卡单位',
+    '证件号码',
+    '身份证号',
+    '护照号码',
+    '签发日期',
+    '现住址',
+    '签发地',
+    '出生地',
+    '有效期',
+    '持卡人',
+    '姓名',
+    '性别',
+    '民族',
+    '出生',
+    '住址',
+    '地址',
+    '户号',
+    '户别',
+    '户主',
+    '发卡',
+    '证号',
+  ];
+  return labels.any(text.startsWith);
+}
+
+/// 查找住址：标签后的整行内容，并把后面连续的地址延续行拼进来。
+/// 延续行直接拼接不加空格，直到遇到下一字段标签开头的行、
+/// 15 位以上纯数字行（号码行）或空行；总长度上限 80 字、最多续 3 行。
+/// 标签行本身的值为空时也从下一行开始拼。
 ({String value, double confidence})? findAddress(List<OcrLine> lines) {
-  final hit = valueAfterLabel(lines, ['住址', '地址', '现住址']);
-  if (hit == null) return null;
-  // 住址可能跨行：把同行内容与下一行中文内容拼接（上限 60 字）。
-  var value = hit.value;
-  if (value.length < 8) {
-    final idx = lines.indexWhere(
-      (l) => normalizeLine(l.text).contains('住址') ||
-          normalizeLine(l.text).contains('地址'),
-    );
-    if (idx >= 0 && idx + 1 < lines.length) {
-      final next = normalizeLine(lines[idx + 1].text);
-      if (next.isNotEmpty && RegExp(r'^[\u4e00-\u9fa5]').hasMatch(next)) {
-        value = '$value$next';
-      }
+  const labels = ['现住址', '住址', '地址'];
+  var labelIdx = -1;
+  var value = '';
+  for (var i = 0; i < lines.length; i++) {
+    final text = normalizeLine(lines[i].text);
+    for (final label in labels) {
+      final idx = text.indexOf(label);
+      if (idx < 0) continue;
+      var rest = text.substring(idx + label.length);
+      rest = rest.replaceAll(RegExp(r'^[:：\s·•\-]+'), '').trim();
+      labelIdx = i;
+      value = cleanFieldValue(rest);
+      break;
     }
+    if (labelIdx >= 0) break;
   }
-  return (value: value, confidence: hit.confidence);
+  if (labelIdx < 0) return null;
+
+  var appended = 0;
+  for (var j = labelIdx + 1; j < lines.length && appended < 3; j++) {
+    final next = normalizeLine(lines[j].text);
+    if (next.isEmpty) break;
+    // 下一字段标签开头的行：截断，不误拼。
+    if (_startsWithFieldLabel(next)) break;
+    // 15 位以上纯数字行（号码行）：截断。
+    final compactNext = next.replaceAll(RegExp(r'\s+'), '');
+    if (RegExp(r'^\d{15,}$').hasMatch(compactNext)) break;
+    // 地址延续行应以汉字或数字开头（如“大街1号”）；其他内容不拼。
+    if (!RegExp(r'^[\u4e00-\u9fa5\d]').hasMatch(next)) break;
+    final combined = '$value${cleanFieldValue(next)}';
+    if (combined.length > 80) {
+      value = combined.substring(0, 80);
+      break;
+    }
+    value = combined;
+    appended++;
+  }
+  if (value.isEmpty) return null;
+  return (value: value, confidence: lines[labelIdx].confidence);
 }
 
 /// 查找签发机关 / 发证机关 / 签发地点。

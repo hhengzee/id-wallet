@@ -1,0 +1,147 @@
+import 'ocr_models.dart';
+import 'text_utils.dart';
+import 'validators.dart';
+
+/// 证件类型自动识别（纯函数，可单元测试）。
+///
+/// 对 6 种内置类型打分，分数最高者胜出；最高分低于 30 分、
+/// 或最高分与第二名打平时返回 null（无法判断，留给用户手动选）。
+///
+/// 打分说明（以任务给出的参考分为基础，驾驶证侧做了微调）：
+/// 驾驶证样本同时含合法身份证号与“住址+签发机关”“有效期限”，
+/// 按参考分会被身份证（65 分）压过驾驶证（60 分），故把
+/// “准驾车型”由 25 提到 30、“初次领证”由 15 提到 20，
+/// 并加“证号”标签 10 分（身份证用“公民身份号码”而不用“证号”），
+/// 使驾驶证样本以 80 分胜出，身份证样本仍以 95 分胜出。
+String? detectDocumentType(List<String> lines) {
+  final ocrLines =
+      lines.map((s) => OcrLine(text: s, confidence: 1.0)).toList();
+  final normalized = ocrLines.map((l) => normalizeLine(l.text)).toList();
+  final joined = normalized.join('\n');
+  final upperJoined = joined.toUpperCase();
+
+  bool contains(String needle) => joined.contains(needle);
+
+  // 合法 18/15 位身份证号（各类型共用）。
+  final idHit = findIdNumber(ocrLines);
+  final hasValidId =
+      idHit != null && validateIdNumber(idHit.value) == null;
+
+  // 护照号码。
+  final passportHit = findPassportNumber(ocrLines);
+  final hasValidPassport = passportHit != null &&
+      validatePassportNumber(passportHit.value) == null;
+
+  // 银行卡号：先过 Luhn 校验再加分，且是合法身份证号的数字串不算卡号，
+  // 避免把身份证号误判成卡号。
+  var hasValidBankCard = false;
+  final cardHit = findBankCardNumber(ocrLines);
+  if (cardHit != null &&
+      validateBankCardNumber(cardHit.value) == null &&
+      validateIdNumber(cardHit.value) != null) {
+    hasValidBankCard = true;
+  }
+
+  const bankNames = [
+    '工商银行',
+    '农业银行',
+    '建设银行',
+    '中国银行',
+    '招商银行',
+    '邮政储蓄',
+    '交通银行',
+    '兴业银行',
+    '华夏银行',
+    '光大银行',
+    '广发银行',
+    '民生银行',
+    '平安银行',
+    '中信银行',
+    '浦发银行',
+    '上海银行',
+    '北京银行',
+  ];
+  final hasBankName = bankNames.any(joined.contains);
+
+  // MM/YY 有效期：含“有效”的行里出现月/年（如 09/28）。
+  var hasMonthYearExpiry = false;
+  for (final text in normalized) {
+    if (!text.contains('有效')) continue;
+    if (RegExp(r'\b(0[1-9]|1[0-2])[/\-](\d{2})\b').hasMatch(text)) {
+      hasMonthYearExpiry = true;
+      break;
+    }
+  }
+
+  // MRZ 行（以 P<CHN 开头）。
+  final hasMrz = normalized.any(
+    (t) => t.trim().startsWith('P<CHN'),
+  );
+
+  final scores = <String, int>{};
+
+  // 身份证。
+  var idCard = 0;
+  if (hasValidId) idCard += 50;
+  if (contains('公民身份号码')) idCard += 20;
+  if (contains('民族')) idCard += 10;
+  if (contains('住址') && contains('签发机关')) idCard += 10;
+  if (contains('有效期限')) idCard += 5;
+  scores['id_card'] = idCard;
+
+  // 护照。
+  var passport = 0;
+  if (contains('护照') || upperJoined.contains('PASSPORT')) passport += 30;
+  if (hasValidPassport) passport += 40;
+  if (contains('出生地点')) passport += 10;
+  if (contains('签发地点')) passport += 10;
+  if (hasMrz) passport += 40;
+  scores['passport'] = passport;
+
+  // 驾驶证。
+  var driverLicense = 0;
+  if (contains('驾驶证') || upperJoined.contains('DRIVING')) {
+    driverLicense += 30;
+  }
+  if (contains('准驾车型')) driverLicense += 30;
+  if (contains('初次领证')) driverLicense += 20;
+  if (hasValidId) driverLicense += 20;
+  if (contains('证号')) driverLicense += 10;
+  scores['driver_license'] = driverLicense;
+
+  // 银行卡。
+  var bankCard = 0;
+  if (hasValidBankCard) bankCard += 50;
+  if (hasBankName) bankCard += 20;
+  if (hasMonthYearExpiry) bankCard += 10;
+  scores['bank_card'] = bankCard;
+
+  // 社保卡。
+  var socialSecurity = 0;
+  if (contains('社会保障')) socialSecurity += 30;
+  if (contains('社会保障号码')) socialSecurity += 20;
+  if (hasValidId) socialSecurity += 20;
+  if (contains('发卡机构') || contains('发卡单位')) {
+    socialSecurity += 10;
+  }
+  if (contains('发卡日期')) socialSecurity += 5;
+  scores['social_security'] = socialSecurity;
+
+  // 户口本。
+  var household = 0;
+  if (contains('户口本') || contains('居民户口簿')) household += 30;
+  if (contains('户号')) household += 25;
+  if (contains('户主')) household += 15;
+  if (contains('户别')) household += 15;
+  if (contains('与户主关系') || contains('与户主的关系')) {
+    household += 15;
+  }
+  scores['household'] = household;
+
+  final ranked = scores.entries.toList()
+    ..sort((a, b) => b.value.compareTo(a.value));
+  final best = ranked.first;
+  if (best.value < 30) return null;
+  if (ranked.length > 1 && ranked[1].value == best.value) return null;
+  return best.key;
+}

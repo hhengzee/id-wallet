@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../models/document.dart';
 import '../services/document_repository.dart';
@@ -8,8 +9,11 @@ import '../services/ocr/ocr_flow.dart';
 import '../services/ocr/parser_base.dart';
 import '../services/ocr/parser_registry.dart';
 import '../services/ocr/schemas.dart';
+import '../services/photo_add_flow.dart';
+import '../services/photo_share.dart';
 import '../utils/format.dart';
 import '../widgets/document_card.dart';
+import '../widgets/glass.dart';
 import 'document_edit_screen.dart';
 
 /// 证件详情：上半部分像卡片的正面（渐变卡 + 信息），下半部分是证件照片。
@@ -98,12 +102,20 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
       ),
     );
     if (kind == null) return;
-    DocumentPhoto? photo;
-    if (kind == ImageSourceKind.camera) {
-      photo = await _repo.addPhotoFromCamera(_doc.id, _nextPhotoLabel());
-    } else {
-      photo = await _repo.addPhotoFromGallery(_doc.id, _nextPhotoLabel());
-    }
+    final pickedKind = kind;
+    // 选图可能要等 iCloud 下载原图：显示等待状态，失败时给明确提示。
+    final photo = await PhotoAddFlow.pickWithProgress<DocumentPhoto>(
+      context,
+      progressLabel: pickedKind == ImageSourceKind.camera
+          ? '正在处理照片…'
+          : '正在从 iCloud 下载原图…',
+      pick: () async {
+        if (pickedKind == ImageSourceKind.camera) {
+          return _repo.addPhotoFromCamera(_doc.id, _nextPhotoLabel());
+        }
+        return _repo.addPhotoFromGallery(_doc.id, _nextPhotoLabel());
+      },
+    );
     await _load();
     // 新照片自动做本机 OCR 识别，结构化字段合并到本条记录。
     if (photo != null && mounted) {
@@ -141,6 +153,41 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
     _load();
   }
 
+  /// 复制一段文字到剪贴板并提示。
+  Future<void> _copyText(String value) async {
+    if (value.isEmpty) return;
+    await Clipboard.setData(ClipboardData(text: value));
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('已复制')),
+    );
+  }
+
+  /// 复制全部信息：核心字段 + 识别字段，一行一条“标签：值”。
+  Future<void> _copyAll() async {
+    final lines = <String>[
+      '证件类型：$_typeName',
+      '证件名称：${_doc.label}',
+      if (_doc.number.isNotEmpty) '证件号码：${_doc.number}',
+      if (_doc.issueDate != null) '签发日期：${formatDate(_doc.issueDate)}',
+      if (_doc.expiryDate != null) '有效期至：${formatDate(_doc.expiryDate)}',
+      if (_doc.notes.isNotEmpty) '备注：${_doc.notes}',
+    ];
+    final schema =
+        documentFieldSchemas[_doc.typeId] ?? genericFieldSchema;
+    for (final def in schema) {
+      final value = _doc.fields[def.key];
+      if (value == null || value.isEmpty) continue;
+      lines.add('${def.label}：$value');
+    }
+    for (final entry in _doc.fields.entries) {
+      if (schema.any((d) => d.key == entry.key)) continue;
+      if (entry.value.isEmpty) continue;
+      lines.add('${entry.key}：${entry.value}');
+    }
+    await _copyText(lines.join('\n'));
+  }
+
   Future<void> _deleteDoc() async {
     final confirm = await showDialog<bool>(
       context: context,
@@ -175,6 +222,19 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
       appBar: AppBar(
         title: Text(_doc.label),
         actions: [
+          Builder(
+            builder: (buttonContext) => IconButton(
+              tooltip: '分享照片',
+              icon: const Icon(Icons.share_outlined),
+              onPressed: _photos.isEmpty
+                  ? null
+                  : () => PhotoShare.sharePhotos(
+                        buttonContext,
+                        _photos.map((p) => p.path).toList(),
+                        subject: _doc.label,
+                      ),
+            ),
+          ),
           IconButton(
             tooltip: '编辑',
             icon: const Icon(Icons.edit_outlined),
@@ -197,20 +257,25 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
                   doc: _doc,
                   typeName: _typeName,
                   typeIcon: _typeIcon,
+                  title: cardTitleFor(_doc, _typeName),
                   showNumber: _showNumber,
                   heroTag: 'card-${_doc.id}',
                 ),
                 const SizedBox(height: 20),
                 // 信息列表（iOS 分组列表风格）。
                 _infoCard(context, [
-                  _infoRow(context, '证件类型', _typeName),
-                  _infoRow(context, '证件名称', _doc.label),
+                  _infoRow(context, '证件类型', _typeName,
+                      copyValue: _typeName),
+                  _infoRow(context, '证件名称', _doc.label,
+                      copyValue: _doc.label),
                   _infoRow(
                     context,
                     '证件号码',
                     _showNumber
                         ? (_doc.number.isEmpty ? '未填写' : _doc.number)
                         : maskNumber(_doc.number),
+                    copyValue:
+                        _doc.number.isEmpty ? null : _doc.number,
                     trailing: _doc.number.isEmpty
                         ? null
                         : IconButton(
@@ -224,12 +289,17 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
                                 () => _showNumber = !_showNumber),
                           ),
                   ),
-                  _infoRow(
-                      context, '签发日期', formatDate(_doc.issueDate)),
+                  _infoRow(context, '签发日期', formatDate(_doc.issueDate),
+                      copyValue: _doc.issueDate == null
+                          ? null
+                          : formatDate(_doc.issueDate)),
                   _infoRow(
                     context,
                     '有效期至',
                     formatDate(_doc.expiryDate),
+                    copyValue: _doc.expiryDate == null
+                        ? null
+                        : formatDate(_doc.expiryDate),
                     valueColor: _doc.isExpiringSoon
                         ? theme.colorScheme.error
                         : null,
@@ -238,7 +308,8 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
                         : expiryText(_doc.expiryDate),
                   ),
                   if (_doc.notes.isNotEmpty)
-                    _infoRow(context, '备注', _doc.notes),
+                    _infoRow(context, '备注', _doc.notes,
+                        copyValue: _doc.notes),
                 ]),
                 // OCR 结构化识别字段（有问题的字段橙色报错）。
                 if (_doc.fields.isNotEmpty) ...[
@@ -255,14 +326,25 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
                   ]),
                 ],
                 const SizedBox(height: 20),
-                // 信息列表最下方的“修改”按钮。
-                SizedBox(
-                  width: double.infinity,
-                  child: FilledButton.icon(
-                    onPressed: _openEdit,
-                    icon: const Icon(Icons.edit_outlined),
-                    label: const Text('修改'),
-                  ),
+                // 信息列表最下方的“复制全部 / 修改”按钮。
+                Row(
+                  children: [
+                    Expanded(
+                      child: GlassButton(
+                        label: '复制全部',
+                        icon: Icons.copy_outlined,
+                        onPressed: _copyAll,
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: FilledButton.icon(
+                        onPressed: _openEdit,
+                        icon: const Icon(Icons.edit_outlined),
+                        label: const Text('修改'),
+                      ),
+                    ),
+                  ],
                 ),
                 const SizedBox(height: 24),
                 Row(
@@ -283,14 +365,11 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
                 ),
                 const SizedBox(height: 12),
                 if (_photos.isEmpty)
-                  Container(
-                    padding: const EdgeInsets.all(20),
-                    decoration: BoxDecoration(
-                      color: theme.colorScheme.surfaceContainerHighest
-                          .withValues(alpha: 0.5),
-                      borderRadius: BorderRadius.circular(14),
-                    ),
-                    child: const Text(
+                  const GlassContainer(
+                    borderRadius: 14,
+                    blurSigma: 14,
+                    padding: EdgeInsets.all(20),
+                    child: Text(
                       '还没有照片。建议拍摄证件正反面，照片只保存在本机。',
                       textAlign: TextAlign.center,
                     ),
@@ -432,6 +511,11 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
                               TextStyle(color: Colors.orange, fontSize: 12),
                         ),
                       ],
+                      IconButton(
+                        tooltip: '复制$label',
+                        icon: const Icon(Icons.copy_outlined, size: 20),
+                        onPressed: () => _copyText(value),
+                      ),
                     ],
                   ),
                 ),
@@ -454,13 +538,9 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
   }
 
   Widget _infoCard(BuildContext context, List<Widget> rows) {
-    final theme = Theme.of(context);
-    return Container(
-      decoration: BoxDecoration(
-        color: theme.colorScheme.surfaceContainerHighest
-            .withValues(alpha: 0.45),
-        borderRadius: BorderRadius.circular(14),
-      ),
+    return GlassContainer(
+      borderRadius: 14,
+      blurSigma: 14,
       child: Column(children: rows),
     );
   }
@@ -472,6 +552,7 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
     Widget? trailing,
     Color? valueColor,
     String? subValue,
+    String? copyValue,
   }) {
     final theme = Theme.of(context);
     return Padding(
@@ -514,6 +595,12 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
               ],
             ),
           ),
+          if (copyValue != null && copyValue.isNotEmpty)
+            IconButton(
+              tooltip: '复制$label',
+              icon: const Icon(Icons.copy_outlined, size: 20),
+              onPressed: () => _copyText(copyValue),
+            ),
           ?trailing,
         ],
       ),
@@ -618,6 +705,31 @@ class _PhotoViewerState extends State<_PhotoViewer> {
     if (mounted) Navigator.of(context).pop();
   }
 
+  Future<void> _shareCurrent(BuildContext buttonContext) async {
+    final photo = _photos[_index];
+    await PhotoShare.sharePhotos(buttonContext, [photo.path]);
+  }
+
+  Future<void> _saveCurrent() async {
+    final photo = _photos[_index];
+    try {
+      final saved = await PhotoShare.saveToAlbum(photo.path);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(saved
+              ? '已保存到相册'
+              : '没有相册写入权限，请在系统设置里允许后重试'),
+        ),
+      );
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('保存失败，请重试')),
+      );
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -627,6 +739,18 @@ class _PhotoViewerState extends State<_PhotoViewer> {
         foregroundColor: Colors.white,
         title: Text('${_index + 1} / ${_photos.length}'),
         actions: [
+          Builder(
+            builder: (buttonContext) => IconButton(
+              tooltip: '分享',
+              icon: const Icon(Icons.share_outlined),
+              onPressed: () => _shareCurrent(buttonContext),
+            ),
+          ),
+          IconButton(
+            tooltip: '保存到相册',
+            icon: const Icon(Icons.download_outlined),
+            onPressed: _saveCurrent,
+          ),
           IconButton(
             tooltip: '改标注',
             icon: const Icon(Icons.edit_outlined),

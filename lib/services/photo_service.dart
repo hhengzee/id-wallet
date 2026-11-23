@@ -1,11 +1,99 @@
 import 'dart:io';
 
+import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:uuid/uuid.dart';
 
 import '../models/document.dart';
+
+/// 添加照片失败的原因分类。
+enum PhotoAddFailureKind {
+  /// 原图在 iCloud 上、尚未下载到本地（开了“优化 iPhone 储存空间”时常见）。
+  icloud,
+
+  /// 相册 / 相机权限被拒绝或受限。
+  permission,
+
+  /// 其他原因。
+  unknown,
+}
+
+/// 添加照片失败：带明确原因与处理办法，不静默失败。
+class PhotoAddFailure implements Exception {
+  const PhotoAddFailure(this.kind, this.message);
+
+  final PhotoAddFailureKind kind;
+
+  /// 展示给用户的中文说明（含处理办法）。
+  final String message;
+
+  static const String icloudMessage =
+      '这张照片的原图还在 iCloud 上，没有下载成功。请先在相册里打开这张照片、等原图下载完成后再添加；也可以连上网络后重试。';
+  static const String icloudMissingFileMessage =
+      '没有取到这张照片的文件。这张照片的原图可能还在 iCloud 上，请先在相册里打开它、等原图下载完成后再添加。';
+  static const String galleryPermissionMessage =
+      '没有相册访问权限。请在系统设置 → 证件收纳里允许访问相册，然后再试一次。';
+  static const String cameraPermissionMessage =
+      '没有相机权限。请在系统设置 → 证件收纳里允许使用相机，然后再试一次。';
+
+  /// 把 image_picker / 文件系统的底层错误翻译成用户能看懂的原因。
+  /// image_picker iOS 端的错误码（image_picker_ios 0.8.13）：
+  /// photo_access_denied / camera_access_denied 为权限拒绝；
+  /// invalid_image 为取图数据失败——相册里只有缩略图、原图在 iCloud 上
+  /// 下不来时走的就是这条（loadDataRepresentation 报错）。
+  factory PhotoAddFailure.fromPickError(Object error) {
+    if (error is PhotoAddFailure) return error;
+    if (error is PlatformException) {
+      switch (error.code) {
+        case 'photo_access_denied':
+        case 'photo_access_restricted':
+          return const PhotoAddFailure(
+              PhotoAddFailureKind.permission, galleryPermissionMessage);
+        case 'camera_access_denied':
+        case 'camera_access_restricted':
+          return const PhotoAddFailure(
+              PhotoAddFailureKind.permission, cameraPermissionMessage);
+        case 'invalid_image':
+          final detail = error.message ?? '';
+          if (detail.contains('Could not decode image data')) {
+            return const PhotoAddFailure(PhotoAddFailureKind.unknown,
+                '这张照片无法读取，请换一张照片试试。');
+          }
+          return const PhotoAddFailure(
+              PhotoAddFailureKind.icloud, icloudMessage);
+        default:
+          if (_looksLikeCloudError(error.message ?? '')) {
+            return const PhotoAddFailure(
+                PhotoAddFailureKind.icloud, icloudMessage);
+          }
+          return const PhotoAddFailure(
+              PhotoAddFailureKind.unknown, '照片添加失败，请重试。');
+      }
+    }
+    if (error is FileSystemException) {
+      return const PhotoAddFailure(
+          PhotoAddFailureKind.icloud, icloudMissingFileMessage);
+    }
+    return const PhotoAddFailure(
+        PhotoAddFailureKind.unknown, '照片添加失败，请重试。');
+  }
+
+  static bool _looksLikeCloudError(String message) {
+    final lower = message.toLowerCase();
+    return lower.contains('icloud') ||
+        lower.contains('cloud') ||
+        lower.contains('download') ||
+        lower.contains('下载') ||
+        lower.contains('network') ||
+        lower.contains('网络') ||
+        lower.contains('phphotoserror');
+  }
+
+  @override
+  String toString() => 'PhotoAddFailure($kind): $message';
+}
 
 /// 证件照片管理：照片只保存在应用沙盒内，不写入系统相册。
 class PhotoService {
@@ -27,6 +115,8 @@ class PhotoService {
 
   /// 把 image_picker 得到的临时文件复制到应用沙盒 photos/ 目录，
   /// 返回 [DocumentPhoto]（不写数据库，由调用方决定何时入库）。
+  /// 临时文件不存在或为空时抛 [PhotoAddFailure]（原图在 iCloud 上没下来
+  /// 时常见），不静默失败。
   Future<DocumentPhoto> copyToSandbox(
       XFile picked, String documentId, String label) async {
     final dir = await _photoDir;
@@ -35,7 +125,17 @@ class PhotoService {
         : p.extension(picked.path);
     final fileName = '${_uuid.v4()}$ext';
     final target = File(p.join(dir.path, fileName));
-    await File(picked.path).copy(target.path);
+    final source = File(picked.path);
+    if (!await source.exists() || await source.length() == 0) {
+      throw const PhotoAddFailure(
+          PhotoAddFailureKind.icloud,
+          PhotoAddFailure.icloudMissingFileMessage);
+    }
+    try {
+      await source.copy(target.path);
+    } on FileSystemException catch (e) {
+      throw PhotoAddFailure.fromPickError(e);
+    }
     return DocumentPhoto(
       id: _uuid.v4(),
       documentId: documentId,
@@ -46,21 +146,36 @@ class PhotoService {
   }
 
   /// 从相机拍照并存入沙盒；用户取消返回 null（不写数据库）。
+  /// 权限拒绝等失败时抛 [PhotoAddFailure]。
   Future<DocumentPhoto?> takePhotoToSandbox(
       String documentId, String label) async {
-    final picked =
-        await _picker.pickImage(source: ImageSource.camera, imageQuality: 85);
-    if (picked == null) return null;
-    return copyToSandbox(picked, documentId, label);
+    try {
+      final picked = await _picker.pickImage(
+          source: ImageSource.camera, imageQuality: 85);
+      if (picked == null) return null;
+      return await copyToSandbox(picked, documentId, label);
+    } on PhotoAddFailure {
+      rethrow;
+    } catch (e) {
+      throw PhotoAddFailure.fromPickError(e);
+    }
   }
 
   /// 从相册选择并存入沙盒；用户取消返回 null（不写数据库）。
+  /// iCloud 原图需要下载：pickImage 会等下载完成或失败，失败时抛
+  /// [PhotoAddFailure]（含 iCloud 指引），不静默失败。
   Future<DocumentPhoto?> pickFromGalleryToSandbox(
       String documentId, String label) async {
-    final picked =
-        await _picker.pickImage(source: ImageSource.gallery, imageQuality: 85);
-    if (picked == null) return null;
-    return copyToSandbox(picked, documentId, label);
+    try {
+      final picked = await _picker.pickImage(
+          source: ImageSource.gallery, imageQuality: 85);
+      if (picked == null) return null;
+      return await copyToSandbox(picked, documentId, label);
+    } on PhotoAddFailure {
+      rethrow;
+    } catch (e) {
+      throw PhotoAddFailure.fromPickError(e);
+    }
   }
 
   /// 从相机拍照，返回存入沙盒后的 [DocumentPhoto]；用户取消返回 null。

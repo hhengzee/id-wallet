@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../services/lock_service.dart';
+import '../widgets/glass.dart';
 import '../widgets/pin_pad.dart';
 
 /// 应用锁屏：面容 ID 优先且必需，PIN 码仅作兜底。
@@ -189,7 +190,9 @@ class _LockScreenState extends State<LockScreen> {
     final theme = Theme.of(context);
     if (_checkingBio) {
       return const Scaffold(
-        body: Center(child: CircularProgressIndicator()),
+        body: GlassBackground(
+          child: Center(child: CircularProgressIndicator()),
+        ),
       );
     }
     if (widget.isSetup) return _buildPinSetup(context, theme);
@@ -197,188 +200,153 @@ class _LockScreenState extends State<LockScreen> {
     return _buildPinUnlock(context, theme);
   }
 
-  Widget _buildBiometric(BuildContext context, ThemeData theme) {
+  /// 锁屏内容统一包在居中的玻璃面板里：
+  /// - 显式 Center + CrossAxisAlignment.center + 各文本 textAlign.center，
+  ///   居中不依赖 Column 的默认对齐；
+  /// - 面板宽度不超过 420，避免大屏上内容拉得过宽。
+  Widget _lockPanel(BuildContext context, List<Widget> children) {
     return Scaffold(
-      body: SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 32),
-          child: Column(
-            children: [
-              const Spacer(),
-              Icon(
-                _isFace ? Icons.face : Icons.fingerprint,
-                size: 72,
-                color: theme.colorScheme.primary,
-              ),
-              const SizedBox(height: 24),
-              Text(
-                '请验证$_bioName',
-                style: theme.textTheme.headlineSmall
-                    ?.copyWith(fontWeight: FontWeight.w600),
-              ),
-              const SizedBox(height: 8),
-              Text(
-                '验证身份后才能查看您的证件',
-                style: theme.textTheme.bodyMedium?.copyWith(
-                  color: theme.colorScheme.onSurfaceVariant,
+      body: GlassBackground(
+        child: SafeArea(
+          child: Center(
+            child: SingleChildScrollView(
+              padding:
+                  const EdgeInsets.symmetric(horizontal: 32, vertical: 24),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 420),
+                child: GlassContainer(
+                  padding: const EdgeInsets.fromLTRB(24, 32, 24, 28),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.center,
+                    children: children,
+                  ),
                 ),
               ),
-              const SizedBox(height: 16),
-              SizedBox(
-                height: 24,
-                child: _error == null
-                    ? null
-                    : Text(
-                        _error!,
-                        style: theme.textTheme.bodyMedium?.copyWith(
-                          color: theme.colorScheme.error,
-                        ),
-                      ),
-              ),
-              const SizedBox(height: 16),
-              FilledButton.icon(
-                onPressed: _busy ? null : _tryBiometric,
-                icon: Icon(_isFace ? Icons.face : Icons.fingerprint),
-                label: Text(_busy ? '验证中…' : '重新验证$_bioName'),
-              ),
-              const Spacer(),
-              Text(
-                '密码与证件数据只保存在本机，不会上传到任何服务器。',
-                textAlign: TextAlign.center,
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: theme.colorScheme.onSurfaceVariant,
-                ),
-              ),
-              const SizedBox(height: 16),
-            ],
+            ),
           ),
         ),
       ),
     );
   }
 
-  Widget _buildPinUnlock(BuildContext context, ThemeData theme) {
-    return Scaffold(
-      body: SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 32),
-          child: Column(
-            children: [
-              const Spacer(),
-              Icon(
-                Icons.lock_outline,
-                size: 56,
-                color: theme.colorScheme.primary,
-              ),
-              const SizedBox(height: 20),
-              Text(
-                '请输入解锁密码',
-                style: theme.textTheme.headlineSmall
-                    ?.copyWith(fontWeight: FontWeight.w600),
-              ),
-              const SizedBox(height: 8),
-              Text(
-                _pinFallbackNote ?? '证件收纳已锁定',
-                textAlign: TextAlign.center,
-                style: theme.textTheme.bodyMedium?.copyWith(
-                  color: theme.colorScheme.onSurfaceVariant,
-                ),
-              ),
-              const SizedBox(height: 12),
-              SizedBox(
-                height: 24,
-                child: _error == null
-                    ? null
-                    : Text(
-                        _error!,
-                        style: theme.textTheme.bodyMedium?.copyWith(
-                          color: theme.colorScheme.error,
-                        ),
-                      ),
-              ),
-              const SizedBox(height: 24),
-              PinPad(
-                enteredLength: _entered.length,
-                onDigit: _onDigit,
-                onDelete: _onDelete,
-                enabled: !_busy,
-              ),
-              const Spacer(),
-              Text(
-                '密码与证件数据只保存在本机，不会上传到任何服务器。',
-                textAlign: TextAlign.center,
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: theme.colorScheme.onSurfaceVariant,
-                ),
-              ),
-              const SizedBox(height: 16),
-            ],
-          ),
-        ),
+  Widget _lockTitle(BuildContext context, ThemeData theme, String text) {
+    return Text(
+      text,
+      textAlign: TextAlign.center,
+      style: theme.textTheme.headlineSmall
+          ?.copyWith(fontWeight: FontWeight.w600),
+    );
+  }
+
+  Widget _lockSubtitle(BuildContext context, ThemeData theme, String text) {
+    return Text(
+      text,
+      textAlign: TextAlign.center,
+      style: theme.textTheme.bodyMedium?.copyWith(
+        color: theme.colorScheme.onSurfaceVariant,
       ),
     );
+  }
+
+  Widget _lockError(BuildContext context, ThemeData theme) {
+    return SizedBox(
+      height: 24,
+      child: _error == null
+          ? null
+          : Text(
+              _error!,
+              textAlign: TextAlign.center,
+              style: theme.textTheme.bodyMedium?.copyWith(
+                color: theme.colorScheme.error,
+              ),
+            ),
+    );
+  }
+
+  Widget _lockFootnote(BuildContext context, ThemeData theme) {
+    return Text(
+      '密码与证件数据只保存在本机，不会上传到任何服务器。',
+      textAlign: TextAlign.center,
+      style: theme.textTheme.bodySmall?.copyWith(
+        color: theme.colorScheme.onSurfaceVariant,
+      ),
+    );
+  }
+
+  Widget _buildBiometric(BuildContext context, ThemeData theme) {
+    return _lockPanel(context, [
+      Icon(
+        _isFace ? Icons.face : Icons.fingerprint,
+        size: 72,
+        color: theme.colorScheme.primary,
+      ),
+      const SizedBox(height: 24),
+      _lockTitle(context, theme, '请验证$_bioName'),
+      const SizedBox(height: 8),
+      _lockSubtitle(context, theme, '验证身份后才能查看您的证件'),
+      const SizedBox(height: 16),
+      _lockError(context, theme),
+      const SizedBox(height: 16),
+      GlassButton(
+        label: _busy ? '验证中…' : '重新验证$_bioName',
+        icon: _isFace ? Icons.face : Icons.fingerprint,
+        onPressed: _busy ? null : _tryBiometric,
+      ),
+      const SizedBox(height: 24),
+      _lockFootnote(context, theme),
+    ]);
+  }
+
+  Widget _buildPinUnlock(BuildContext context, ThemeData theme) {
+    return _lockPanel(context, [
+      Icon(
+        Icons.lock_outline,
+        size: 56,
+        color: theme.colorScheme.primary,
+      ),
+      const SizedBox(height: 20),
+      _lockTitle(context, theme, '请输入解锁密码'),
+      const SizedBox(height: 8),
+      _lockSubtitle(context, theme, _pinFallbackNote ?? '证件收纳已锁定'),
+      const SizedBox(height: 12),
+      _lockError(context, theme),
+      const SizedBox(height: 24),
+      PinPad(
+        enteredLength: _entered.length,
+        onDigit: _onDigit,
+        onDelete: _onDelete,
+        enabled: !_busy,
+      ),
+      const SizedBox(height: 24),
+      _lockFootnote(context, theme),
+    ]);
   }
 
   Widget _buildPinSetup(BuildContext context, ThemeData theme) {
     final title = _firstPin == null ? '设置解锁密码' : '请再输入一次确认';
-    return Scaffold(
-      body: SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 32),
-          child: Column(
-            children: [
-              const Spacer(),
-              Icon(
-                Icons.lock_outline,
-                size: 56,
-                color: theme.colorScheme.primary,
-              ),
-              const SizedBox(height: 20),
-              Text(
-                title,
-                style: theme.textTheme.headlineSmall
-                    ?.copyWith(fontWeight: FontWeight.w600),
-              ),
-              const SizedBox(height: 8),
-              Text(
-                '6 位数字密码，用于保护你的证件信息；面容 ID 不可用时用它解锁',
-                textAlign: TextAlign.center,
-                style: theme.textTheme.bodyMedium?.copyWith(
-                  color: theme.colorScheme.onSurfaceVariant,
-                ),
-              ),
-              const SizedBox(height: 12),
-              SizedBox(
-                height: 24,
-                child: _error == null
-                    ? null
-                    : Text(
-                        _error!,
-                        style: theme.textTheme.bodyMedium?.copyWith(
-                          color: theme.colorScheme.error,
-                        ),
-                      ),
-              ),
-              const SizedBox(height: 24),
-              PinPad(
-                enteredLength: _entered.length,
-                onDigit: _onDigit,
-                onDelete: _onDelete,
-                enabled: !_busy,
-              ),
-              const Spacer(),
-              Text(
-                '密码与证件数据只保存在本机，不会上传到任何服务器。',
-                textAlign: TextAlign.center,
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: theme.colorScheme.onSurfaceVariant,
-                ),
-              ),
-              const SizedBox(height: 16),
-            ],
-          ),
-        ),
+    return _lockPanel(context, [
+      Icon(
+        Icons.lock_outline,
+        size: 56,
+        color: theme.colorScheme.primary,
       ),
-    );
+      const SizedBox(height: 20),
+      _lockTitle(context, theme, title),
+      const SizedBox(height: 8),
+      _lockSubtitle(
+          context, theme, '6 位数字密码，用于保护你的证件信息；面容 ID 不可用时用它解锁'),
+      const SizedBox(height: 12),
+      _lockError(context, theme),
+      const SizedBox(height: 24),
+      PinPad(
+        enteredLength: _entered.length,
+        onDigit: _onDigit,
+        onDelete: _onDelete,
+        enabled: !_busy,
+      ),
+      const SizedBox(height: 24),
+      _lockFootnote(context, theme),
+    ]);
   }
 }

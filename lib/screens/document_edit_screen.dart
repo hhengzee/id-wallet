@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:uuid/uuid.dart';
 
 import '../models/document.dart';
@@ -11,8 +12,10 @@ import '../services/ocr/parser_base.dart';
 import '../services/ocr/parser_registry.dart';
 import '../services/ocr/schemas.dart';
 import '../services/ocr/validators.dart';
+import '../services/photo_add_flow.dart';
 import '../services/photo_service.dart';
 import '../utils/format.dart';
+import '../widgets/glass.dart';
 
 /// 添加 / 编辑证件。照片在保存时才入库；取消时删除已暂存的新照片文件。
 /// 拍照或选图后自动做本机 OCR 识别，结构化字段预填到表单中。
@@ -43,6 +46,10 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
   String? _typeId;
   DateTime? _issueDate;
   DateTime? _expiryDate;
+
+  /// 用户是否手动选过证件类型（下拉选择或新建类型）。
+  /// 没手动选过时，拍照识别后自动判断类型并预选。
+  bool _typeManuallySelected = false;
 
   /// 当前展示的照片（含已入库与新暂存的）。
   List<DocumentPhoto> _photos = [];
@@ -216,13 +223,19 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
 
   Future<void> _addPhoto(ImageSourceKind kind) async {
     final docId = widget.doc?.id ?? 'pending-${_uuid.v4()}';
-    DocumentPhoto? photo;
-    if (kind == ImageSourceKind.camera) {
-      photo = await _photoService.takePhotoToSandbox(docId, _nextPhotoLabel());
-    } else {
-      photo =
-          await _photoService.pickFromGalleryToSandbox(docId, _nextPhotoLabel());
-    }
+    // 选图可能要等 iCloud 下载原图：显示等待状态，失败时给明确提示。
+    final photo = await PhotoAddFlow.pickWithProgress<DocumentPhoto>(
+      context,
+      progressLabel:
+          kind == ImageSourceKind.camera ? '正在处理照片…' : '正在从 iCloud 下载原图…',
+      pick: () async {
+        if (kind == ImageSourceKind.camera) {
+          return _photoService.takePhotoToSandbox(docId, _nextPhotoLabel());
+        }
+        return _photoService.pickFromGalleryToSandbox(
+            docId, _nextPhotoLabel());
+      },
+    );
     if (photo == null || !mounted) return;
     final newPhoto = photo;
     setState(() {
@@ -233,7 +246,29 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
   }
 
   /// 对一张照片做 OCR 识别并合并到表单。
+  /// 新建且用户没手动选过类型时，先自动判断证件类型并预选，
+  /// 再用判断出的类型解析；判断不出则用当前类型解析。
   Future<void> _recognizePhoto(DocumentPhoto photo) async {
+    if (!mounted) return;
+    if (_isNew && !_typeManuallySelected) {
+      final result = await OcrFlow.recognizePhotoAutoType(
+        context,
+        photoPath: photo.path,
+        fallbackTypeKey: _typeId ?? 'id_card',
+      );
+      if (result == null || !mounted) return;
+      if (result.typeKey != _typeId) {
+        final match = _types.where((t) => t.id == result.typeKey);
+        setState(() => _typeId = result.typeKey);
+        if (match.isNotEmpty && mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('已识别为${match.first.name}')),
+          );
+        }
+      }
+      _applyParsed(result.parsed);
+      return;
+    }
     final typeKey = _typeId;
     if (typeKey == null || !mounted) return;
     final parsed = await OcrFlow.recognizePhoto(
@@ -492,6 +527,7 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
     setState(() {
       _types = [..._types, type];
       _typeId = type.id;
+      _typeManuallySelected = true;
     });
     _rebuildFieldControllers();
   }
@@ -628,8 +664,144 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
                 child: ListView(
                   padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
                   children: [
+                    // ---- 添加图片（放最上方）：拍照/选图后自动识别，
+                    // 新建且未手动选类型时自动判断证件类型并预选 ----
+                    GlassContainer(
+                      borderRadius: 20,
+                      blurSigma: 14,
+                      padding: const EdgeInsets.all(16),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              _sectionTitle(context, '证件照片'),
+                              const Spacer(),
+                              FilledButton.tonalIcon(
+                                onPressed: _showAddPhotoSheet,
+                                icon:
+                                    const Icon(Icons.add_a_photo_outlined),
+                                label: const Text('添加照片'),
+                              ),
+                            ],
+                          ),
+                          Text(
+                            shootingTipFor(_typeId ?? ''),
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color:
+                                  theme.colorScheme.onSurfaceVariant,
+                            ),
+                          ),
+                          const SizedBox(height: 12),
+                          if (_photos.isEmpty)
+                            Container(
+                              padding: const EdgeInsets.all(20),
+                              decoration: BoxDecoration(
+                                border: Border.all(
+                                  color: theme.colorScheme.outline
+                                      .withValues(alpha: 0.3),
+                                ),
+                                borderRadius: BorderRadius.circular(12),
+                              ),
+                              child: const Text(
+                                '还没有照片。建议拍摄证件正反面，照片只保存在本机。',
+                                textAlign: TextAlign.center,
+                              ),
+                            )
+                          else
+                            GridView.builder(
+                              shrinkWrap: true,
+                              physics:
+                                  const NeverScrollableScrollPhysics(),
+                              gridDelegate:
+                                  const SliverGridDelegateWithFixedCrossAxisCount(
+                                crossAxisCount: 3,
+                                crossAxisSpacing: 10,
+                                mainAxisSpacing: 10,
+                              ),
+                              itemCount: _photos.length,
+                              itemBuilder: (context, index) {
+                                final photo = _photos[index];
+                                return Stack(
+                                  fit: StackFit.expand,
+                                  children: [
+                                    ClipRRect(
+                                      borderRadius:
+                                          BorderRadius.circular(10),
+                                      child: Image.file(
+                                        File(photo.path),
+                                        fit: BoxFit.cover,
+                                      ),
+                                    ),
+                                    Positioned(
+                                      left: 0,
+                                      right: 0,
+                                      bottom: 0,
+                                      child: Container(
+                                        padding: const EdgeInsets.symmetric(
+                                            horizontal: 6, vertical: 3),
+                                        color: Colors.black54,
+                                        child: Text(
+                                          photo.label,
+                                          style: const TextStyle(
+                                              color: Colors.white,
+                                              fontSize: 12),
+                                          maxLines: 1,
+                                          overflow:
+                                              TextOverflow.ellipsis,
+                                        ),
+                                      ),
+                                    ),
+                                    Positioned(
+                                      top: 2,
+                                      right: 2,
+                                      child: InkWell(
+                                        onTap: () => _removePhoto(photo),
+                                        child: Container(
+                                          padding: const EdgeInsets.all(4),
+                                          decoration: const BoxDecoration(
+                                            color: Colors.black54,
+                                            shape: BoxShape.circle,
+                                          ),
+                                          child: const Icon(Icons.close,
+                                              size: 16,
+                                              color: Colors.white),
+                                        ),
+                                      ),
+                                    ),
+                                    Positioned(
+                                      left: 2,
+                                      bottom: 24,
+                                      child: InkWell(
+                                        onTap: () =>
+                                            _recognizePhoto(photo),
+                                        child: Container(
+                                          padding:
+                                              const EdgeInsets.all(5),
+                                          decoration: const BoxDecoration(
+                                            color: Colors.black54,
+                                            shape: BoxShape.circle,
+                                          ),
+                                          child: const Icon(
+                                              Icons
+                                                  .document_scanner_outlined,
+                                              size: 16,
+                                              color: Colors.white),
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                );
+                              },
+                            ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 20),
                     _sectionTitle(context, '证件类型'),
                     DropdownButtonFormField<String>(
+                      // 类型可能由拍照识别自动改掉：用 key 强制下拉框跟随最新类型。
+                      key: ValueKey('type-$_typeId'),
                       initialValue: _typeId,
                       decoration: const InputDecoration(
                         border: OutlineInputBorder(),
@@ -646,7 +818,10 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
                         if (value == '__new__') {
                           _createCustomType();
                         } else {
-                          setState(() => _typeId = value);
+                          setState(() {
+                            _typeId = value;
+                            _typeManuallySelected = true;
+                          });
                           _rebuildFieldControllers();
                         }
                       },
@@ -672,6 +847,20 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
                         border: const OutlineInputBorder(),
                         hintText: '仅保存在本机，可在详情页打码显示',
                         errorText: _showFieldErrors ? _numberIssue : null,
+                        suffixIcon: IconButton(
+                          tooltip: '复制证件号码',
+                          icon: const Icon(Icons.copy_outlined),
+                          onPressed: () async {
+                            final text = _numberController.text.trim();
+                            if (text.isEmpty) return;
+                            await Clipboard.setData(
+                                ClipboardData(text: text));
+                            if (!context.mounted) return;
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              const SnackBar(content: Text('已复制')),
+                            );
+                          },
+                        ),
                       ),
                       keyboardType: TextInputType.visiblePassword,
                     ),
@@ -749,120 +938,6 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
                         ],
                       ),
                     ],
-                    const SizedBox(height: 24),
-                    Row(
-                      children: [
-                        _sectionTitle(context, '证件照片'),
-                        const Spacer(),
-                        FilledButton.tonalIcon(
-                          onPressed: _showAddPhotoSheet,
-                          icon: const Icon(Icons.add_a_photo_outlined),
-                          label: const Text('添加照片'),
-                        ),
-                      ],
-                    ),
-                    Padding(
-                      padding: const EdgeInsets.only(top: 4, bottom: 12),
-                      child: Text(
-                        shootingTipFor(_typeId ?? ''),
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          color: theme.colorScheme.onSurfaceVariant,
-                        ),
-                      ),
-                    ),
-                    if (_photos.isEmpty)
-                      Container(
-                        padding: const EdgeInsets.all(20),
-                        decoration: BoxDecoration(
-                          border: Border.all(
-                            color: theme.colorScheme.outline
-                                .withValues(alpha: 0.3),
-                          ),
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                        child: const Text(
-                          '还没有照片。建议拍摄证件正反面，照片只保存在本机。',
-                          textAlign: TextAlign.center,
-                        ),
-                      )
-                    else
-                      GridView.builder(
-                        shrinkWrap: true,
-                        physics: const NeverScrollableScrollPhysics(),
-                        gridDelegate:
-                            const SliverGridDelegateWithFixedCrossAxisCount(
-                          crossAxisCount: 3,
-                          crossAxisSpacing: 10,
-                          mainAxisSpacing: 10,
-                        ),
-                        itemCount: _photos.length,
-                        itemBuilder: (context, index) {
-                          final photo = _photos[index];
-                          return Stack(
-                            fit: StackFit.expand,
-                            children: [
-                              ClipRRect(
-                                borderRadius: BorderRadius.circular(10),
-                                child: Image.file(
-                                  File(photo.path),
-                                  fit: BoxFit.cover,
-                                ),
-                              ),
-                              Positioned(
-                                left: 0,
-                                right: 0,
-                                bottom: 0,
-                                child: Container(
-                                  padding: const EdgeInsets.symmetric(
-                                      horizontal: 6, vertical: 3),
-                                  color: Colors.black54,
-                                  child: Text(
-                                    photo.label,
-                                    style: const TextStyle(
-                                        color: Colors.white, fontSize: 12),
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                  ),
-                                ),
-                              ),
-                              Positioned(
-                                top: 2,
-                                right: 2,
-                                child: InkWell(
-                                  onTap: () => _removePhoto(photo),
-                                  child: Container(
-                                    padding: const EdgeInsets.all(4),
-                                    decoration: const BoxDecoration(
-                                      color: Colors.black54,
-                                      shape: BoxShape.circle,
-                                    ),
-                                    child: const Icon(Icons.close,
-                                        size: 16, color: Colors.white),
-                                  ),
-                                ),
-                              ),
-                              Positioned(
-                                left: 2,
-                                bottom: 24,
-                                child: InkWell(
-                                  onTap: () => _recognizePhoto(photo),
-                                  child: Container(
-                                    padding: const EdgeInsets.all(5),
-                                    decoration: const BoxDecoration(
-                                      color: Colors.black54,
-                                      shape: BoxShape.circle,
-                                    ),
-                                    child: const Icon(
-                                        Icons.document_scanner_outlined,
-                                        size: 16,
-                                        color: Colors.white),
-                                  ),
-                                ),
-                              ),
-                            ],
-                          );
-                        },
-                      ),
                   ],
                 ),
               ),
@@ -906,6 +981,21 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
                   style: TextStyle(color: Colors.orange, fontSize: 12),
                 ),
               ],
+              const Spacer(),
+              IconButton(
+                tooltip: '复制${def.label}',
+                icon: const Icon(Icons.copy_outlined, size: 20),
+                onPressed: () async {
+                  final text =
+                      _fieldControllers[def.key]?.text.trim() ?? '';
+                  if (text.isEmpty) return;
+                  await Clipboard.setData(ClipboardData(text: text));
+                  if (!context.mounted) return;
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(content: Text('已复制')),
+                  );
+                },
+              ),
             ],
           ),
           const SizedBox(height: 6),
