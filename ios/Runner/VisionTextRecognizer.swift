@@ -100,13 +100,16 @@ public class VisionTextRecognizer: NSObject, FlutterPlugin {
 
   /// 对沙盒内的一张图片做文字识别，返回按阅读顺序排列的行。
   /// 每行：text（文字）、confidence（0~1）、x/y/width/height（归一化包围盒）。
-  /// 按文件自带方向（EXIF）识别。
+  /// 按文件自带方向（EXIF）识别：显式把 EXIF 方向传给 Vision，
+  /// 保证首认看到的图 == 屏幕上看到的图，不依赖 CIImage/Vision
+  /// 对方向元数据的默认处理。
   private static func recognize(
     imagePath: String,
     completion: @escaping ([[String: Any]]?, Error?) -> Void
   ) {
     let url = URL(fileURLWithPath: imagePath)
-    guard let image = CIImage(contentsOf: url) else {
+    guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+          let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
       completion(
         nil,
         NSError(
@@ -114,12 +117,23 @@ public class VisionTextRecognizer: NSObject, FlutterPlugin {
           userInfo: [NSLocalizedDescriptionKey: "无法读取图片"]))
       return
     }
-    let handler = VNImageRequestHandler(ciImage: image, options: [:])
+    let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil)
+      as? [CFString: Any]
+    let exif = props?[kCGImagePropertyOrientation] as? Int ?? 1
+    let orientation = CGImagePropertyOrientation(rawValue: UInt32(exif)) ?? .up
+    let handler = VNImageRequestHandler(
+      cgImage: cgImage, orientation: orientation, options: [:])
     performRecognition(handler: handler, completion: completion)
   }
 
   /// 把图片按指定方向（顺时针 0/90/180/270）摆正后再识别。
   /// 方向判断的试认用：不依赖文件 EXIF，直接按原始像素 + 指定方向认。
+  ///
+  /// 旋转先烘焙进像素（CIContext 渲染）再识别：Vision 是否采纳
+  /// `CIImage.oriented()` 的方向元数据未经验证，之前试认可能实际
+  /// 看到的都是原图，导致 90° 横置照片永远挑不出摆正方向。
+  /// 与 `rotateImage` 用同一套变换，保证“试认效果最好的方向”
+  /// 与“rotateImage 转过去的方向”一致。
   private static func recognizeWithOrientation(
     imagePath: String,
     degrees: Int,
@@ -137,7 +151,18 @@ public class VisionTextRecognizer: NSObject, FlutterPlugin {
     }
     let oriented = CIImage(cgImage: cgImage)
       .oriented(orientation(forDegrees: degrees))
-    let handler = VNImageRequestHandler(ciImage: oriented, options: [:])
+    let context = CIContext()
+    guard let rendered = context.createCGImage(oriented, from: oriented.extent)
+    else {
+      completion(
+        nil,
+        NSError(
+          domain: "VisionOCR", code: 2,
+          userInfo: [NSLocalizedDescriptionKey: "渲染图片失败"]))
+      return
+    }
+    let handler = VNImageRequestHandler(
+      cgImage: rendered, orientation: .up, options: [:])
     performRecognition(handler: handler, completion: completion)
   }
 

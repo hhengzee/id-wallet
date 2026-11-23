@@ -877,7 +877,11 @@ class _ExpandedInfoState extends State<_ExpandedInfo> {
       if (covered.contains(def.key)) continue;
       final value = doc.fields[def.key];
       if (value == null || value.isEmpty) continue;
-      rows.add((key: def.key, label: def.label, value: value));
+      rows.add((
+        key: def.key,
+        label: def.label,
+        value: displayFieldValue(def.kind, value),
+      ));
     }
     for (final entry in doc.fields.entries) {
       if (schema.any((d) => d.key == entry.key)) continue;

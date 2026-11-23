@@ -35,20 +35,20 @@ void main() {
       );
     });
 
-    test('身份证只有截止日期时显示该日期', () {
+    test('身份证只有截止日期时显示该日期（中文年月日）', () {
       expect(
         cardSubtitleFor(fakeDoc(expiryDate: DateTime(2028, 9, 8))),
-        '2028-09-08',
+        '2028年9月8日',
       );
     });
 
-    test('起止都有时显示年月区间', () {
+    test('起止都有时显示年月区间（中文年月）', () {
       expect(
         cardSubtitleFor(fakeDoc(
           issueDate: DateTime(2020, 9, 1),
           expiryDate: DateTime(2023, 6, 30),
         )),
-        '2020.09-2023.06',
+        '2020年9月—2023年6月',
       );
     });
 
@@ -75,5 +75,23 @@ void main() {
     expect(find.text('我的银行卡'), findsOneWidget);
     expect(find.text('尾号1002'), findsOneWidget);
     expect(find.text('银行卡'), findsOneWidget);
+  });
+
+  testWidgets('卡片底部有效期至用中文年月日', (tester) async {
+    final doc = fakeDoc(expiryDate: DateTime(2028, 9, 8));
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: WalletCard(
+            doc: doc,
+            typeName: '身份证',
+            typeIcon: 'id_card',
+            title: '张三',
+          ),
+        ),
+      ),
+    );
+    expect(find.text('2028年9月8日'), findsOneWidget);
+    expect(find.text('有效期至 2028年9月8日'), findsOneWidget);
   });
 }

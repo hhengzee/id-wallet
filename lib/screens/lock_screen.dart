@@ -334,9 +334,9 @@ class _LockScreenState extends State<LockScreen> with WidgetsBindingObserver {
     );
   }
 
-  /// 面容识别页（参考随身卡夹锁屏，简洁）：模糊的卡片堆叠背景、
-  /// 顶部黑色圆角方块里的绿色 Face ID 笑脸、锁 + 应用名 + 一句说明、
-  /// 下方验证状态。常驻按钮一个不要；失败后才出现“再试一次”，
+  /// 面容识别页（简洁）：模糊的卡片堆叠背景、锁 + 应用名 + 一句说明、
+  /// 下方验证状态。顶部不放装饰（黑色圆角方块已按用户要求去掉）；
+  /// 常驻按钮一个不要；失败后才出现“再试一次”，
   /// 多次失败自动切 PIN（逻辑不变）。
   Widget _buildBiometric(BuildContext context, ThemeData theme) {
     return Scaffold(
@@ -348,26 +348,7 @@ class _LockScreenState extends State<LockScreen> with WidgetsBindingObserver {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.center,
               children: [
-                const SizedBox(height: 56),
-                Container(
-                  width: 120,
-                  height: 120,
-                  decoration: BoxDecoration(
-                    color: Colors.black,
-                    borderRadius: BorderRadius.circular(28),
-                    boxShadow: [
-                      BoxShadow(
-                        color: Colors.black.withValues(alpha: 0.25),
-                        blurRadius: 24,
-                        offset: const Offset(0, 10),
-                      ),
-                    ],
-                  ),
-                  child: const Center(
-                    child: FaceIdGlyph(size: 64),
-                  ),
-                ),
-                const SizedBox(height: 44),
+                const SizedBox(height: 150),
                 const Icon(Icons.lock, size: 30, color: Colors.black87),
                 const SizedBox(height: 14),
                 Text(

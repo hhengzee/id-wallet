@@ -39,10 +39,10 @@ String? cardSubtitleFor(DocumentRecord doc) {
     return '尾号${number.substring(number.length - 4)}';
   }
   if (start != null && end != null) {
-    return '${_yearMonth(start)}-${_yearMonth(end)}';
+    return formatDateText('${_yearMonth(start)}-${_yearMonth(end)}');
   }
-  if (end != null) return formatDateShort(end);
-  if (start != null) return formatDateShort(start);
+  if (end != null) return formatDate(end);
+  if (start != null) return formatDate(start);
   if (number.length >= 4) {
     return '尾号${number.substring(number.length - 4)}';
   }
@@ -239,7 +239,7 @@ class WalletCard extends StatelessWidget {
                     ),
                     if (doc.expiryDate != null)
                       Text(
-                        '有效期至 ${formatDateShort(doc.expiryDate)}',
+                        '有效期至 ${formatDate(doc.expiryDate)}',
                         style: TextStyle(
                           color: Colors.white.withValues(alpha: 0.85),
                           fontSize: 12,

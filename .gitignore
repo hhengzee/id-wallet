@@ -46,3 +46,6 @@ app.*.map.json
 
 # Widget Preview related
 .widget_preview/
+
+# 本地首页预览截图（golden 测试生成，不进仓库、不进快照推送）
+home_preview.png

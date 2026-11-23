@@ -92,6 +92,24 @@ class OcrService {
     }
   }
 
+  /// 把图片按指定角度（顺时针 0/90/180/270）旋转（就地重写），
+  /// 返回是否成功；同时清除该路径的识别缓存（旋转后旧的识别结果失效）。
+  /// 180° 校验驱动重认（见 OcrFlow）用它；autoOrient 内部也走这里，
+  /// 保证只有一条旋转代码路径。
+  Future<bool> rotateImageBy(String imagePath, int degrees) async {
+    if (!isSupported) return false;
+    _recognizedCache.remove(imagePath);
+    try {
+      final ok = await _channel.invokeMethod<bool>(
+        'rotateImage',
+        {'path': imagePath, 'degrees': degrees},
+      );
+      return ok ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
   /// 判断照片里的文字方向，自动把图片旋转到正向（就地重写文件）。
   /// 在照片存入沙盒后、OCR 之前调用；返回实际旋转的角度（0 表示未动）。
   ///
@@ -116,7 +134,13 @@ class OcrService {
           1;
       final nativeAngle = angleForExifOrientation(exif);
       final first = await recognize(imagePath);
+      debugPrint(
+        '[autoOrient] $imagePath exif=$exif nativeAngle=$nativeAngle '
+        'firstScore=${orientationScore(first).toStringAsFixed(1)} '
+        'horizontal=${linesLookHorizontal(first)}',
+      );
       if (looksUpright(first)) {
+        debugPrint('[autoOrient] 首认已正向，不转');
         _cacheResult(imagePath, first);
         return 0;
       }
@@ -124,6 +148,12 @@ class OcrService {
       for (final angle in [0, 90, 180, 270]) {
         if (angle == nativeAngle) continue;
         trials[angle] = await _recognizeWithOrientation(imagePath, angle);
+        final trial = trials[angle]!;
+        debugPrint(
+          '[autoOrient] trial $angle° score='
+          '${orientationScore(trial).toStringAsFixed(1)} '
+          'horizontal=${linesLookHorizontal(trial)}',
+        );
       }
       final bestAngle = decideRotation(
         current: first,
@@ -131,16 +161,16 @@ class OcrService {
         nativeAngle: nativeAngle,
       );
       if (bestAngle == 0) {
+        debugPrint('[autoOrient] 无法确定方向，保持原图');
         // 无法确定方向：保持原图，缓存第一次的结果供随后识别用。
         _cacheResult(imagePath, first);
         return 0;
       }
       // 按最好方向把图片转正（0° 时只重写 EXIF 为正向、像素不动）。
-      final rotated = await _channel.invokeMethod<bool>(
-            'rotateImage',
-            {'path': imagePath, 'degrees': bestAngle},
-          ) ??
-          false;
+      final rotated = await rotateImageBy(imagePath, bestAngle);
+      debugPrint(
+        '[autoOrient] bestAngle=$bestAngle rotateOk=$rotated',
+      );
       if (!rotated) {
         _cacheResult(imagePath, first);
         return 0;

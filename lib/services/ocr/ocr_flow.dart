@@ -37,7 +37,11 @@ class OcrFlow {
 
     switch (result.status) {
       case OcrStatus.ok:
-        final parsed = parseOcr(typeKey, result.lines);
+        final parsed = await _parseWithUpsideDownRetry(
+          photoPath,
+          result,
+          (lines) => parseOcr(typeKey, lines),
+        );
         if (parsed.fields.isEmpty) {
           // 认到了文字但一个结构化字段都没提取出来：保留全文即可。
           ScaffoldMessenger.of(context).showSnackBar(
@@ -99,11 +103,21 @@ class OcrFlow {
 
     switch (result.status) {
       case OcrStatus.ok:
-        final detectedType = detectDocumentType(
-          result.lines.map((l) => l.text).toList(),
+        // 类型按识别行判断；180° 重认后行变了，重新判断一次。
+        var typeKey = fallbackTypeKey;
+        ParsedDocument parse(List<OcrLine> lines) {
+          final detected = detectDocumentType(
+            lines.map((l) => l.text).toList(),
+          );
+          if (detected != null) typeKey = detected;
+          return parseOcr(typeKey, lines);
+        }
+
+        final parsed = await _parseWithUpsideDownRetry(
+          photoPath,
+          result,
+          parse,
         );
-        final typeKey = detectedType ?? fallbackTypeKey;
-        final parsed = parseOcr(typeKey, result.lines);
         if (parsed.fields.isEmpty) {
           // 认到了文字但一个结构化字段都没提取出来：保留全文即可。
           ScaffoldMessenger.of(context).showSnackBar(
@@ -171,9 +185,12 @@ class OcrFlow {
     if (photoPaths.isEmpty) return null;
     String? detectedType;
     final merged = await _recognizeAndMerge(context, photoPaths, (lines) {
-      detectedType ??= detectDocumentType(
+      // 每张照片都按自己的识别行判断类型（180° 重认后行变了，
+      // 也要重新判断）；判断不出时沿用之前的结果。
+      final detected = detectDocumentType(
         lines.map((l) => l.text).toList(),
       );
+      if (detected != null) detectedType = detected;
       return parseOcr(detectedType ?? fallbackTypeKey, lines);
     });
     if (merged == null || !context.mounted) return null;
@@ -188,6 +205,72 @@ class OcrFlow {
       );
     }
     return (parsed: merged, typeKey: typeKey);
+  }
+
+  /// 关键号码校验是否失败（疑似照片上下颠倒）：
+  /// 银行卡卡号 Luhn 失败、身份证号校验码失败等。
+  /// 只有银行卡与身份证有这种“校验码能当方向信号”的号码。
+  static bool _keyNumberFailed(ParsedDocument parsed) {
+    final key = switch (parsed.typeKey) {
+      'bank_card' => 'card_number',
+      'id_card' => 'id_number',
+      _ => null,
+    };
+    if (key == null) return false;
+    final field = parsed.field(key);
+    return field != null && field.hasIssue;
+  }
+
+  /// 关键号码是否干净地通过了校验（存在且无 issue）。
+  static bool _keyNumberClean(ParsedDocument parsed) {
+    final key = switch (parsed.typeKey) {
+      'bank_card' => 'card_number',
+      'id_card' => 'id_number',
+      _ => null,
+    };
+    if (key == null) return false;
+    final field = parsed.field(key);
+    return field != null && !field.hasIssue;
+  }
+
+  /// 对一张已识别的照片做解析；若关键号码校验失败（照片可能上下颠倒），
+  /// 把图片旋转 180° 后重认、重解析一次：
+  /// - 新结果的关键号码通过校验 → 采用新结果（照片已是正向）；
+  /// - 否则把图片转回原样、保留原结果（字段照常标橙，请用户核对）。
+  ///
+  /// 背景：倒置文字在几何上与正向完全相同（包围盒照样横向），
+  /// autoOrient 的几何判断拦不住；Vision 读倒置数字又很强，
+  /// 分数过线就直接返回 0，从不尝试 180°。倒置读数 6/9 互换
+  /// 会让卡号 Luhn / 身份证校验码失败——这个校验失败就是
+  /// 比分数阈值可靠得多的“照片拿倒了”信号。
+  static Future<ParsedDocument> _parseWithUpsideDownRetry(
+    String photoPath,
+    OcrResult firstResult,
+    ParsedDocument Function(List<OcrLine> lines) parse,
+  ) async {
+    final parsed = parse(firstResult.lines);
+    if (!_keyNumberFailed(parsed)) return parsed;
+    debugPrint(
+      '[ocr] 关键号码校验失败（${parsed.typeKey}），疑似照片上下颠倒，'
+      '尝试旋转 180° 重认',
+    );
+    final rotated =
+        await OcrService.instance.rotateImageBy(photoPath, 180);
+    if (!rotated) return parsed;
+    final retryResult = await OcrService.instance.recognize(photoPath);
+    if (retryResult.status != OcrStatus.ok) {
+      // 重认失败：转回原样。
+      await OcrService.instance.rotateImageBy(photoPath, 180);
+      return parsed;
+    }
+    final retryParsed = parse(retryResult.lines);
+    if (_keyNumberClean(retryParsed)) {
+      debugPrint('[ocr] 180° 重认后关键号码通过校验，采用新结果');
+      return retryParsed;
+    }
+    // 仍未通过：转回原样，保留原结果。
+    await OcrService.instance.rotateImageBy(photoPath, 180);
+    return parsed;
   }
 
   /// 批量识别的共用内核：一次 loading 框，逐张识别、逐张解析、合并。
@@ -219,7 +302,8 @@ class OcrFlow {
       switch (result.status) {
         case OcrStatus.ok:
           sawText = true;
-          final parsed = parse(result.lines);
+          final parsed =
+              await _parseWithUpsideDownRetry(path, result, parse);
           merged = merged == null ? parsed : mergeParsed(merged, parsed);
         case OcrStatus.empty:
           break;

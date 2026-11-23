@@ -126,6 +126,19 @@ void main() {
     expect(rotateCalledWith(90), isTrue);
   });
 
+  test('横置照片：270° 认得好 → 转 270°', () async {
+    mockChannel(
+      recognize: tallVertical,
+      oriented: (degrees) =>
+          degrees == 270 ? goodHorizontal() : poorGarbage(),
+      recognizeAfterRotate: goodHorizontal,
+    );
+    final rotated =
+        await OcrService.instance.autoOrient('/tmp/sideways270.jpg');
+    expect(rotated, 270);
+    expect(rotateCalledWith(270), isTrue);
+  });
+
   test('正向照片：认得好且行横向 → 不转，不调 rotateImage', () async {
     mockChannel(
       recognize: goodHorizontal,

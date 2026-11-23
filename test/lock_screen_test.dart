@@ -10,9 +10,9 @@ import 'package:id_wallet/services/lock_service.dart';
 /// 弹窗可能不出），且 failed 分支只显示错误、没有任何进 PIN 的入口，
 /// 用户连续失败多次后卡住。
 ///
-/// 本轮锁屏按随身卡夹参考图重做（简洁）：模糊卡片堆叠背景、顶部黑色
-/// 圆角方块里的绿色 Face ID 笑脸、锁 +“证件夹夹”+ 一句说明、下方
-/// 验证状态；“再试一次”只在失败后出现，不常驻。
+/// 本轮锁屏按随身卡夹参考图重做（简洁）：模糊卡片堆叠背景、
+/// 锁 +“证件夹夹”+ 一句说明、下方验证状态；“再试一次”只在失败后出现，
+/// 不常驻。顶部黑色圆角方块已按用户要求去掉（2026-11-23 16:19追加）。
 
 class FakeLockAuth implements LockAuth {
   BiometricKind kind = BiometricKind.face;
@@ -123,7 +123,9 @@ void main() {
     expect(find.text('解锁后才能查看卡片内容'), findsOneWidget);
     expect(find.text('再试一次'), findsNothing);
     expect(find.text('重新验证面容 ID'), findsNothing);
-    expect(find.byType(FaceIdGlyph), findsWidgets);
+    // 顶部黑色方块已去掉：空闲时没有 FaceIdGlyph（只在验证中出现）。
+    expect(find.byType(FaceIdGlyph), findsNothing);
+    expect(find.byIcon(Icons.lock), findsOneWidget);
   });
 
   testWidgets('系统锁定（biometryLockout）立即切到 PIN', (tester) async {

@@ -283,6 +283,22 @@ void main() {
       );
       expect(parsed.field('card_number')?.issue, '卡号校验未通过（Luhn）');
     });
+
+    test('持卡人姓名不像名字时丢弃、不进字段（倒置误读的杂项，如“1”）', () {
+      final parsed = parseOcr(
+        'bank_card',
+        lines(['中国工商银行', '6222 0212 3456 7894', '持卡人 1']),
+      );
+      expect(parsed.valueOf('holder_name'), isNull);
+    });
+
+    test('持卡人姓名是拼音时保留', () {
+      final parsed = parseOcr(
+        'bank_card',
+        lines(['中国工商银行', '6222 0212 3456 7894', '持卡人 ZHANG SAN']),
+      );
+      expect(parsed.valueOf('holder_name'), 'ZHANG SAN');
+    });
   });
 
   group('社保卡解析', () {
@@ -486,6 +502,34 @@ void main() {
       );
       final applied = applyParsedToRecord(doc, parsed);
       expect(applied.label, 'ZHANG SAN');
+    });
+
+    test('applyParsedToRecord 带校验问题的姓名不当默认显示名字', () {
+      final now = DateTime.now();
+      final doc = DocumentRecord(
+        id: '1',
+        typeId: 'bank_card',
+        label: '',
+        createdAt: now,
+        updatedAt: now,
+      );
+      // 绕过解析器 guard，直接构造带 issue 的 holder_name 字段，
+      // 验证映射层第二道防线。
+      const parsed = ParsedDocument(
+        typeKey: 'bank_card',
+        fields: [
+          ParsedField(key: 'card_number', label: '卡号', value: '6222021234567894'),
+          ParsedField(
+            key: 'holder_name',
+            label: '持卡人姓名',
+            value: '1',
+            issue: '姓名格式不正确',
+          ),
+        ],
+        rawText: '',
+      );
+      final applied = applyParsedToRecord(doc, parsed);
+      expect(applied.label, '');
     });
   });
 

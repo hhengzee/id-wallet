@@ -27,9 +27,49 @@ void main() {
       expect(formatDate(null), '未填写');
     });
 
-    test('短格式补零', () {
-      expect(formatDateShort(DateTime(2026, 1, 5)), '2026-01-05');
+  group('formatDateText', () {
+    test('ISO 日期转中文年月日', () {
+      expect(formatDateText('1999-08-24'), '1999年8月24日');
+      expect(formatDateText('2028/09/08'), '2028年9月8日');
+      expect(formatDateText('2028.09.08'), '2028年9月8日');
     });
+
+    test('补零中文日期去零', () {
+      expect(formatDateText('2025年02月17日'), '2025年2月17日');
+    });
+
+    test('有效期限两侧各转', () {
+      expect(formatDateText('2025年02月17日 — 2035年02月17日'),
+          '2025年2月17日 — 2035年2月17日');
+      expect(formatDateText('2025-02-17 - 2035-02-17'),
+          '2025年2月17日 — 2035年2月17日');
+    });
+
+    test('只有一边的有效期限', () {
+      expect(formatDateText('2025年02月17日 — '), '2025年2月17日 — ');
+      expect(formatDateText('2035年02月17日'), '2035年2月17日');
+    });
+
+    test('长期原样保留', () {
+      expect(formatDateText('长期'), '长期');
+      expect(
+          formatDateText('2025年02月17日 — 长期'), '2025年2月17日 — 长期');
+    });
+
+    test('月年区间转中文年月', () {
+      expect(formatDateText('2020.09-2023.06'), '2020年9月—2023年6月');
+    });
+
+    test('月/年转中文年月', () {
+      expect(formatDateText('09/28'), '2028年9月');
+      expect(formatDateText('2028年09月'), '2028年9月');
+    });
+
+    test('非日期原样返回', () {
+      expect(formatDateText('张三'), '张三');
+      expect(formatDateText(''), '');
+    });
+  });
   });
 
   group('DocumentRecord 到期计算', () {

@@ -135,6 +135,11 @@ class BankCardParser extends DocumentParser {
         }
       }
     }
+    // 持卡人姓名必须像个名字：倒置误读的杂项片段（如单个数字“1”）
+    // 直接丢弃、留空，不让它进字段、更不让它成为证件名。
+    if (holderHit != null && validateName(holderHit.value) != null) {
+      holderHit = null;
+    }
 
     final fields = <ParsedField?>[
       buildField(typeKey, defOf(typeKey, 'bank_name'), bankHit),

@@ -79,7 +79,12 @@ DocumentRecord applyParsedToRecord(
   var label = doc.label;
   if (label.trim().isEmpty) {
     final nameKey = nameFieldByType[doc.typeId] ?? 'name';
-    label = parsed.valueOf(nameKey) ?? '';
+    // 只有无 issue 的姓名字段才能成为默认证件名：带校验问题的
+    // 姓名（如倒置误读的杂项）不配当名字，留空等用户手填。
+    final nameField = parsed.field(nameKey);
+    if (nameField != null && !nameField.hasIssue) {
+      label = nameField.value;
+    }
   }
 
   var number = doc.number;
