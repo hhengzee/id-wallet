@@ -31,6 +31,7 @@ class _Harness extends StatefulWidget {
   const _Harness({
     required this.docs,
     this.onDelete,
+    this.onHide,
     this.onReorder,
     this.topOffset = 0,
     this.photosLoader,
@@ -38,6 +39,7 @@ class _Harness extends StatefulWidget {
 
   final List<DocumentRecord> docs;
   final void Function(DocumentRecord)? onDelete;
+  final void Function(DocumentRecord)? onHide;
   final void Function(List<String>)? onReorder;
 
   /// 堆叠顶部偏移（首页传 72，让出顶部悬浮按钮区）。
@@ -81,6 +83,7 @@ class _HarnessState extends State<_Harness> {
             onCollapse: () => setState(() => expandedId = null),
             onOpenDetail: (_) {},
             onDelete: (doc) => widget.onDelete?.call(doc),
+            onHide: (doc) => widget.onHide?.call(doc),
             onReorder: (ids) => widget.onReorder?.call(ids),
             photosLoader: widget.photosLoader ?? (_) async => [],
           ),
@@ -172,6 +175,7 @@ void main() {
     Future<void> pumpStack(
       WidgetTester tester, {
       void Function(DocumentRecord)? onDelete,
+      void Function(DocumentRecord)? onHide,
       void Function(List<String>)? onReorder,
       double topOffset = 0,
     }) async {
@@ -179,6 +183,7 @@ void main() {
         _Harness(
           docs: docs,
           onDelete: onDelete,
+          onHide: onHide,
           onReorder: onReorder,
           topOffset: topOffset,
         ),
@@ -202,7 +207,7 @@ void main() {
       // 点重叠带中间：应点中后一张卡二（展开它），而不是卡一。
       await tester.tapAt(const Offset(200, 195));
       await tester.pumpAndSettle();
-      expect(find.text('复制全部'), findsOneWidget);
+      expect(find.text('复制信息'), findsOneWidget);
       expect(topOf(tester, '银行卡'), closeTo(18, 2));
     });
 
@@ -226,7 +231,7 @@ void main() {
       expect(topOf(tester, '银行卡'), closeTo(72 + 190 + 18, 2));
       await tester.tap(find.text('身份证').first);
       await tester.pumpAndSettle();
-      expect(find.text('复制全部'), findsOneWidget);
+      expect(find.text('复制信息'), findsOneWidget);
       // 展开的卡顶在 72 不动，面板接在它下方。
       expect(topOf(tester, '身份证'), closeTo(72 + 18, 2));
     });
@@ -282,7 +287,7 @@ void main() {
       await pumpStack(tester);
       await tester.tap(find.text('银行卡').first);
       await tester.pumpAndSettle();
-      expect(find.text('复制全部'), findsOneWidget);
+      expect(find.text('复制信息'), findsOneWidget);
       expect(topOf(tester, '银行卡'), closeTo(18, 2));
       // 其余卡收到底部（测试视口 600 高，面板被压矮到约 264，底卡约 507/555）。
       expect(topOf(tester, '身份证'), greaterThan(450));
@@ -293,14 +298,14 @@ void main() {
       await pumpStack(tester);
       await tester.tap(find.text('身份证').first);
       await tester.pumpAndSettle();
-      expect(find.text('复制全部'), findsOneWidget);
+      expect(find.text('复制信息'), findsOneWidget);
       await tester.timedDrag(
         find.text('身份证').first,
         const Offset(0, 150),
         const Duration(milliseconds: 300),
       );
       await tester.pumpAndSettle();
-      expect(find.text('复制全部'), findsNothing);
+      expect(find.text('复制信息'), findsNothing);
     });
 
     testWidgets('堆叠里的卡片一样大：后方卡不缩小、不压暗', (tester) async {
@@ -349,16 +354,26 @@ void main() {
       expect(settledGap, closeTo(190, 2));
     });
 
-    testWidgets('右滑超过阈值：弹出删除确认；取消则不删', (tester) async {
+    testWidgets('左滑超过阈值：露出隐藏与删除；点删除弹确认，取消不删', (tester) async {
       DocumentRecord? deleted;
       await pumpStack(tester, onDelete: (d) => deleted = d);
       await tester.timedDrag(
         find.text('身份证').first,
-        const Offset(220, 0),
+        const Offset(-220, 0),
         const Duration(milliseconds: 300),
       );
       await tester.pumpAndSettle();
+      // 操作区停住：隐藏与删除两个按钮都露出来，还没弹确认框。
+      expect(find.text('隐藏'), findsOneWidget);
+      expect(find.text('删除'), findsOneWidget);
+      expect(find.text('删除「身份证」？'), findsNothing);
+      await tester.tap(find.text('删除'));
+      await tester.pumpAndSettle();
       expect(find.text('删除「身份证」？'), findsOneWidget);
+      expect(
+        find.text('删除后不会立即销毁，可在 30 天内在设置－最近删除中恢复。'),
+        findsOneWidget,
+      );
       await tester.tap(find.text('取消'));
       await tester.pumpAndSettle();
       expect(find.text('删除「身份证」？'), findsNothing);
@@ -366,15 +381,62 @@ void main() {
       expect(find.text('身份证'), findsWidgets);
     });
 
-    testWidgets('右滑没过阈值：弹回，不出确认框', (tester) async {
-      await pumpStack(tester);
+    testWidgets('左滑超过阈值：点删除确认后回调 onDelete', (tester) async {
+      DocumentRecord? deleted;
+      await pumpStack(tester, onDelete: (d) => deleted = d);
       await tester.timedDrag(
         find.text('身份证').first,
-        const Offset(50, 0),
+        const Offset(-220, 0),
         const Duration(milliseconds: 300),
       );
       await tester.pumpAndSettle();
-      expect(find.textContaining('删除'), findsNothing);
+      await tester.tap(find.text('删除'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, '删除'));
+      await tester.pumpAndSettle();
+      expect(deleted?.id, 'a');
+    });
+
+    testWidgets('左滑超过阈值：点隐藏回调 onHide，操作区收起', (tester) async {
+      DocumentRecord? hidden;
+      await pumpStack(tester, onHide: (d) => hidden = d);
+      await tester.timedDrag(
+        find.text('身份证').first,
+        const Offset(-220, 0),
+        const Duration(milliseconds: 300),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('隐藏'), findsOneWidget);
+      await tester.tap(find.text('隐藏'));
+      await tester.pumpAndSettle();
+      expect(hidden?.id, 'a');
+      expect(find.text('隐藏'), findsNothing);
+      expect(find.text('删除'), findsNothing);
+    });
+
+    testWidgets('左滑没过阈值：弹回，不露出操作', (tester) async {
+      await pumpStack(tester);
+      await tester.timedDrag(
+        find.text('身份证').first,
+        const Offset(-50, 0),
+        const Duration(milliseconds: 300),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('隐藏'), findsNothing);
+      expect(find.text('删除'), findsNothing);
+    });
+
+    testWidgets('右滑：不露出操作、不弹确认框', (tester) async {
+      await pumpStack(tester);
+      await tester.timedDrag(
+        find.text('身份证').first,
+        const Offset(120, 0),
+        const Duration(milliseconds: 300),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('隐藏'), findsNothing);
+      expect(find.text('删除'), findsNothing);
+      expect(find.text('删除「身份证」？'), findsNothing);
     });
 
     testWidgets('长按第一张往下拖过一张：换位并回调新顺序', (tester) async {

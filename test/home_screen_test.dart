@@ -219,12 +219,13 @@ void main() {
     await tester.tap(find.widgetWithText(ListTile, '宝宝'));
     await tester.pumpAndSettle();
 
-    // 类型弹层：同样是玻璃容器。
+    // 类型弹层：同样是玻璃容器。已选成员“宝宝”后只剩他名下有证件的
+    // 类型（第 5 条：0 张的类型不显示），这里用“银行卡”验玻璃容器。
     await tester.tap(find.widgetWithText(InkWell, '全部'));
     await tester.pumpAndSettle();
     expect(
       find.ancestor(
-        of: find.widgetWithText(ListTile, '身份证'),
+        of: find.widgetWithText(ListTile, '银行卡'),
         matching: find.byType(GlassContainer),
       ),
       findsOneWidget,

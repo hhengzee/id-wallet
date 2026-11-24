@@ -347,12 +347,14 @@ class BankCardParser extends DocumentParser {
     // 安全码（第 2 条）：背面 CVV/CVC 下面的 3~4 位数字。
     final securityHit = findSecurityCode(lines);
 
+    // 解析产出顺序与 schema 一致（第 8 条：持卡人姓名 → 卡类 →
+    // 卡号 → 卡组织 → 发卡银行 → 有效期 → 安全码；开户行不做 OCR）。
     final fields = <ParsedField?>[
-      buildField(typeKey, defOf(typeKey, 'bank_name'), bankHit),
+      buildField(typeKey, defOf(typeKey, 'holder_name'), holderHit),
+      buildField(typeKey, defOf(typeKey, 'card_type'), typeHit),
       buildField(typeKey, defOf(typeKey, 'card_number'), cardHit),
       buildField(typeKey, defOf(typeKey, 'card_scheme'), schemeHit),
-      buildField(typeKey, defOf(typeKey, 'card_type'), typeHit),
-      buildField(typeKey, defOf(typeKey, 'holder_name'), holderHit),
+      buildField(typeKey, defOf(typeKey, 'bank_name'), bankHit),
       buildField(typeKey, defOf(typeKey, 'expiry_date'), expiryHit),
       buildField(typeKey, defOf(typeKey, 'security_code'), securityHit),
     ];

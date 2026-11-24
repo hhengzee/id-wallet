@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
@@ -582,6 +583,7 @@ class AppleSpringCurve extends Curve {
 
 /// 弹簧页面路由：进出用同一条弹簧曲线（路径对称），新页面从
 /// 触发源方向轻微滑入（4% 宽度）+ 淡入。替代 MaterialPageRoute。
+/// 第 9 条：页面包一层 _SwipeBackPage——任何位置向右滑都可返回。
 class ApplePageRoute<T> extends PageRouteBuilder<T> {
   ApplePageRoute({required WidgetBuilder builder, super.settings})
       : super(
@@ -608,6 +610,161 @@ class ApplePageRoute<T> extends PageRouteBuilder<T> {
             );
           },
         );
+
+  @override
+  Widget buildPage(
+    BuildContext context,
+    Animation<double> animation,
+    Animation<double> secondaryAnimation,
+  ) {
+    return _SwipeBackPage(
+      child: super.buildPage(context, animation, secondaryAnimation),
+    );
+  }
+}
+
+/// 全页面右滑返回（第 9 条）：所有经 ApplePageRoute 打开的页面
+/// （详情页、编辑页、照片全屏查看器、设置页、裁剪页、改 PIN 页…），
+/// 在页面任何位置向右滑都可以返回上一页；拖动过程页面跟手横移
+/// （Transform 1:1），松手按进度（过半屏）和速度（向右甩，
+/// iOS 约定的 350px/s）决定完成返回还是回弹；根页面（首页）不是
+/// 经 ApplePageRoute 打开的，没有返回手势。
+///
+/// 冲突归属（手势竞技场实测，见 test/probe_gesture_test.dart，
+/// 已删除）：内层已有的横向手势优先——照片全屏查看器的左右翻页、
+/// 裁剪页的拖动裁剪框、文本框的光标拖动等都会先认领手势，返回手势
+/// 只在没有其他横向手势接管的区域生效；纵向滚动不受影响。
+/// 进场动画没跑完时不认手势，避免与进场过渡打架。
+class _SwipeBackPage extends StatefulWidget {
+  const _SwipeBackPage({required this.child});
+
+  final Widget child;
+
+  @override
+  State<_SwipeBackPage> createState() => _SwipeBackPageState();
+}
+
+class _SwipeBackPageState extends State<_SwipeBackPage>
+    with SingleTickerProviderStateMixin {
+  /// 当前跟手横移（px），≥ 0。
+  double _dx = 0;
+
+  /// 本次拖动是否在驱动返回（进场动画跑完且可返回时才认）。
+  bool _dragging = false;
+
+  /// 松手后的归位/滑出动画控制器。
+  late final AnimationController _settleController;
+
+  @override
+  void initState() {
+    super.initState();
+    _settleController = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 250),
+    );
+  }
+
+  @override
+  void dispose() {
+    _settleController.dispose();
+    super.dispose();
+  }
+
+  double get _width => MediaQuery.sizeOf(context).width;
+
+  /// 松手后把横移量动画到目标（0 = 回弹，屏宽 = 滑出后返回）；
+  /// 滑出完成后再 pop——页面已在屏外，pop 的反向过渡看不见，不跳变。
+  /// pop 被拦截（PopScope canPop 为 false）时滑回原位。
+  Future<void> _settleTo(double target, {required bool thenPop}) async {
+    final start = _dx;
+    if ((target - start).abs() < 0.5) {
+      if (thenPop) await _pop();
+      return;
+    }
+    _settleController.stop();
+    _settleController.value = 0;
+    final animation = Tween<double>(begin: start, end: target).animate(
+      CurvedAnimation(
+        parent: _settleController,
+        curve: Curves.fastLinearToSlowEaseIn,
+      ),
+    );
+    void tick() {
+      if (!mounted) return;
+      setState(() => _dx = animation.value);
+    }
+
+    animation.addListener(tick);
+    try {
+      await _settleController.forward();
+    } finally {
+      animation.removeListener(tick);
+    }
+    if (!mounted) return;
+    if (thenPop) await _pop();
+  }
+
+  Future<void> _pop() async {
+    final popped = await Navigator.of(context).maybePop();
+    if (!popped && mounted) {
+      // 被 PopScope 拦截：滑回原位。
+      await _settleTo(0, thenPop: false);
+    }
+  }
+
+  void _onDragStart(DragStartDetails details) {
+    // 根页面没有上一页；进场动画没跑完时不认（避免与进场过渡打架）。
+    final route = ModalRoute.of(context);
+    if (route == null ||
+        !Navigator.of(context).canPop() ||
+        route.animation?.status != AnimationStatus.completed) {
+      _dragging = false;
+      return;
+    }
+    // 认领：停掉可能还在跑的归位动画，横移量从当前位置连续接手，不重置。
+    _settleController.stop();
+    _dragging = true;
+  }
+
+  void _onDragUpdate(DragUpdateDetails details) {
+    if (!_dragging) return;
+    setState(() {
+      _dx = (_dx + details.delta.dx).clamp(0.0, _width);
+    });
+  }
+
+  void _onDragEnd(DragEndDetails details) {
+    if (!_dragging) return;
+    _dragging = false;
+    final progress = _dx / _width;
+    final velocity = details.velocity.pixelsPerSecond.dx;
+    if (progress > 0.5 || velocity > 350) {
+      unawaited(_settleTo(_width, thenPop: true));
+    } else {
+      unawaited(_settleTo(0, thenPop: false));
+    }
+  }
+
+  void _onDragCancel() {
+    if (!_dragging) return;
+    _dragging = false;
+    unawaited(_settleTo(0, thenPop: false));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      behavior: HitTestBehavior.translucent,
+      onHorizontalDragStart: _onDragStart,
+      onHorizontalDragUpdate: _onDragUpdate,
+      onHorizontalDragEnd: _onDragEnd,
+      onHorizontalDragCancel: _onDragCancel,
+      child: Transform.translate(
+        offset: Offset(_dx, 0),
+        child: widget.child,
+      ),
+    );
+  }
 }
 
 /// 磨砂导航栏背景（Skill 第 12 节）：半透明底色 + 高斯模糊，

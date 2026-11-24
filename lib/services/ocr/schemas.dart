@@ -38,15 +38,22 @@ const Map<String, List<FieldDef>> documentFieldSchemas = {
     FieldDef(key: 'valid_period', label: '有效期限', kind: FieldKind.period),
     FieldDef(key: 'authority', label: '签发机关'),
   ],
+  // 第 8 条：银行卡字段顺序——持卡人姓名 → 卡类 → 卡号 → 卡组织 →
+  // 发卡银行 → 开户行 → 有效期 → 安全码。展示顺序 = 解析顺序：
+  // 展开面板/详情页/编辑页都按它展示（姓名、证件号码、有效期限三行
+  // 是全类型通用的置顶约定，见 _ExpandedInfo；其余字段按此顺序）。
   'bank_card': [
-    FieldDef(key: 'bank_name', label: '发卡银行'),
+    FieldDef(key: 'holder_name', label: '持卡人姓名'),
+    // 第 3 条：卡类（只看卡面借记/贷记文字，BIN 分不出借记贷记；
+    // 认不到留空手选）。第 8 条：移到持卡人姓名下面。
+    FieldDef(key: 'card_type', label: '卡类', options: cardTypeOptions),
     FieldDef(key: 'card_number', label: '卡号', kind: FieldKind.number),
     // 第 1 条：卡组织（卡面标志文字或卡号 BIN 识别；认不到留空手选）。
     FieldDef(key: 'card_scheme', label: '卡组织', options: cardSchemeOptions),
-    // 第 3 条：卡类（只看卡面借记/贷记文字，BIN 分不出借记贷记；
-    // 认不到留空手选）。
-    FieldDef(key: 'card_type', label: '卡类', options: cardTypeOptions),
-    FieldDef(key: 'holder_name', label: '持卡人姓名'),
+    FieldDef(key: 'bank_name', label: '发卡银行'),
+    // 第 8 条：开户行（卡面上没有，不做 OCR 识别，编辑页手动填写，
+    // 留空不编造）。
+    FieldDef(key: 'opening_branch', label: '开户行'),
     FieldDef(key: 'expiry_date', label: '有效期', kind: FieldKind.monthYear),
     // 第 2 条：安全码（卡片背面 CVV/CVC 下面的 3~4 位数字）；
     // 展示时按敏感字段打码（与证件号码同款眼睛切换）。
@@ -104,6 +111,22 @@ const String defaultShootingTip = '请拍证件信息面，保持文字清晰、
 
 String shootingTipFor(String typeKey) =>
     shootingTips[typeKey] ?? defaultShootingTip;
+
+/// “复制信息”（第 11 条）：各类型只复制的重要字段键（按顺序）。
+/// 号码类字段取核心记录号码（doc.number），期限类字段取格式化后的
+/// 期限范围，其余取 fields 里的值；为空时跳过该行，不复制空行。
+const Map<String, List<String>> keyCopyFieldKeysByType = {
+  'id_card': ['name', 'id_number'],
+  'bank_card': ['holder_name', 'card_number', 'opening_branch'],
+  'passport': ['name', 'passport_number', 'valid_period'],
+  'driver_license': ['name', 'license_number', 'vehicle_class'],
+  'social_security': ['name', 'social_number', 'valid_period'],
+  'household': ['holder_name', 'household_number', 'address'],
+  'insurance': ['policy_name', 'insurer', 'insurance_period'],
+};
+
+/// 自定义类型的重要字段：姓名、号码、日期。
+const List<String> keyCopyFieldKeysGeneric = ['name', 'number', 'date'];
 
 /// 解析出的号码字段（按类型）映射到记录的 number。
 const Map<String, String> numberFieldByType = {

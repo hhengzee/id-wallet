@@ -16,6 +16,12 @@ void main() async {
   } catch (_) {
     // 数据库尚未初始化等情况忽略，首页加载后会再次排期。
   }
+  // 启动时清理“最近删除”里超过 30 天的卡片（含照片文件，第 14 条）。
+  try {
+    await DocumentRepository.instance.purgeExpiredDeleted();
+  } catch (_) {
+    // 数据库尚未初始化等情况忽略。
+  }
   runApp(const IdWalletApp());
 }
 

@@ -21,6 +21,7 @@ class GlassContainer extends StatelessWidget {
     this.borderRadius = 24,
     this.blurSigma = 18,
     this.tint,
+    this.baseColor,
     this.padding,
     this.margin,
   });
@@ -36,6 +37,11 @@ class GlassContainer extends StatelessWidget {
   /// 玻璃底色（默认半透明白，浅色主题下使用）。
   /// 传自定义颜色可做带色玻璃（如证件卡片上的提示条）。
   final Color? tint;
+
+  /// 不透明底色（第 12 条）：传了则先铺一层不透明底色，再叠半透明
+  /// 渐变——遮罩/背景的暗色透不进来，框内恢复正常亮度；不传时保持
+  /// 原来的纯玻璃（透出下方内容，如顶部悬浮按钮、展开面板）。
+  final Color? baseColor;
 
   final EdgeInsetsGeometry? padding;
   final EdgeInsetsGeometry? margin;
@@ -53,6 +59,9 @@ class GlassContainer extends StatelessWidget {
           padding: padding,
           decoration: BoxDecoration(
             borderRadius: radius,
+            // 不透明底色（第 12 条）：先铺底，再叠半透明渐变——后面的
+            // 暗色透不进来，框内亮度正常；渐变与高光描边仍在，玻璃感保留。
+            color: baseColor,
             // 上亮下暗的微渐变，模拟玻璃表面的反光。
             gradient: LinearGradient(
               begin: Alignment.topLeft,
@@ -75,12 +84,67 @@ class GlassContainer extends StatelessWidget {
               ),
             ],
           ),
-          child: child,
+          // 有不透明底色时（第 12 条）：ListTile 等可点内容的水波纹画在
+          // 最近的 Material 祖先上——不包这一层时最近的是脚手架的
+          // Material，在不透明底之下，涟漪会被盖住（Flutter 在 debug
+          // 下直接断言）。透明 Material 垫在装饰层之上，涟漪可见；
+          // 无 baseColor 的纯玻璃不包，保持原样。
+          child: baseColor == null
+              ? child
+              : Material(
+                  type: MaterialType.transparency,
+                  child: child,
+                ),
         ),
       ),
     );
     if (margin == null) return panel;
     return Padding(padding: margin!, child: panel);
+  }
+}
+
+/// 顶部悬浮玻璃长条（第 10 条）：详情页、设置页顶部的导航条——
+/// 与首页顶部悬浮按钮同款玻璃（GlassContainer，blurSigma 16、
+/// 圆角 28、半透明白、1px 高光边），横向一根长条浮在内容上方；
+/// 内容滚动时它保持悬浮不动（调用方把它放在 Stack 上层，内容顶部留空）。
+class FloatingGlassBar extends StatelessWidget {
+  const FloatingGlassBar({
+    super.key,
+    required this.title,
+    this.actions = const [],
+  });
+
+  final String title;
+
+  /// 标题右侧的操作按钮（IconButton 等）。
+  final List<Widget> actions;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return SizedBox(
+      height: 56,
+      child: GlassContainer(
+        borderRadius: 28,
+        blurSigma: 16,
+        child: Row(
+          children: [
+            const BackButton(),
+            Expanded(
+              child: Text(
+                title,
+                style: theme.textTheme.titleMedium?.copyWith(
+                  fontWeight: FontWeight.w700,
+                ),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+            ...actions,
+          ],
+        ),
+      ),
+    );
   }
 }
 

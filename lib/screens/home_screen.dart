@@ -25,7 +25,8 @@ import 'settings_screen.dart';
 /// 里堆叠的滑动和页面滚动抢手势，卡片跟手感出不来）。
 ///
 /// 手势（见 [WalletStack]）：上下滑动切换卡片（跟手 + 弹簧吸附）、
-/// 点卡展开/收起、展开时下滑收起、右滑删除（确认框）、长按拖动排序（写库）。
+/// 点卡展开/收起、展开时下滑收起、左滑隐藏/删除（第 13 条）、
+/// 长按拖动排序（写库）。
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
 
@@ -36,10 +37,13 @@ class HomeScreen extends StatefulWidget {
 class _HomeScreenState extends State<HomeScreen> {
   static const double _cardHeight = 200;
 
-  /// 轮播时两张卡之间的间距：Wallet 视频里静止态卡片几乎全露、
-  /// 间距约一整张卡高（仅 10px 交叠出层叠感）；上滑一张顶上来、
-  /// 下滑一张从顶部回来，松手弹簧吸附。
-  static const double _peekHeight = 190;
+  /// 轮播时两张卡之间的间距（第 1 条）：折叠态只露类型名一行——
+  /// 卡片标题行框约在卡顶下 18–48px（20 号字，实测），副标题从
+  /// 约 52px 起；间距 48 时每张卡只露出标题行，银行名等副标题
+  /// 正好被下一张卡盖住，展开后才显示；折叠占的纵向空间更小，
+  /// 一屏能看到更多张卡。间距同时是跟手拖动的换算单位（48px 一划
+  /// 换一张卡），松手弹簧吸附的逻辑不变。
+  static const double _peekHeight = 48;
 
   /// 堆叠顶部偏移：第一张卡静止时顶在 y72（顶部按钮 y 8–64，下沿
   /// 64，卡顶 72，留 8px，打开首页不重叠）。这是 WalletStack 自身
@@ -165,8 +169,11 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  /// 类型筛选器：全部 + 各证件类型（带张数）。
+  /// 类型筛选器：全部 + 各证件类型（带张数）。第 5 条：只列出当前
+  /// 成员筛选下有证件的类型（count > 0），0 张的类型不显示；
+  /// 计数按成员筛选后的证件算（无成员筛选时与 _docs 一致）。
   void _showTypeSheet() {
+    final memberDocs = _memberFilteredDocs;
     showModalBottomSheet<void>(
       context: context,
       backgroundColor: Colors.transparent,
@@ -174,7 +181,7 @@ class _HomeScreenState extends State<HomeScreen> {
         children: [
           _sheetOption(
             label: '全部',
-            subtitle: '${_docs.length} 张',
+            subtitle: '${memberDocs.length} 张',
             selected: _selectedTypeId == null,
             onTap: () {
               Navigator.of(context).pop();
@@ -185,18 +192,20 @@ class _HomeScreenState extends State<HomeScreen> {
             },
           ),
           for (final t in _types)
-            _sheetOption(
-              label: t.name,
-              subtitle: '${_docs.where((d) => d.typeId == t.id).length} 张',
-              selected: _selectedTypeId == t.id,
-              onTap: () {
-                Navigator.of(context).pop();
-                setState(() {
-                  _selectedTypeId = t.id;
-                  _expiringOnly = false;
-                });
-              },
-            ),
+            if (memberDocs.any((d) => d.typeId == t.id))
+              _sheetOption(
+                label: t.name,
+                subtitle:
+                    '${memberDocs.where((d) => d.typeId == t.id).length} 张',
+                selected: _selectedTypeId == t.id,
+                onTap: () {
+                  Navigator.of(context).pop();
+                  setState(() {
+                    _selectedTypeId = t.id;
+                    _expiringOnly = false;
+                  });
+                },
+              ),
         ],
       ),
     );
@@ -205,14 +214,17 @@ class _HomeScreenState extends State<HomeScreen> {
   /// 底部弹层统一用顶部悬浮按键同一套玻璃质感（第 6 条）：
   /// GlassContainer（blur 16、半透明白、1px 高光边，与 _TopFloatingPill
   /// 相同参数）+ 拖动手柄（mobile-ui-design §8：40×4 居中圆角，
-  /// 下滑可关闭）+ 底部安全区（§5）。不用 showModalBottomSheet
-  /// 默认的纯白不透明底。ui-ux-pro-max 玻璃拟态风格库也要求：
-  /// 模糊 10–20px、半透明白 15–30%、1px 亮边、文字对比 4.5:1。
+  /// 下滑可关闭）+ 底部安全区（§5）。第 12 条：框内铺不透明浅色底
+  /// （surface 色），showModalBottomSheet 的暗色遮罩不再透进框内，
+  /// 文字与数量恢复正常亮度；弹窗外的背景遮罩不动。拖动手柄在浅底
+  /// 上改用深灰，否则白手柄在白底上看不见。
   Widget _glassSheet({required List<Widget> children}) {
+    final theme = Theme.of(context);
     return GlassContainer(
       margin: const EdgeInsets.fromLTRB(12, 0, 12, 12),
       borderRadius: 28,
       blurSigma: 16,
+      baseColor: theme.colorScheme.surface,
       child: SafeArea(
         child: SingleChildScrollView(
           child: Column(
@@ -224,7 +236,7 @@ class _HomeScreenState extends State<HomeScreen> {
                   width: 40,
                   height: 4,
                   decoration: BoxDecoration(
-                    color: Colors.white.withValues(alpha: 0.5),
+                    color: Colors.black.withValues(alpha: 0.18),
                     borderRadius: BorderRadius.circular(999),
                   ),
                 ),
@@ -346,20 +358,23 @@ class _HomeScreenState extends State<HomeScreen> {
     });
   }
 
+  /// 只按成员筛选后的证件（第 5 条）：类型筛选弹窗里的计数按它算。
+  /// 成员筛选：null = “证件夹夹”，看全部成员的卡片；选了成员只看他的卡。
+  /// 迁移前的老证件 memberId 为空，按主成员的卡算。
+  List<DocumentRecord> get _memberFilteredDocs {
+    if (_selectedMemberId == null) return _docs;
+    final primaryId = _members.where((m) => m.isPrimary).firstOrNull?.id;
+    return _docs
+        .where(
+          (d) =>
+              d.memberId == _selectedMemberId ||
+              (d.memberId == null && _selectedMemberId == primaryId),
+        )
+        .toList();
+  }
+
   List<DocumentRecord> get _visibleDocs {
-    var list = _docs;
-    // 成员筛选：null = “证件夹夹”，看全部成员的卡片；选了成员只看他的卡。
-    // 迁移前的老证件 memberId 为空，按主成员的卡算。
-    if (_selectedMemberId != null) {
-      final primaryId = _members.where((m) => m.isPrimary).firstOrNull?.id;
-      list = list
-          .where(
-            (d) =>
-                d.memberId == _selectedMemberId ||
-                (d.memberId == null && _selectedMemberId == primaryId),
-          )
-          .toList();
-    }
+    var list = _memberFilteredDocs;
     if (_expiringOnly) {
       final ids = _expiring.map((d) => d.id).toSet();
       list = list.where((d) => ids.contains(d.id)).toList();
@@ -405,11 +420,26 @@ class _HomeScreenState extends State<HomeScreen> {
     setState(() => _expandedDocId = null);
   }
 
-  /// 右滑删除确认后：删库并刷新；删的是展开那张就先收起。
+  /// 左滑删除确认后：放进“最近删除”（软删除，第 14 条），
+  /// 30 天内可在设置－最近删除中恢复；删的是展开那张就先收起。
   Future<void> _deleteDoc(DocumentRecord doc) async {
     await _repo.delete(doc);
     if (!mounted) return;
     if (_expandedDocId == doc.id) _expandedDocId = null;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('已移入最近删除，30 天内可在设置里恢复')),
+    );
+    _load();
+  }
+
+  /// 左滑隐藏后（第 13 条）：写库隐藏并刷新，提示去哪里恢复。
+  Future<void> _hideDoc(DocumentRecord doc) async {
+    await _repo.setHidden(doc, true);
+    if (!mounted) return;
+    if (_expandedDocId == doc.id) _expandedDocId = null;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('已隐藏，可在设置－已隐藏中恢复')),
+    );
     _load();
   }
 
@@ -607,6 +637,7 @@ class _HomeScreenState extends State<HomeScreen> {
                                 onCollapse: _collapse,
                                 onOpenDetail: _openDetail,
                                 onDelete: _deleteDoc,
+                                onHide: _hideDoc,
                                 onReorder: _reorderDocs,
                               ),
                             ),

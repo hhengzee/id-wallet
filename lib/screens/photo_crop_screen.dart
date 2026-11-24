@@ -182,17 +182,12 @@ class _PhotoCropScreenState extends State<PhotoCropScreen> {
     final rect = _imageRect(size, imageSize);
     final aspect = _effectiveAspectRatio(imageSize);
     if (aspect == null) {
-      final w = rect.width * 0.8;
-      final h = rect.height * 0.8;
-      _cropRect = Rect.fromLTWH(
-        rect.left + (rect.width - w) / 2,
-        rect.top + (rect.height - h) / 2,
-        w,
-        h,
-      );
+      // 第 7 条：默认裁剪框取最大——自由裁剪时就是整张图（居中即整图）。
+      _cropRect = rect;
     } else {
-      // 固定比例：取图片区能放下的最大比例框，再留 80% 余量。
-      final w = math.min(rect.width, rect.height * aspect) * 0.8;
+      // 第 7 条：固定比例取图片区能放下的最大比例框（居中），不再留
+      // 80% 余量；需要裁小由用户自己调。
+      final w = math.min(rect.width, rect.height * aspect);
       final h = w / aspect;
       _cropRect = Rect.fromLTWH(
         rect.left + (rect.width - w) / 2,

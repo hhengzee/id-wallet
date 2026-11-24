@@ -6,6 +6,9 @@ import '../services/lock_service.dart';
 import '../widgets/apple_design.dart';
 import '../widgets/glass.dart';
 import 'change_pin_screen.dart';
+import 'hidden_docs_screen.dart';
+import 'members_screen.dart';
+import 'recently_deleted_screen.dart';
 
 /// 设置：应用锁状态（强制开启，不可关闭）、到期提醒、证件类型管理、清空数据。
 class SettingsScreen extends StatefulWidget {
@@ -24,6 +27,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
   BiometricKind _bioKind = BiometricKind.none;
   bool _remindersEnabled = true;
   List<DocumentType> _types = [];
+  int _hiddenCount = 0;
+  int _deletedCount = 0;
   bool _loading = true;
 
   @override
@@ -37,14 +42,27 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final bioKind = await _lock.biometricKind;
     final reminders = await _settings.remindersEnabled;
     final types = await _repo.getTypes();
+    final hidden = await _repo.getHidden();
+    // getRecentlyDeleted 内部先清理过期（超过 30 天）的再计数。
+    final deleted = await _repo.getRecentlyDeleted();
     if (!mounted) return;
     setState(() {
       _hasPin = hasPin;
       _bioKind = bioKind;
       _remindersEnabled = reminders;
       _types = types;
+      _hiddenCount = hidden.length;
+      _deletedCount = deleted.length;
       _loading = false;
     });
+  }
+
+  /// 打开卡片管理里的子页，回来后刷新张数。
+  Future<void> _openCardManagement(Widget page) async {
+    await Navigator.of(context).push(
+      ApplePageRoute(builder: (_) => page),
+    );
+    _load();
   }
 
   Future<void> _toggleReminders(bool value) async {
@@ -196,22 +214,22 @@ class _SettingsScreenState extends State<SettingsScreen> {
         '未录入面容 ID，将使用密码解锁；在系统设置中录入后自动启用',
       _ => '已启用（跟随系统设置），打开应用时优先验证',
     };
+    // 第 10 条：顶部导航栏改成长条悬浮玻璃（与首页顶部按钮同款），
+    // 浮在内容上方；内容滚动时玻璃条不动。
+    final topPadding = MediaQuery.paddingOf(context).top;
     return Scaffold(
-      appBar: AppBar(
-        backgroundColor: Colors.transparent,
-        surfaceTintColor: Colors.transparent,
-        flexibleSpace: frostedBarBackground(context),
-        title: Text('设置', style: AppText.title(context)),
-      ),
       // 设置页统一用顶部悬浮按键同一套玻璃质感（第 6 条）：
       // GlassBackground 渐变底（与首页同款）+ 玻璃卡片，
       // 不用默认的不透明脚手架底色。
       body: GlassBackground(
-        child: _loading
-            ? const Center(child: CircularProgressIndicator())
-            : ListView(
-              padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
-              children: [
+        child: Stack(
+          children: [
+            _loading
+                ? const Center(child: CircularProgressIndicator())
+                : ListView(
+                    padding:
+                        EdgeInsets.fromLTRB(16, topPadding + 72, 16, 32),
+                    children: [
                 _sectionTitle(context, '安全'),
                 _card(context, [
                   const ListTile(
@@ -247,6 +265,41 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     subtitle: const Text('到期前 30 天、7 天、1 天本地提醒'),
                     value: _remindersEnabled,
                     onChanged: _toggleReminders,
+                  ),
+                ]),
+                const SizedBox(height: 24),
+                _sectionTitle(context, '卡片管理'),
+                _card(context, [
+                  ListTile(
+                    leading: const Icon(Icons.people_outline),
+                    title: const Text('成员管理'),
+                    subtitle: const Text('查看与添加家庭成员'),
+                    trailing: const Icon(Icons.chevron_right),
+                    onTap: () =>
+                        _openCardManagement(const MembersScreen()),
+                  ),
+                  ListTile(
+                    leading: const Icon(Icons.visibility_off_outlined),
+                    title: const Text('已隐藏'),
+                    subtitle: Text(
+                      _hiddenCount == 0 ? '暂无已隐藏的卡片' : '$_hiddenCount 张',
+                    ),
+                    trailing: const Icon(Icons.chevron_right),
+                    onTap: () =>
+                        _openCardManagement(const HiddenDocsScreen()),
+                  ),
+                  ListTile(
+                    leading: const Icon(Icons.delete_outline),
+                    title: const Text('最近删除'),
+                    subtitle: Text(
+                      _deletedCount == 0
+                          ? '暂无删除的卡片'
+                          : '$_deletedCount 张 · 30 天内可恢复',
+                    ),
+                    trailing: const Icon(Icons.chevron_right),
+                    onTap: () => _openCardManagement(
+                      const RecentlyDeletedScreen(),
+                    ),
                   ),
                 ]),
                 const SizedBox(height: 24),
@@ -310,6 +363,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ]),
               ],
             ),
+            // 顶部悬浮玻璃长条（第 10 条）：浮在内容上方，滚动时不动。
+            Positioned(
+              top: topPadding + 8,
+              left: 12,
+              right: 12,
+              child: const FloatingGlassBar(title: '设置'),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -325,7 +387,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   /// 设置里的分组卡片（第 6 条）：与顶部悬浮按键同一套玻璃质感，
-  /// 不用半透明纯色底。AppBar 已是 frostedBarBackground。
+  /// 不用半透明纯色底。顶部导航条已是 FloatingGlassBar（第 10 条）。
   Widget _card(BuildContext context, List<Widget> children) {
     return GlassContainer(
       borderRadius: 14,

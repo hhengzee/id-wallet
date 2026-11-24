@@ -138,6 +138,10 @@ class Member {
       );
 }
 
+/// “最近删除”保留天数（第 14 条）：删除后 30 天内可恢复，
+/// 超过 30 天自动彻底删除（含照片文件）。
+const int kTrashRetentionDays = 30;
+
 /// 一条证件记录。
 class DocumentRecord {
   const DocumentRecord({
@@ -155,6 +159,8 @@ class DocumentRecord {
     required this.updatedAt,
     this.sortOrder = 0,
     this.memberId,
+    this.hidden = false,
+    this.deletedAt,
   });
 
   final String id;
@@ -186,6 +192,29 @@ class DocumentRecord {
 
   /// 所属成员 id；null 表示迁移前的老记录（展示时按主成员处理）。
   final String? memberId;
+
+  /// 已隐藏（第 13 条）：不在首页、筛选计数、到期提醒里出现，
+  /// 只在设置－已隐藏中可见、可取消隐藏。
+  final bool hidden;
+
+  /// 软删除时间（第 14 条）：null 表示未删除；非 null 表示已放进
+  /// “最近删除”，30 天内可恢复，逾期自动彻底删除。
+  final DateTime? deletedAt;
+
+  /// “最近删除”里还剩几天可恢复（按日期算）：当天删除剩 30 天，
+  /// 第 30 天剩 0 天（当天过期、启动或打开列表时彻底删除）。
+  /// 未删除返回 null。
+  int? get trashDaysRemaining {
+    if (deletedAt == null) return null;
+    final now = DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    final deletedDay = DateTime(
+      deletedAt!.year,
+      deletedAt!.month,
+      deletedAt!.day,
+    );
+    return kTrashRetentionDays - today.difference(deletedDay).inDays;
+  }
 
   /// 距到期天数（按日期比较，忽略时分秒）。无有效期返回 null。
   int? get daysUntilExpiry {
@@ -224,6 +253,8 @@ class DocumentRecord {
         'updated_at': updatedAt.millisecondsSinceEpoch,
         'sort_order': sortOrder,
         'member_id': memberId,
+        'hidden': hidden ? 1 : 0,
+        'deleted_at': deletedAt?.millisecondsSinceEpoch,
       };
 
   factory DocumentRecord.fromMap(Map<String, dynamic> map) {
@@ -274,6 +305,10 @@ class DocumentRecord {
           DateTime.fromMillisecondsSinceEpoch(map['updated_at'] as int),
       sortOrder: map['sort_order'] as int? ?? 0,
       memberId: map['member_id'] as String?,
+      hidden: (map['hidden'] as int?) == 1,
+      deletedAt: map['deleted_at'] == null
+          ? null
+          : DateTime.fromMillisecondsSinceEpoch(map['deleted_at'] as int),
     );
   }
 
@@ -293,6 +328,9 @@ class DocumentRecord {
     DateTime? updatedAt,
     int? sortOrder,
     String? memberId,
+    bool? hidden,
+    DateTime? deletedAt,
+    bool clearDeletedAt = false,
   }) =>
       DocumentRecord(
         id: id,
@@ -309,6 +347,8 @@ class DocumentRecord {
         updatedAt: updatedAt ?? this.updatedAt,
         sortOrder: sortOrder ?? this.sortOrder,
         memberId: memberId ?? this.memberId,
+        hidden: hidden ?? this.hidden,
+        deletedAt: clearDeletedAt ? null : (deletedAt ?? this.deletedAt),
       );
 }
 

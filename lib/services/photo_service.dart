@@ -1,5 +1,6 @@
 import 'dart:io';
 import 'dart:math' as math;
+import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
@@ -67,6 +68,32 @@ class PhotoAddFailure implements Exception {
   static const String cameraPermissionMessage =
       '没有相机权限。请在系统设置 → 证件夹夹里允许使用相机，然后再试一次。';
 
+  /// PDF 文件在选择器给出的路径上不存在：文件还没下载到本机
+  /// （存在 iCloud 云盘里时常见），先在“文件”App 里打开它下载。
+  static const String icloudPdfMessage =
+      '这个 PDF 文件还没有下载到本机。请先在“文件”App 里打开这个 PDF，等它下载完成后再导入。';
+
+  /// PDF 渲染组件（pdfx 插件）未加载：平台通道没有该插件的实现。
+  static const String pdfComponentMessage =
+      'PDF 组件加载失败，请尝试重新安装应用。';
+
+  /// pdfx 打开失败（RENDER_ERROR）：CGPDFDocument 打不开——文件已损坏
+  /// 或格式不受支持（加密文件也会走到这里）。
+  static const String pdfUnreadableMessage =
+      '这个 PDF 文件无法打开，可能已损坏或格式不受支持，请换一个 PDF 试试。';
+
+  /// 读到的 PDF 文件是空的（0 字节）。
+  static const String pdfEmptyMessage =
+      '这个 PDF 文件是空的，请换一个 PDF 试试。';
+
+  /// 文件存在但读字节失败（权限或文件在读取前被移走等）。
+  static const String pdfReadFailedMessage =
+      '无法读取这个 PDF 文件，请重试或换一个 PDF 试试。';
+
+  /// 文件选择器返回了文件但没有给路径：没拿到可读的文件。
+  static const String pdfNoPathMessage =
+      '未能读取所选文件，请重试。';
+
   /// 把 image_picker / 文件系统的底层错误翻译成用户能看懂的原因。
   /// image_picker iOS 端的错误码（image_picker_ios 0.8.13）：
   /// photo_access_denied / camera_access_denied 为权限拒绝；
@@ -74,6 +101,12 @@ class PhotoAddFailure implements Exception {
   /// 下不来时走的就是这条（loadDataRepresentation 报错）。
   factory PhotoAddFailure.fromPickError(Object error) {
     if (error is PhotoAddFailure) return error;
+    // MissingPluginException 不继承 PlatformException，要先单独认：
+    // 某个插件的平台实现没注册时，方法通道调用就抛它。
+    if (error is MissingPluginException) {
+      return const PhotoAddFailure(
+          PhotoAddFailureKind.unknown, pdfComponentMessage);
+    }
     if (error is PlatformException) {
       switch (error.code) {
         case 'photo_access_denied':
@@ -84,6 +117,11 @@ class PhotoAddFailure implements Exception {
         case 'camera_access_restricted':
           return const PhotoAddFailure(
               PhotoAddFailureKind.permission, cameraPermissionMessage);
+        case 'RENDER_ERROR':
+          // pdfx 原生侧打不开 PDF（CGPDFDocument 返回 nil：文件已损坏、
+          // 格式不受支持，或加密文件）。
+          return const PhotoAddFailure(
+              PhotoAddFailureKind.unknown, pdfUnreadableMessage);
         case 'invalid_image':
           final detail = error.message ?? '';
           if (detail.contains('Could not decode image data')) {
@@ -322,12 +360,20 @@ class PhotoService {
 
   /// 选一个 PDF 文件（系统文件选择器，只显示 .pdf）。
   /// 用户取消返回 null；iOS 上用 UIDocumentPickerViewController，全本地。
+  /// 平台返回了文件但没给路径时抛错，不静默返回（否则调用方会当作
+  /// 用户取消而没有任何提示）。
   Future<String?> pickPdfPath() async {
     final file = await FilePicker.pickFile(
       type: FileType.custom,
       allowedExtensions: ['pdf'],
     );
-    return file?.path;
+    if (file == null) return null;
+    final path = file.path;
+    if (path == null) {
+      throw const PhotoAddFailure(
+          PhotoAddFailureKind.unknown, PhotoAddFailure.pdfNoPathMessage);
+    }
+    return path;
   }
 
   /// 把 [pdfPath] 处的 PDF 各页渲染成图片并存入沙盒（第 7 条）：
@@ -335,19 +381,44 @@ class PhotoService {
   /// 最多渲染 [maxCount] 页（调用方按类型上限与已添加数算出剩余量传入）。
   /// 返回存入沙盒的照片列表与 PDF 总页数（总页数 > 导入页数时，
   /// 调用方提示用户只导入了前几页）；渲染失败抛 [PhotoAddFailure]。
+  ///
+  /// v1.0.17 改走字节路线：先把文件读成字节，用
+  /// [PdfRenderService.renderData] 内存渲染，不再把路径交给 pdfx——
+  /// v1.0.16 的 openFile(path) 在真机上所有 PDF 都失败，原因是原生侧
+  /// 打不开选择器给出的临时副本路径。文件不存在时按 iCloud 未下载
+  /// 处理（路径已给出却没有文件，就是还没下载到本机）；底层错误
+  /// 经 debugPrint 记录类型与详情后由 [PhotoAddFailure.fromPickError]
+  /// 翻译成具体文案，不再只给通用提示。
   Future<({List<DocumentPhoto> photos, int totalPages})> importPdfPages(
     String pdfPath,
     String documentId,
     int firstIndex, {
     required int maxCount,
   }) async {
+    final file = File(pdfPath);
+    if (!await file.exists()) {
+      throw const PhotoAddFailure(
+          PhotoAddFailureKind.icloud, PhotoAddFailure.icloudPdfMessage);
+    }
+    Uint8List bytes;
+    try {
+      bytes = await file.readAsBytes();
+    } on FileSystemException {
+      throw const PhotoAddFailure(
+          PhotoAddFailureKind.unknown, PhotoAddFailure.pdfReadFailedMessage);
+    }
+    if (bytes.isEmpty) {
+      throw const PhotoAddFailure(
+          PhotoAddFailureKind.unknown, PhotoAddFailure.pdfEmptyMessage);
+    }
     ({List<Uint8List> pages, int totalPages}) rendered;
     try {
-      rendered = await pdfRenderService.renderPages(
-        pdfPath,
+      rendered = await pdfRenderService.renderData(
+        bytes,
         maxPages: maxCount,
       );
     } catch (e) {
+      debugPrint('PDF import failed: ${e.runtimeType}: $e');
       throw PhotoAddFailure.fromPickError(e);
     }
     final pages = rendered.pages;

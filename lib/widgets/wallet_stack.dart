@@ -28,7 +28,9 @@ import 'photo_image.dart';
 ///   标题边；再点或下滑收起；展开/收起用临界阻尼弹簧（阻尼比 1.0）；
 /// - 堆叠里的卡片永远一样大：不随位置缩小、不压暗；滑动切换时卡片之间
 ///   的间距拉开（最大 +15%），距离感只用间距表达，不缩放；
-/// - 卡片右滑超过阈值：弹出删除确认（防误删），取消则弹簧弹回；
+/// - 卡片左滑超过阈值：停在操作区露出隐藏与删除（第 13 条），
+///   点隐藏直接隐藏（设置－已隐藏里可恢复），点删除弹确认框
+///   （防误删，确认后放进“最近删除”，第 14 条）；没过阈值弹簧弹回；
 /// - 长按拖动：卡片跟手上下移动，越过中线时其他卡让位（弹簧滑开），
 ///   松手后顺序写库，下次打开仍是这个顺序；
 /// - 堆叠边界用橡皮筋：滑到头再拉，阻力渐增而不是硬停。
@@ -64,8 +66,12 @@ int snapCarouselIndex({
   return target.clamp(0, count - 1);
 }
 
-/// 右滑删除的触发阈值（px）。
-const double kSwipeDeleteThreshold = 110;
+/// 左滑操作（第 13 条）的触发阈值（px）：向左滑过它就停在操作区，
+/// 露出隐藏与删除两个按钮；没过则弹簧弹回。
+const double kSwipeActionsThreshold = 110;
+
+/// 左滑操作区的宽度（px）：隐藏 + 删除两个按钮各 80。
+const double kSwipeActionsWidth = 160;
 
 /// 滑动切换时卡片间距的拉开幅度（相对 peekHeight）：静止时为 0，
 /// 切换途中最大 +15%，卡片之间散开——距离感只用间距表达，不缩放。
@@ -73,6 +79,14 @@ const double kCarouselSpread = 0.15;
 
 /// 下滑收起的触发阈值（px，速度够快时放宽）。
 const double kCollapseDragThreshold = 90;
+
+/// 上滑前进（第 6 条）松手判定的进度阈值：拖过一半就顺势完成，
+/// 否则弹回展开态（与 iOS 交互式返回同一规则）。
+const double kAdvanceProgressThreshold = 0.5;
+
+/// 上滑前进松手判定的速度阈值（px/s，与下滑收起的 600 对称）：
+/// 向上甩得够快时即使拖得不够远也顺势完成。
+const double kAdvanceFlingVelocity = 600;
 
 class WalletStack extends StatefulWidget {
   const WalletStack({
@@ -90,10 +104,12 @@ class WalletStack extends StatefulWidget {
     required this.onCollapse,
     required this.onOpenDetail,
     required this.onDelete,
+    required this.onHide,
     required this.onReorder,
     this.onPhotosChanged,
     this.photosLoader,
     this.topOffset = 0,
+    this.maxVisibleOthers = 2,
   });
 
   /// 按展示顺序排列的证件（父组件按 sort_order 排好传进来）。
@@ -135,6 +151,9 @@ class WalletStack extends StatefulWidget {
   /// 用户在删除确认里点了“删除”。
   final ValueChanged<DocumentRecord> onDelete;
 
+  /// 左滑操作区里点了“隐藏”（第 13 条）：父组件写库隐藏并刷新。
+  final ValueChanged<DocumentRecord> onHide;
+
   /// 长按拖动排序完成后的新顺序（id 列表，父组件写库）。
   final ValueChanged<List<String>> onReorder;
 
@@ -146,6 +165,11 @@ class WalletStack extends StatefulWidget {
   /// 偏移只定静止/展开位置——卡片滑动时可以越过它上滑进按钮区
   /// （内层 Stack 是 Clip.none），从按钮后面经过。
   final double topOffset;
+
+  /// 展开态下其余卡片最多露出几张的边（第 3 条）：默认 2 张——
+  /// 展开卡 + 下面约两张，排在后面的收到屏幕下方不显示，
+  /// 信息面板也不再为它们预留空间。
+  final int maxVisibleOthers;
 
   @override
   State<WalletStack> createState() => _WalletStackState();
@@ -160,10 +184,15 @@ class _WalletStackState extends State<WalletStack>
   /// 展开进度（0 轮播 → 1 展开）：点卡切换时用临界阻尼弹簧过渡。
   late final AnimationController _expandController;
 
-  /// 右滑删除的横向位移（px）：拖动时直接赋值，松手时弹簧回 0 或停在阈值。
+  /// 左滑操作的横向位移（px，第 13 条）：拖动时直接赋值（向左为负），
+  /// 松手时弹簧回 0（没过阈值）或停在 −kSwipeActionsWidth（露出操作区）。
   late final AnimationController _swipeController;
   String? _swipeDocId;
   bool _swipePastThreshold = false;
+
+  /// 左滑操作区是否正展开着（停在 −kSwipeActionsWidth）：展开时点卡片
+  /// 本身、竖滑轮播、或在别的卡上开始左滑都会先把它收起。
+  bool _swipeActionsOpen = false;
 
   /// 下滑收起的纵向位移（px）：拖动时直接赋值，松手时弹簧回 0 或触发收起。
   late final AnimationController _downController;
@@ -191,8 +220,26 @@ class _WalletStackState extends State<WalletStack>
   /// 本次轮播拖动累计的 dy（px），下滑收起判断用。
   double _dragDy = 0;
 
+  /// 上滑前进（第 6 条）：本次拖动是否从下方折叠区开始。
+  bool _upSwipeFromCollapsed = false;
+
+  /// 上滑前进的目标轮播偏移（展开卡的下一张到顶部）；null = 本次
+  /// 不可前进（最后一张卡，或拖动不是从折叠区开始）。
+  double? _advanceTarget;
+
+  /// 上滑前进开始时的轮播偏移（松手取消时弹回这里）。
+  double _advanceStartOffset = 0;
+
+  /// 上滑前进开始时的展开进度（正常为 1；点开卡片的弹簧还没跑完就
+  /// 上滑时小于 1——进度从它起算，不跳变）。
+  double _advanceStartExpand = 1;
+
   /// 展开信息面板按可用空间压矮后的实际高度（每帧 build 时算）。
   double _currentInfoHeight = 0;
+
+  /// 堆叠盒子的高度（每帧 build 时由 LayoutBuilder 填入；展开态
+  /// 下排在后面的卡收到屏幕下方时用它定位，见 _computeTop）。
+  double _stackHeight = 800;
 
   /// 布局代次：离散布局变化（换卡展开、排序换位、增删卡、面板高度变）
   /// 时 +1；build 里发现代次变了才做位移补偿，连续动画帧不触发。
@@ -347,12 +394,19 @@ class _WalletStackState extends State<WalletStack>
         if (d.id == id) break;
         k++;
       }
-      expandedTop =
-          widget.cardHeight +
-          widget.gap +
-          _currentInfoHeight +
-          widget.gap +
-          k * widget.edgeHeight;
+      if (k >= widget.maxVisibleOthers) {
+        // 第 3 条：展开态只留约两张在下面露边，排在后面的收到屏幕
+        // 下方、不显示；收起/换卡时沿展开插值滑回轮播位，不跳变。
+        expandedTop =
+            _stackHeight + (k - widget.maxVisibleOthers) * widget.edgeHeight;
+      } else {
+        expandedTop =
+            widget.cardHeight +
+            widget.gap +
+            _currentInfoHeight +
+            widget.gap +
+            k * widget.edgeHeight;
+      }
     }
     // 长按拖动中的卡：跟手指走（不参与展开插值，排序时本就是轮播态）。
     final base = id == _reorderDocId
@@ -367,13 +421,46 @@ class _WalletStackState extends State<WalletStack>
   double _visualTop(String id) =>
       _computeTop(id) + _topOffsetController(id).value;
 
+  /// 下方折叠区的顶边（堆叠局部坐标）= 信息面板底边；展开态下从
+  /// 这里往下是折叠收起的卡片。第 6 条的上滑手势只认从这里开始的拖动，
+  /// 信息面板自身的纵向滚动不受影响。
+  double get _collapsedAreaTop =>
+      widget.topOffset + widget.cardHeight + widget.gap + _currentInfoHeight;
+
+  /// 上滑前进的当前进度（0 = 还在展开态，1 = 已完全折叠 + 前进一格）：
+  /// 手指上滑的距离按轮播单位（peekHeight）换算，再除以本次行程
+  /// （目标偏移 − 起始偏移，一般为一格）。
+  double get _advanceProgress {
+    final target = _advanceTarget;
+    if (target == null) return 0;
+    final travel = target - _advanceStartOffset;
+    if (travel <= 0.01) return 0;
+    return ((-_dragDy / widget.peekHeight) / travel).clamp(0.0, 1.0);
+  }
+
   // ---------- 轮播拖动 / 下滑收起（整叠纵向手势） ----------
 
   void _onVerticalDragStart(DragStartDetails details) {
     if (_reorderDocId != null) return;
+    // 左滑操作区打开时开始竖滑：先收起操作区（第 13 条）。
+    _closeSwipeActions();
     if (_expanded) {
       _downController.value = 0;
       _dragDy = 0;
+      // 第 6 条：记下本次拖动是否从下方折叠区开始，以及前进目标
+      // （展开卡的下一张到顶部；已是最后一张则不可前进）。
+      _upSwipeFromCollapsed =
+          details.localPosition.dy >= _collapsedAreaTop;
+      final index =
+          _displayDocs.indexWhere((d) => d.id == widget.expandedDocId);
+      _advanceTarget =
+          (_upSwipeFromCollapsed &&
+                  index >= 0 &&
+                  index < _displayDocs.length - 1)
+              ? (index + 1).toDouble()
+              : null;
+      _advanceStartOffset = _offsetController.value;
+      _advanceStartExpand = _expandController.value;
       return;
     }
     _carouselDragging = true;
@@ -386,7 +473,24 @@ class _WalletStackState extends State<WalletStack>
     if (_reorderDocId != null) return;
     _dragDy += details.delta.dy;
     if (_expanded) {
-      // 下滑收起：卡片跟手往下走（带阻力，最多 200px）。
+      if (_dragDy <= 0 && _advanceTarget != null) {
+        // 第 6 条：上滑前进——拖动实时驱动进度（跟手）：展开进度
+        // 从起点向 0 走、轮播偏移从起点向目标走，两者都按手指位置
+        // 直接给控制器赋值，AnimatedBuilder 每帧重建，60fps 不跳变。
+        final p = _advanceProgress;
+        _expandController.value = _advanceStartExpand * (1 - p);
+        _offsetController.value =
+            _advanceStartOffset +
+            p * (_advanceTarget! - _advanceStartOffset);
+        _downController.value = 0;
+        return;
+      }
+      // 下滑收起：先把上滑进度复位（若之前上滑过），再跟手往下拉
+      // （带阻力，最多 200px）。
+      if (_expandController.value < _advanceStartExpand) {
+        _expandController.value = _advanceStartExpand;
+        _offsetController.value = _advanceStartOffset;
+      }
       final dy = _dragDy.clamp(0.0, 200.0);
       _downController.value = dy > 0 ? dy : 0;
       return;
@@ -405,6 +509,50 @@ class _WalletStackState extends State<WalletStack>
   void _onVerticalDragEnd(DragEndDetails details) {
     if (_reorderDocId != null) return;
     if (_expanded) {
+      final target = _advanceTarget;
+      // 第 6 条：上滑前进的松手判定——本次上滑过（_dragDy < 0），且
+      // 拖过一半（进度 ≥ 0.5）或向上甩得够快 → 顺势完成：展开进度与
+      // 轮播偏移从当前跟手位置弹簧到终点、同时收起，不跳变；
+      // 没过判定 → 两者一起弹簧回展开态起点。
+      if (target != null && _dragDy < 0) {
+        final p = _advanceProgress;
+        final velocity = details.velocity.pixelsPerSecond.dy;
+        if (p >= kAdvanceProgressThreshold ||
+            velocity < -kAdvanceFlingVelocity) {
+          HapticFeedback.selectionClick();
+          _expandController.springTo(
+            0,
+            dampingRatio: 1.0,
+            response: 0.35,
+            instant: reduceMotion(context),
+          );
+          final velocityUnits =
+              -details.velocity.pixelsPerSecond.dy / widget.peekHeight;
+          _offsetController.springTo(
+            target,
+            dampingRatio: 0.8,
+            response: 0.35,
+            velocity: velocityUnits,
+            instant: reduceMotion(context),
+          );
+          widget.onCollapse();
+        } else {
+          _expandController.springTo(
+            1,
+            dampingRatio: 1.0,
+            response: 0.35,
+            instant: reduceMotion(context),
+          );
+          _offsetController.springTo(
+            _advanceStartOffset,
+            dampingRatio: 0.8,
+            response: 0.35,
+            instant: reduceMotion(context),
+          );
+        }
+        _advanceTarget = null;
+        return;
+      }
       final dy = _downController.value;
       final velocity = details.velocity.pixelsPerSecond.dy;
       // 下滑够远或甩得够快 → 收起：位移与展开进度一起弹簧回 0，
@@ -454,6 +602,22 @@ class _WalletStackState extends State<WalletStack>
   void _onVerticalDragCancel() {
     _carouselDragging = false;
     if (_expanded) {
+      // 第 6 条：上滑前进被打断时弹回展开态。
+      if (_advanceTarget != null && _dragDy < 0) {
+        _expandController.springTo(
+          1,
+          dampingRatio: 1.0,
+          response: 0.35,
+          instant: reduceMotion(context),
+        );
+        _offsetController.springTo(
+          _advanceStartOffset,
+          dampingRatio: 0.8,
+          response: 0.35,
+          instant: reduceMotion(context),
+        );
+        _advanceTarget = null;
+      }
       _downController.springTo(
         0,
         dampingRatio: 0.8,
@@ -463,57 +627,106 @@ class _WalletStackState extends State<WalletStack>
     }
   }
 
-  // ---------- 右滑删除（单张卡横向手势） ----------
+  // ---------- 左滑操作：隐藏 / 删除（第 13 条，单张卡横向手势） ----------
+  //
+  // 方向：向左滑（手指从右向左）。与第 9 条内页右滑返回是反方向，
+  // 且返回手势只在详情/编辑等内页生效、首页卡片没有返回手势，
+  // 两者互不冲突；长按拖动排序、竖滑轮播也不受影响。
+  // 松手过阈值时不直接弹确认框，而是弹簧停在操作区宽度处，
+  // 露出“隐藏 + 删除”两个按钮，点哪个走哪个：
+  // - 隐藏：直接隐藏（无确认，设置－已隐藏里可取消隐藏）；
+  // - 删除：弹确认框（防误删），确认后放进“最近删除”（第 14 条）。
+
+  /// 收起已展开的左滑操作区（弹簧回 0）。操作区打开时竖滑轮播、
+  /// 点卡片本身、或在别的卡上开始左滑都会先调它。
+  void _closeSwipeActions() {
+    if (_swipeDocId == null) return;
+    _swipeController.springTo(
+      0,
+      dampingRatio: 0.8,
+      response: 0.3,
+      instant: reduceMotion(context),
+    );
+    _swipeDocId = null;
+    _swipeActionsOpen = false;
+  }
 
   void _onHorizontalDragStart(DragStartDetails details, DocumentRecord doc) {
     if (_expanded || _reorderDocId != null) return;
+    // 在别的卡上开始左滑：已打开的操作区直接收起（不弹动画）。
+    if (_swipeDocId != null && _swipeDocId != doc.id) {
+      _swipeDocId = null;
+      _swipeActionsOpen = false;
+      _swipeController.value = 0;
+    }
     _swipeDocId = doc.id;
     _swipeController.value = 0;
     _swipePastThreshold = false;
+    _swipeActionsOpen = false;
   }
 
   void _onHorizontalDragUpdate(DragUpdateDetails details, DocumentRecord doc) {
     if (_swipeDocId != doc.id) return;
     var dx = _swipeController.value + details.delta.dx;
-    // 向左只允许一点点（橡皮筋），向右随便滑。
-    if (dx < 0) dx = rubberband(dx, 200);
+    // 向右只允许一点点（橡皮筋），向左随便滑。
+    if (dx > 0) dx = rubberband(dx, 200);
     _swipeController.value = dx;
-    if (!_swipePastThreshold && dx > kSwipeDeleteThreshold) {
+    if (!_swipePastThreshold && dx < -kSwipeActionsThreshold) {
       _swipePastThreshold = true;
       HapticFeedback.lightImpact();
-    } else if (_swipePastThreshold && dx <= kSwipeDeleteThreshold) {
+    } else if (_swipePastThreshold && dx >= -kSwipeActionsThreshold) {
       _swipePastThreshold = false;
     }
   }
 
-  Future<void> _onHorizontalDragEnd(
-    DragEndDetails details,
-    DocumentRecord doc,
-  ) async {
+  void _onHorizontalDragEnd(DragEndDetails details, DocumentRecord doc) {
     if (_swipeDocId != doc.id) return;
     final dx = _swipeController.value;
-    if (dx <= kSwipeDeleteThreshold) {
-      _swipeController.springTo(
-        0,
-        dampingRatio: 0.8,
-        response: 0.3,
-        instant: reduceMotion(context),
-      );
-      _swipeDocId = null;
+    if (dx >= -kSwipeActionsThreshold) {
+      // 没过阈值：弹回。
+      _closeSwipeActions();
       return;
     }
-    // 滑过阈值：停在阈值处，弹出确认；取消则弹回，确认才删。
+    // 滑过阈值：弹簧停在操作区宽度处，露出隐藏与删除，不弹确认框。
+    _swipeActionsOpen = true;
     _swipeController.springTo(
-      kSwipeDeleteThreshold,
+      -kSwipeActionsWidth,
       dampingRatio: 1.0,
       response: 0.3,
       instant: reduceMotion(context),
     );
+  }
+
+  void _onHorizontalDragCancel(DocumentRecord doc) {
+    if (_swipeDocId != doc.id) return;
+    _closeSwipeActions();
+  }
+
+  /// 操作区打开时点任意卡片：先收起操作区，不展开卡片
+  /// （点一下收起，再点才是展开）。
+  void _onCardTap(DocumentRecord doc) {
+    if (_swipeActionsOpen) {
+      _closeSwipeActions();
+      return;
+    }
+    widget.onTapCard(doc);
+  }
+
+  /// 操作区里点“隐藏”：收起操作区，父组件写库隐藏并刷新。
+  void _onHideTap(DocumentRecord doc) {
+    _closeSwipeActions();
+    widget.onHide(doc);
+  }
+
+  /// 操作区里点“删除”：弹确认框（防误删），确认后放进“最近删除”
+  /// （第 14 条：30 天内可在设置－最近删除中恢复）。
+  Future<void> _onDeleteTap(DocumentRecord doc) async {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
         title: Text('删除「${widget.typeName(doc.typeId)}」？'),
-        content: const Text('删除后证件信息和照片都会移除，此操作无法撤销。'),
+        content:
+            const Text('删除后不会立即销毁，可在 30 天内在设置－最近删除中恢复。'),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(context).pop(false),
@@ -530,20 +743,48 @@ class _WalletStackState extends State<WalletStack>
       ),
     );
     if (!mounted) return;
-    _swipeController.value = 0;
-    _swipeDocId = null;
+    _closeSwipeActions();
     if (confirmed == true) widget.onDelete(doc);
   }
 
-  void _onHorizontalDragCancel(DocumentRecord doc) {
-    if (_swipeDocId != doc.id) return;
-    _swipeController.springTo(
-      0,
-      dampingRatio: 0.8,
-      response: 0.3,
-      instant: reduceMotion(context),
+  /// 左滑操作区里的一个按钮（80px 宽、整卡高）：图标 + 文字，
+  /// 点按区域就是整块，不用精确点文字。
+  Widget _swipeActionButton(
+    BuildContext context, {
+    required IconData icon,
+    required String label,
+    required VoidCallback onTap,
+    Color? background,
+    Color? foreground,
+  }) {
+    final theme = Theme.of(context);
+    final bg = background ?? theme.colorScheme.surfaceContainerHigh;
+    final fg = foreground ?? theme.colorScheme.onSurface;
+    return Material(
+      color: bg,
+      child: InkWell(
+        onTap: onTap,
+        child: SizedBox(
+          width: kSwipeActionsWidth / 2,
+          height: double.infinity,
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(icon, color: fg),
+              const SizedBox(height: 4),
+              Text(
+                label,
+                style: TextStyle(
+                  color: fg,
+                  fontSize: 14,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
     );
-    _swipeDocId = null;
   }
 
   // ---------- 长按拖动排序 ----------
@@ -628,13 +869,17 @@ class _WalletStackState extends State<WalletStack>
       builder: (context, constraints) {
         // 展开面板按可用空间压矮（内容多时内部滚动），不把底部的卡顶出屏幕。
         // 面板顶在 topOffset + 卡高 + 间距处，可用高度要把顶部偏移也扣掉。
+        // 第 3 条：只给露边的约两张卡预留边高，收到屏幕下方的卡不占空间，
+        // 面板因此能更高、信息展示空间更大。
         final others = (_displayDocs.length - 1).clamp(0, 1 << 30);
+        final visibleOthers = others.clamp(0, widget.maxVisibleOthers);
+        _stackHeight = constraints.maxHeight;
         final maxInfo =
             constraints.maxHeight -
             widget.topOffset -
             widget.cardHeight -
             widget.gap * 2 -
-            others * widget.edgeHeight -
+            visibleOthers * widget.edgeHeight -
             16;
         final upper = maxInfo < 180.0 ? 180.0 : maxInfo;
         _currentInfoHeight = widget.infoHeight.clamp(180.0, upper).toDouble();
@@ -753,7 +998,7 @@ class _WalletStackState extends State<WalletStack>
         typeName: widget.typeName(doc.typeId),
         typeIcon: widget.typeIcon(doc.typeId),
         heroTag: 'card-${doc.id}',
-        onTap: () => widget.onTapCard(doc),
+        onTap: () => _onCardTap(doc),
       ),
     );
     final withGestures = GestureDetector(
@@ -776,30 +1021,34 @@ class _WalletStackState extends State<WalletStack>
       height: widget.cardHeight,
       child: Stack(
         children: [
-          // 右滑删除的红色底（卡片滑开后露出）。
-          if (swipeDx > 0)
+          // 左滑操作区（第 13 条）：卡片向左滑开后在右侧露出
+          // “隐藏 + 删除”两个按钮（各 80px，共 160px）；
+          // 卡片盖住的部分看不见，圆角由 ClipRRect 兜底。
+          if (swipeDx < 0)
             Positioned.fill(
-              child: Container(
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(20),
-                  color: Theme.of(context).colorScheme.error,
-                ),
-                alignment: Alignment.centerLeft,
-                padding: const EdgeInsets.only(left: 24),
-                child: const Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(Icons.delete_outline, color: Colors.white),
-                    SizedBox(width: 6),
-                    Text(
-                      '删除',
-                      style: TextStyle(
-                        color: Colors.white,
-                        fontSize: 16,
-                        fontWeight: FontWeight.w600,
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(20),
+                child: Container(
+                  alignment: Alignment.centerRight,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      _swipeActionButton(
+                        context,
+                        icon: Icons.visibility_off_outlined,
+                        label: '隐藏',
+                        onTap: () => _onHideTap(doc),
                       ),
-                    ),
-                  ],
+                      _swipeActionButton(
+                        context,
+                        icon: Icons.delete_outline,
+                        label: '删除',
+                        background: Theme.of(context).colorScheme.error,
+                        foreground: Colors.white,
+                        onTap: () => _onDeleteTap(doc),
+                      ),
+                    ],
+                  ),
                 ),
               ),
             ),
@@ -844,37 +1093,25 @@ class _ExpandedInfoState extends State<_ExpandedInfo> {
 
   /// 本证件的照片（卡片封面下方横滑区用）。
   List<DocumentPhoto> _photos = [];
-  int _photoIndex = 0;
 
-  /// 照片条带按卡片比例两张并排（第 5 条）：每页宽 = 一张照片宽，
-  /// viewportFraction 由条带宽算出（见 didChangeDependencies）。
+  /// 当前在第几页照片（第 2 条：一页放两张照片；只有一张照片时
+  /// 那一页只有一张、居中显示）。
+  int _photoPage = 0;
+
+  /// 照片条带按卡片比例两张并排（第 5 条 + 第 2 条）：每页宽 = 整个条带
+  /// 宽（viewportFraction 1.0，不再按 MediaQuery 估算分母——PageView
+  /// 的 viewportFraction 会把页居中，首张贴不到左缘，实测两张时首张
+  /// 居中、第二张被切掉一半；每页内用 Row 放两张，左对齐）。
   late PageController _photoController;
-  double _photoViewportFraction = 0.88;
+
+  /// 每页放两张照片，总页数。
+  int get _photoPageCount => (_photos.length + 1) ~/ 2;
 
   @override
   void initState() {
     super.initState();
-    _photoController =
-        PageController(viewportFraction: _photoViewportFraction);
+    _photoController = PageController();
     _loadPhotos();
-  }
-
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    // 条带宽 = 屏宽 − 堆叠左右边距 16×2 − 玻璃内边距 16×2；
-    // 两张并排，每张宽 (条带宽 − 10) / 2。
-    final stripWidth = MediaQuery.sizeOf(context).width - 64;
-    final fraction = ((stripWidth - 10) / 2) / stripWidth;
-    if ((fraction - _photoViewportFraction).abs() > 0.001) {
-      _photoViewportFraction = fraction;
-      final page = _photoIndex;
-      _photoController.dispose();
-      _photoController = PageController(
-        viewportFraction: fraction,
-        initialPage: page,
-      );
-    }
   }
 
   @override
@@ -886,9 +1123,9 @@ class _ExpandedInfoState extends State<_ExpandedInfo> {
   @override
   void didUpdateWidget(covariant _ExpandedInfo oldWidget) {
     super.didUpdateWidget(oldWidget);
-    // 展开的证件换了：重新加载照片并回到第一张。
+    // 展开的证件换了：重新加载照片并回到第一页。
     if (oldWidget.doc.id != widget.doc.id) {
-      _photoIndex = 0;
+      _photoPage = 0;
       _photos = [];
       _photoController.jumpToPage(0);
       _loadPhotos();
@@ -900,6 +1137,65 @@ class _ExpandedInfoState extends State<_ExpandedInfo> {
     final photos = await load(widget.doc.id);
     if (!mounted) return;
     setState(() => _photos = photos);
+    // 照片删少后页数变少：当前页超出时回到最后一页。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_photoController.hasClients) return;
+      final pages = _photoPageCount;
+      if (pages > 0 && _photoPage >= pages) {
+        _photoPage = pages - 1;
+        _photoController.jumpToPage(_photoPage);
+      }
+    });
+  }
+
+  /// 条带里的一张照片（第 2 条：每页两张的其中一张；点进全屏放大预览）。
+  Widget _photoItem(DocumentPhoto photo, int index, double width) {
+    return SizedBox(
+      width: width,
+      child: GestureDetector(
+        onTap: () => _openPhotoViewer(index),
+        child: PressScale(
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(12),
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                PhotoImage(path: photo.path, fit: BoxFit.cover),
+                Positioned(
+                  left: 0,
+                  right: 0,
+                  bottom: 0,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 4,
+                    ),
+                    color: Colors.black54,
+                    child: Text(
+                      photo.label,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 12,
+                      ),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 当前页可见照片的编号（如“1–2 / 4”；一页只有一张时“3 / 4”）。
+  String _photoRangeLabel() {
+    final first = _photoPage * 2 + 1;
+    final last = (_photoPage * 2 + 2).clamp(1, _photos.length);
+    if (first >= last) return '$first / ${_photos.length}';
+    return '$first–$last / ${_photos.length}';
   }
 
   /// 点照片进全屏放大预览（第 4、8 条）：查看器里可横滑、双指缩放，
@@ -973,25 +1269,50 @@ class _ExpandedInfoState extends State<_ExpandedInfo> {
     );
   }
 
-  Future<void> _copyAll() async {
+  /// “复制信息”（第 11 条）：只复制各类型最重要的 2–3 个字段
+  /// （keyCopyFieldKeysByType），每行“字段名：值”，为空跳过该行；
+  /// 不含证件类型（卡片上已有）、不含备注。详情页的“复制全部”不动，
+  /// 仍复制全部字段。
+  Future<void> _copyKeyInfo() async {
     final doc = widget.doc;
-    // 复制内容与字段列表一致（第 3 条修订 + 10:16 补充）：不含证件名称、
-    // 不含证件类型（卡片上已有），姓名最前、备注最后。
-    final lines = <String>[
-      if (doc.number.isNotEmpty) '证件号码：${doc.number}',
-      if (doc.issueDate != null || doc.expiryDate != null)
-        '${_periodLabel(doc)}：${formatPeriodRange(validityStartOf(issueDate: doc.issueDate, periodText: _periodText(doc)), doc.expiryDate)}',
-    ];
+    final keys =
+        keyCopyFieldKeysByType[doc.typeId] ?? keyCopyFieldKeysGeneric;
     final rows = _dedupedRows();
-    final nameKey = primaryNameFieldByType[doc.typeId];
-    final nameRow =
-        nameKey == null ? null : rows.where((r) => r.key == nameKey).firstOrNull;
-    if (nameRow != null) lines.add('${nameRow.label}：${nameRow.value}');
-    for (final row in rows) {
-      if (row.key == nameKey) continue;
-      lines.add('${row.label}：${row.value}');
+    final byKey = {for (final r in rows) r.key: r};
+    final lines = <String>[];
+    for (final key in keys) {
+      String? label;
+      String? value;
+      if (key == numberFieldByType[doc.typeId]) {
+        // 号码类字段：取核心记录号码（面板上“证件号码”行的值）。
+        label = '证件号码';
+        value = doc.number;
+      } else if (key == periodFieldKey(doc.typeId)) {
+        // 期限类字段：取格式化后的期限范围。
+        label = _periodLabel(doc);
+        value = formatPeriodRange(
+          validityStartOf(
+            issueDate: doc.issueDate,
+            periodText: _periodText(doc),
+          ),
+          doc.expiryDate,
+        );
+      } else {
+        final row = byKey[key];
+        if (row != null) {
+          label = row.label;
+          value = row.value;
+        } else if (numberFieldKeys.contains(key) &&
+            doc.number.isNotEmpty) {
+          // 通用类型的号码字段：结构化行被核心号码去重掉时退到核心号码。
+          label = defOf(doc.typeId, key).label;
+          value = doc.number;
+        }
+      }
+      if (label == null || value == null || value.trim().isEmpty) continue;
+      lines.add('$label：$value');
     }
-    if (doc.notes.isNotEmpty) lines.add('备注：${doc.notes}');
+    if (lines.isEmpty) return;
     await _copy(lines.join('\n'));
   }
 
@@ -1052,53 +1373,27 @@ class _ExpandedInfoState extends State<_ExpandedInfo> {
                         height: stripHeight,
                         child: PageView.builder(
                           controller: _photoController,
-                          itemCount: _photos.length,
+                          itemCount: _photoPageCount,
                           onPageChanged: (i) =>
-                              setState(() => _photoIndex = i),
-                          itemBuilder: (context, i) {
-                            final photo = _photos[i];
-                            return Padding(
-                              padding: EdgeInsets.only(
-                                right: i == _photos.length - 1 ? 0 : 10,
-                              ),
-                              child: GestureDetector(
-                                onTap: () => _openPhotoViewer(i),
-                                child: PressScale(
-                                  child: ClipRRect(
-                                    borderRadius: BorderRadius.circular(12),
-                                    child: Stack(
-                                      fit: StackFit.expand,
-                                      children: [
-                                        PhotoImage(
-                                            path: photo.path,
-                                            fit: BoxFit.cover),
-                                        Positioned(
-                                          left: 0,
-                                          right: 0,
-                                          bottom: 0,
-                                          child: Container(
-                                            padding: const EdgeInsets.symmetric(
-                                              horizontal: 8,
-                                              vertical: 4,
-                                            ),
-                                            color: Colors.black54,
-                                            child: Text(
-                                              photo.label,
-                                              style: const TextStyle(
-                                                color: Colors.white,
-                                                fontSize: 12,
-                                              ),
-                                              maxLines: 1,
-                                              overflow:
-                                                  TextOverflow.ellipsis,
-                                            ),
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                ),
-                              ),
+                              setState(() => _photoPage = i),
+                          itemBuilder: (context, page) {
+                            final first = page * 2;
+                            final second = first + 1;
+                            final items = [
+                              _photoItem(_photos[first], first, itemWidth),
+                              if (second < _photos.length) ...[
+                                const SizedBox(width: 10),
+                                _photoItem(
+                                    _photos[second], second, itemWidth),
+                              ],
+                            ];
+                            // 只有一张照片时居中；两张及以上时首张靠左、
+                            // 前两张完整显示（第 2 条）。
+                            return Row(
+                              mainAxisAlignment: _photos.length == 1
+                                  ? MainAxisAlignment.center
+                                  : MainAxisAlignment.start,
+                              children: items,
                             );
                           },
                         ),
@@ -1108,13 +1403,13 @@ class _ExpandedInfoState extends State<_ExpandedInfo> {
                   const SizedBox(height: 6),
                   Row(
                     children: [
-                      for (var i = 0; i < _photos.length; i++)
+                      for (var i = 0; i < _photoPageCount; i++)
                         Container(
                           width: 6,
                           height: 6,
                           margin: const EdgeInsets.only(right: 4),
                           decoration: BoxDecoration(
-                            color: i == _photoIndex
+                            color: i == _photoPage
                                 ? theme.colorScheme.primary
                                 : theme.colorScheme.outline
                                     .withValues(alpha: 0.4),
@@ -1123,7 +1418,7 @@ class _ExpandedInfoState extends State<_ExpandedInfo> {
                         ),
                       const Spacer(),
                       Text(
-                        '${_photoIndex + 1} / ${_photos.length}',
+                        _photoRangeLabel(),
                         style: theme.textTheme.bodySmall?.copyWith(
                           color: theme.colorScheme.onSurfaceVariant,
                         ),
@@ -1220,9 +1515,9 @@ class _ExpandedInfoState extends State<_ExpandedInfo> {
             children: [
               Expanded(
                 child: GlassButton(
-                  label: '复制全部',
+                  label: '复制信息',
                   icon: Icons.copy_outlined,
-                  onPressed: _copyAll,
+                  onPressed: _copyKeyInfo,
                 ),
               ),
               const SizedBox(width: 12),

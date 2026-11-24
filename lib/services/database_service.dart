@@ -35,7 +35,7 @@ class DatabaseService {
     final path = debugDatabasePath ?? p.join(dir, 'id_wallet.db');
     return openDatabase(
       path,
-      version: 5,
+      version: 6,
       onCreate: (db, version) async {
         await db.execute('''
           CREATE TABLE document_types (
@@ -61,6 +61,8 @@ class DatabaseService {
             updated_at INTEGER NOT NULL,
             sort_order INTEGER NOT NULL DEFAULT 0,
             member_id TEXT,
+            hidden INTEGER NOT NULL DEFAULT 0,
+            deleted_at INTEGER,
             FOREIGN KEY (type_id) REFERENCES document_types (id)
           )
         ''');
@@ -88,6 +90,8 @@ class DatabaseService {
             'CREATE INDEX idx_documents_member ON documents (member_id)');
         await db.execute(
             'CREATE INDEX idx_documents_expiry ON documents (expiry_date)');
+        await db.execute(
+            'CREATE INDEX idx_documents_deleted ON documents (deleted_at)');
         await db.execute(
             'CREATE INDEX idx_photos_document ON photos (document_id)');
 
@@ -171,6 +175,29 @@ class DatabaseService {
             conflictAlgorithm: ConflictAlgorithm.ignore,
           );
         }
+        if (oldVersion < 6) {
+          // v6（第 13、14 条，一次迁移加两列）：
+          // - hidden：左滑“隐藏”标记，已隐藏的卡只在设置－已隐藏中出现；
+          // - deleted_at：软删除时间戳（毫秒），删除后 30 天内可恢复。
+          // 两列默认都是“未隐藏、未删除”，老证件升级后原样留在首页。
+          // 先查 PRAGMA 再加列：升级中途被打断后重进也不重复加列。
+          final columns = await db.rawQuery(
+            'PRAGMA table_info(documents)',
+          );
+          final names = {
+            for (final c in columns) c['name'] as String?,
+          };
+          if (!names.contains('hidden')) {
+            await db.execute(
+                'ALTER TABLE documents ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0');
+          }
+          if (!names.contains('deleted_at')) {
+            await db.execute(
+                'ALTER TABLE documents ADD COLUMN deleted_at INTEGER');
+          }
+          await db.execute(
+              'CREATE INDEX IF NOT EXISTS idx_documents_deleted ON documents (deleted_at)');
+        }
       },
     );
   }
@@ -233,12 +260,67 @@ class DatabaseService {
 
   // ---------- 证件记录 ----------
 
+  /// 首页堆叠用的全部证件：已隐藏、已删除（最近删除）的都不在内
+  /// （第 13、14 条）；到期提醒的重新排期也走这里，自动排除。
   Future<List<DocumentRecord>> getAllDocuments() async {
     final db = await database;
     // 手动顺序优先（sort_order 越小越靠前）；未排过序的（0）按更新时间倒序。
     final rows = await db.query('documents',
+        where: 'hidden = 0 AND deleted_at IS NULL',
         orderBy: 'sort_order ASC, updated_at DESC');
     return rows.map(DocumentRecord.fromMap).toList();
+  }
+
+  /// 已隐藏的证件（第 13 条）：设置－已隐藏列表用；已删除的不在内。
+  Future<List<DocumentRecord>> getHiddenDocuments() async {
+    final db = await database;
+    final rows = await db.query('documents',
+        where: 'hidden = 1 AND deleted_at IS NULL',
+        orderBy: 'sort_order ASC, updated_at DESC');
+    return rows.map(DocumentRecord.fromMap).toList();
+  }
+
+  /// “最近删除”里的证件（第 14 条）：按删除时间倒序（最近删除的在最前）。
+  Future<List<DocumentRecord>> getDeletedDocuments() async {
+    final db = await database;
+    final rows = await db.query('documents',
+        where: 'deleted_at IS NOT NULL',
+        orderBy: 'deleted_at DESC');
+    return rows.map(DocumentRecord.fromMap).toList();
+  }
+
+  /// 设置隐藏/取消隐藏（第 13 条）。
+  Future<void> setDocumentHidden(String id, bool hidden) async {
+    final db = await database;
+    await db.update('documents', {'hidden': hidden ? 1 : 0},
+        where: 'id = ?', whereArgs: [id]);
+  }
+
+  /// 软删除（第 14 条）：只写删除时间，不删记录、不删照片；
+  /// 恢复前照片文件保留，彻底删除时才一并删文件。
+  Future<void> softDeleteDocument(String id, int deletedAtMs) async {
+    final db = await database;
+    await db.update('documents', {'deleted_at': deletedAtMs},
+        where: 'id = ?', whereArgs: [id]);
+  }
+
+  /// 从“最近删除”恢复（第 14 条）：清删除时间，并回到首页
+  /// （同时清隐藏标记——恢复即回首页）。
+  Future<void> restoreDocument(String id) async {
+    final db = await database;
+    await db.update('documents', {'deleted_at': null, 'hidden': 0},
+        where: 'id = ?', whereArgs: [id]);
+  }
+
+  /// 已超过保留期的“最近删除”证件 id（第 14 条自动清理用）：
+  /// [beforeMs] 之前删除的全部算过期。
+  Future<List<String>> getExpiredDeletedIds(int beforeMs) async {
+    final db = await database;
+    final rows = await db.query('documents',
+        columns: ['id'],
+        where: 'deleted_at IS NOT NULL AND deleted_at < ?',
+        whereArgs: [beforeMs]);
+    return [for (final r in rows) r['id'] as String];
   }
 
   Future<DocumentRecord?> getDocument(String id) async {
@@ -272,7 +354,8 @@ class DatabaseService {
     final db = await database;
     final like = '%$keyword%';
     final rows = await db.query('documents',
-        where: 'label LIKE ? OR number LIKE ?',
+        where:
+            '(label LIKE ? OR number LIKE ?) AND hidden = 0 AND deleted_at IS NULL',
         whereArgs: [like, like],
         orderBy: 'sort_order ASC, updated_at DESC');
     return rows.map(DocumentRecord.fromMap).toList();
@@ -308,7 +391,8 @@ class DatabaseService {
     final today = DateTime(now.year, now.month, now.day);
     final limit = today.add(const Duration(days: 30));
     final rows = await db.query('documents',
-        where: 'expiry_date IS NOT NULL AND expiry_date <= ?',
+        where:
+            'expiry_date IS NOT NULL AND expiry_date <= ? AND hidden = 0 AND deleted_at IS NULL',
         whereArgs: [limit.millisecondsSinceEpoch],
         orderBy: 'expiry_date ASC');
     return rows.map(DocumentRecord.fromMap).toList();

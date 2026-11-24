@@ -28,8 +28,10 @@ IconData iconForType(String iconKey) {
 }
 
 /// 卡片副标题（参考随身卡夹排版）：
-/// - 银行卡：识别到银行名时显示银行名（第 3 条修订：证件名称字段已去掉，
-///   银行名只作副标题展示）；没有银行名时显示“尾号XXXX”兜底；
+/// - 银行卡：银行名＋卡类（第 4 条，如“招商银行储蓄卡”）；只有银行名
+///   时只显示银行名，只有卡类时只显示卡类；两者都没有时显示“尾号XXXX”
+///   兜底；号码也没有时返回 null（不占位置）。折叠态只露类型名一行时，
+///   副标题被下一张卡盖住，展开后才显示（第 1 条配合）；
 /// - 其他证件显示有效期（起止都有时 “2020.09-2023.06”，只有截止时 “2028-09-08”）；
 /// - 号码和日期都没有时返回 null（不占位置）。
 String? cardSubtitleFor(DocumentRecord doc) {
@@ -41,7 +43,9 @@ String? cardSubtitleFor(DocumentRecord doc) {
   final end = doc.expiryDate;
   if (doc.typeId == 'bank_card') {
     final bankName = (doc.fields['bank_name'] ?? '').trim();
-    if (bankName.isNotEmpty) return bankName;
+    final cardType = (doc.fields['card_type'] ?? '').trim();
+    final bankAndType = '$bankName$cardType'.trim();
+    if (bankAndType.isNotEmpty) return bankAndType;
     if (number.length >= 4) {
       return '尾号${number.substring(number.length - 4)}';
     }

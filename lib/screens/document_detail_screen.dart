@@ -276,7 +276,7 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
       context: context,
       builder: (context) => AlertDialog(
         title: const Text('删除这张证件？'),
-        content: Text('将同时删除「$_typeName」的全部照片，此操作无法恢复。'),
+        content: const Text('删除后不会立即销毁，可在 30 天内在设置－最近删除中恢复。'),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(context).pop(false),
@@ -309,49 +309,23 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
         ? null
         : ocrRows.where((r) => r.key == nameKey).firstOrNull;
     final restRows = ocrRows.where((r) => r.key != nameKey).toList();
+    // 第 10 条：顶部导航栏改成长条悬浮玻璃（与首页顶部按钮同款），
+    // 浮在内容上方；内容滚动时玻璃条不动（Stack 上层 + 内容顶部留空）。
+    final topPadding = MediaQuery.paddingOf(context).top;
     return Scaffold(
-      appBar: AppBar(
-        backgroundColor: Colors.transparent,
-        surfaceTintColor: Colors.transparent,
-        flexibleSpace: frostedBarBackground(context),
-        title: Text(_typeName, style: AppText.title(context)),
-        actions: [
-          Builder(
-            builder: (buttonContext) => IconButton(
-              tooltip: '分享照片',
-              icon: const Icon(Icons.share_outlined),
-              onPressed: _photos.isEmpty
-                  ? null
-                  : () => PhotoShare.sharePhotos(
-                        buttonContext,
-                        _photos.map((p) => p.path).toList(),
-                        subject: _typeName,
-                      ),
-            ),
-          ),
-          IconButton(
-            tooltip: '编辑',
-            icon: const Icon(Icons.edit_outlined),
-            onPressed: _openEdit,
-          ),
-          IconButton(
-            tooltip: '删除',
-            icon: const Icon(Icons.delete_outlined),
-            onPressed: _deleteDoc,
-          ),
-        ],
-      ),
-      body: _loading
-          ? const Center(child: CircularProgressIndicator())
-          : ListView(
-              padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
-              children: [
-                // 卡片正面。
-                WalletCard(
-                  doc: _doc,
-                  typeName: _typeName,
-                  typeIcon: _typeIcon,
-                  showNumber: _showNumber,
+      body: Stack(
+        children: [
+          _loading
+              ? const Center(child: CircularProgressIndicator())
+              : ListView(
+                  padding: EdgeInsets.fromLTRB(16, topPadding + 72, 16, 32),
+                  children: [
+                    // 卡片正面。
+                    WalletCard(
+                      doc: _doc,
+                      typeName: _typeName,
+                      typeIcon: _typeIcon,
+                      showNumber: _showNumber,
                   heroTag: 'card-${_doc.id}',
                 ),
                 const SizedBox(height: 20),
@@ -521,6 +495,42 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
                   ),
               ],
             ),
+          // 顶部悬浮玻璃长条（第 10 条）：浮在内容上方，滚动时不动。
+          Positioned(
+            top: topPadding + 8,
+            left: 12,
+            right: 12,
+            child: FloatingGlassBar(
+              title: _typeName,
+              actions: [
+                Builder(
+                  builder: (buttonContext) => IconButton(
+                    tooltip: '分享照片',
+                    icon: const Icon(Icons.share_outlined),
+                    onPressed: _photos.isEmpty
+                        ? null
+                        : () => PhotoShare.sharePhotos(
+                              buttonContext,
+                              _photos.map((p) => p.path).toList(),
+                              subject: _typeName,
+                            ),
+                  ),
+                ),
+                IconButton(
+                  tooltip: '编辑',
+                  icon: const Icon(Icons.edit_outlined),
+                  onPressed: _openEdit,
+                ),
+                IconButton(
+                  tooltip: '删除',
+                  icon: const Icon(Icons.delete_outlined),
+                  onPressed: _deleteDoc,
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
     );
   }
 

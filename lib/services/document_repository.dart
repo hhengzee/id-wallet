@@ -157,11 +157,61 @@ class DocumentRepository {
     return updated;
   }
 
+  /// 删除（第 14 条，软删除）：只写删除时间、取消到期提醒，
+  /// 证件与照片文件都保留，放进“最近删除”，30 天内可恢复；
+  /// 彻底销毁走 [permanentlyDelete]。
   Future<void> delete(DocumentRecord doc) async {
+    await _notifications.cancelFor(doc.id);
+    await _db.softDeleteDocument(
+      doc.id,
+      DateTime.now().millisecondsSinceEpoch,
+    );
+  }
+
+  /// 彻底删除（第 14 条）：删库记录与全部照片文件，不可恢复。
+  /// “最近删除”里的手动彻底删除与过期自动清理都走这里。
+  Future<void> permanentlyDelete(DocumentRecord doc) async {
     final photos = await _db.getPhotos(doc.id);
     await _notifications.cancelFor(doc.id);
     await _db.deleteDocument(doc.id);
     await _photos.deleteAllFilesForDocument(photos);
+  }
+
+  /// 隐藏 / 取消隐藏（第 13 条）：只改标记，不动记录与照片。
+  Future<void> setHidden(DocumentRecord doc, bool hidden) async {
+    await _db.setDocumentHidden(doc.id, hidden);
+  }
+
+  /// 已隐藏的证件（设置－已隐藏列表用）。
+  Future<List<DocumentRecord>> getHidden() => _db.getHiddenDocuments();
+
+  /// “最近删除”里的证件：先清理过期（超过 30 天）的再返回列表。
+  Future<List<DocumentRecord>> getRecentlyDeleted() async {
+    await purgeExpiredDeleted();
+    return _db.getDeletedDocuments();
+  }
+
+  /// 从“最近删除”恢复回首页（第 14 条）；有有效期时按开关重新排期。
+  Future<void> restoreDocument(DocumentRecord doc) async {
+    await _db.restoreDocument(doc.id);
+    final restored = doc.copyWith(clearDeletedAt: true, hidden: false);
+    await _scheduleIfEnabled(restored);
+  }
+
+  /// 清理“最近删除”里超过 30 天的证件（含照片文件，第 14 条）：
+  /// App 启动时与打开“最近删除”列表时调用。返回清理掉的张数。
+  Future<int> purgeExpiredDeleted({DateTime? now}) async {
+    final cutoff = (now ?? DateTime.now()).subtract(
+      const Duration(days: kTrashRetentionDays),
+    );
+    final ids = await _db.getExpiredDeletedIds(
+      cutoff.millisecondsSinceEpoch,
+    );
+    for (final id in ids) {
+      final doc = await _db.getDocument(id);
+      if (doc != null) await permanentlyDelete(doc);
+    }
+    return ids.length;
   }
 
   /// 按 [orderedIds] 的顺序重排证件（首页长按拖动排序后调用），

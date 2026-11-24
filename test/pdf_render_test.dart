@@ -1,25 +1,33 @@
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:file_picker/file_picker.dart';
+import 'package:file_picker_darwin/file_picker_darwin.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:id_wallet/services/photo_service.dart';
 import 'package:id_wallet/services/pdf_render_service.dart';
 import 'package:image/image.dart' as img;
 
-/// PDF 渲染与导入测试（第 7 条）：用 fake 渲染器，不依赖真实 PDF 文件
-/// 与平台通道；渲染出的页面字节是 image 包编码的真 JPEG。
+/// PDF 渲染与导入测试（第 7 条，v1.0.17 改走字节路线）：用 fake 渲染器，
+/// 不依赖真实 PDF 文件与平台通道；渲染出的页面字节是 image 包编码的
+/// 真 JPEG。假 PDF 文件内容只是 '%PDF-1.4' 几个字节的占位，不解析。
 class FakePdfRenderer implements PdfRenderer {
   FakePdfRenderer({required this.pages, required this.totalPages});
 
   final List<Uint8List> pages;
   final int totalPages;
 
+  /// 最近一次收到的 PDF 字节（验证字节路线用）。
+  Uint8List? lastData;
+
   @override
-  Future<({List<Uint8List> pages, int totalPages})> renderPages(
-    String pdfPath, {
+  Future<({List<Uint8List> pages, int totalPages})> renderData(
+    Uint8List data, {
     required int maxPages,
     double scale = 2.0,
   }) async {
+    lastData = data;
     final take = pages.length < maxPages ? pages.length : maxPages;
     return (pages: pages.sublist(0, take), totalPages: totalPages);
   }
@@ -32,21 +40,68 @@ Uint8List fakePageBytes(int r, int g, int b) {
   return img.encodeJpg(image);
 }
 
+/// 按指定异常失败的渲染器（验证底层错误到文案的映射）。
+class _ErrorRenderer implements PdfRenderer {
+  _ErrorRenderer(this.error);
+
+  final Object error;
+
+  @override
+  Future<({List<Uint8List> pages, int totalPages})> renderData(
+    Uint8List data, {
+    required int maxPages,
+    double scale = 2.0,
+  }) async =>
+      throw error;
+}
+
+/// 返回固定文件的假文件选择器（验证 pickPdfPath 的 null-path 处理）。
+class _FakeFilePicker extends FilePickerPlatform {
+  _FakeFilePicker(this.file);
+
+  final PlatformFile? file;
+
+  @override
+  Future<PlatformFile?> pickFile({
+    String? dialogTitle,
+    String? initialDirectory,
+    FileType type = FileType.any,
+    List<String>? allowedExtensions,
+    Function(FilePickerStatus)? onFileLoading,
+    int compressionQuality = 0,
+    AndroidOptions androidOptions = const AndroidOptions(),
+    DarwinOptions darwinOptions = const DarwinOptions(),
+    WindowsOptions windowsOptions = const WindowsOptions(),
+    LinuxOptions linuxOptions = const LinuxOptions(),
+    WebOptions webOptions = const WebOptions(),
+  }) async =>
+      file;
+}
+
 void main() {
   late Directory photosDir;
+  late File fakePdfFile;
+  late Uint8List fakePdfBytes;
+  late FilePickerPlatform originalPicker;
 
   setUp(() {
     photosDir = Directory.systemTemp.createTempSync('id_wallet_pdf_test');
     PhotoService.photosDirOverride = photosDir;
+    fakePdfBytes = Uint8List.fromList(
+        [0x25, 0x50, 0x44, 0x46, 0x2D, 0x31, 0x2E, 0x34]); // '%PDF-1.4'
+    fakePdfFile = File('${photosDir.path}/fake.pdf')
+      ..writeAsBytesSync(fakePdfBytes);
+    originalPicker = FilePickerPlatform.instance;
   });
 
   tearDown(() {
     PhotoService.photosDirOverride = null;
     PhotoService.instance.pdfRenderService.renderer = PdfxPdfRenderer();
+    FilePickerPlatform.instance = originalPicker;
     if (photosDir.existsSync()) photosDir.deleteSync(recursive: true);
   });
 
-  group('PDF 导入（第 7 条）', () {
+  group('PDF 导入（第 7 条，v1.0.17 字节路线）', () {
     test('多页 PDF 按 maxCount 截断、按页标注、文件落盘', () async {
       PhotoService.instance.pdfRenderService.renderer = FakePdfRenderer(
         pages: [
@@ -57,7 +112,7 @@ void main() {
         totalPages: 3,
       );
       final result = await PhotoService.instance.importPdfPages(
-        '/tmp/fake.pdf',
+        fakePdfFile.path,
         'doc-1',
         0,
         maxCount: 2,
@@ -82,7 +137,7 @@ void main() {
         totalPages: 1,
       );
       final result = await PhotoService.instance.importPdfPages(
-        '/tmp/fake.pdf',
+        fakePdfFile.path,
         'doc-1',
         2,
         maxCount: 10,
@@ -99,7 +154,7 @@ void main() {
       );
       expect(
         () => PhotoService.instance.importPdfPages(
-          '/tmp/fake.pdf',
+          fakePdfFile.path,
           'doc-1',
           0,
           maxCount: 10,
@@ -109,10 +164,11 @@ void main() {
     });
 
     test('渲染失败抛 PhotoAddFailure', () async {
-      PhotoService.instance.pdfRenderService.renderer = _ThrowingRenderer();
+      PhotoService.instance.pdfRenderService.renderer =
+          _ErrorRenderer(Exception('render failed'));
       expect(
         () => PhotoService.instance.importPdfPages(
-          '/tmp/fake.pdf',
+          fakePdfFile.path,
           'doc-1',
           0,
           maxCount: 10,
@@ -131,16 +187,134 @@ void main() {
       expect(photo.path.startsWith(photosDir.path), isTrue);
       expect(await File(photo.path).exists(), isTrue);
     });
-  });
-}
 
-class _ThrowingRenderer implements PdfRenderer {
-  @override
-  Future<({List<Uint8List> pages, int totalPages})> renderPages(
-    String pdfPath, {
-    required int maxPages,
-    double scale = 2.0,
-  }) async {
-    throw Exception('render failed');
-  }
+    test('字节路线：渲染器收到文件原样字节', () async {
+      final fake = FakePdfRenderer(
+        pages: [fakePageBytes(1, 2, 3)],
+        totalPages: 1,
+      );
+      PhotoService.instance.pdfRenderService.renderer = fake;
+      await PhotoService.instance.importPdfPages(
+        fakePdfFile.path,
+        'doc-1',
+        0,
+        maxCount: 10,
+      );
+      expect(fake.lastData, isNotNull);
+      expect(fake.lastData, fakePdfBytes);
+    });
+
+    test('文件不存在 → iCloud 文案（未下载到本机）', () async {
+      PhotoService.instance.pdfRenderService.renderer = FakePdfRenderer(
+        pages: [fakePageBytes(1, 2, 3)],
+        totalPages: 1,
+      );
+      final missingPath =
+          '${photosDir.path}/not-downloaded-${DateTime.now().microsecondsSinceEpoch}.pdf';
+      expect(
+        () => PhotoService.instance.importPdfPages(
+          missingPath,
+          'doc-1',
+          0,
+          maxCount: 10,
+        ),
+        throwsA(isA<PhotoAddFailure>()
+            .having((e) => e.kind, 'kind', PhotoAddFailureKind.icloud)
+            .having((e) => e.message, 'message',
+                PhotoAddFailure.icloudPdfMessage)),
+      );
+    });
+
+    test('空文件（0 字节）→ 空文件文案', () async {
+      PhotoService.instance.pdfRenderService.renderer = FakePdfRenderer(
+        pages: [fakePageBytes(1, 2, 3)],
+        totalPages: 1,
+      );
+      final empty = File('${photosDir.path}/empty.pdf')..createSync();
+      expect(
+        () => PhotoService.instance.importPdfPages(
+          empty.path,
+          'doc-1',
+          0,
+          maxCount: 10,
+        ),
+        throwsA(isA<PhotoAddFailure>().having(
+            (e) => e.message, 'message', PhotoAddFailure.pdfEmptyMessage)),
+      );
+    });
+
+    test('渲染抛 RENDER_ERROR → 文件无法打开文案', () async {
+      PhotoService.instance.pdfRenderService.renderer = _ErrorRenderer(
+        PlatformException(
+          code: 'RENDER_ERROR',
+          message: 'Invalid PDF format',
+        ),
+      );
+      expect(
+        () => PhotoService.instance.importPdfPages(
+          fakePdfFile.path,
+          'doc-1',
+          0,
+          maxCount: 10,
+        ),
+        throwsA(isA<PhotoAddFailure>().having(
+            (e) => e.message,
+            'message',
+            PhotoAddFailure.pdfUnreadableMessage)),
+      );
+    });
+
+    test('渲染抛 MissingPluginException → 组件加载失败文案', () async {
+      PhotoService.instance.pdfRenderService.renderer = _ErrorRenderer(
+        MissingPluginException(
+            'No implementation found for method openDocumentData'),
+      );
+      expect(
+        () => PhotoService.instance.importPdfPages(
+          fakePdfFile.path,
+          'doc-1',
+          0,
+          maxCount: 10,
+        ),
+        throwsA(isA<PhotoAddFailure>().having(
+            (e) => e.message,
+            'message',
+            PhotoAddFailure.pdfComponentMessage)),
+      );
+    });
+  });
+
+  group('pickPdfPath（第 7 条，v1.0.17）', () {
+    test('平台返回文件但 path 为 null → 抛“未能读取所选文件”', () async {
+      FilePickerPlatform.instance = _FakeFilePicker(
+        // 非 file scheme 的 uri：path 为 null（模拟平台只给了引用没给路径）。
+        DarwinPlatformFile(
+          name: 'policy.pdf',
+          uri: Uri.parse('content://test/policy.pdf'),
+        ),
+      );
+      expect(
+        () => PhotoService.instance.pickPdfPath(),
+        throwsA(isA<PhotoAddFailure>().having(
+            (e) => e.message,
+            'message',
+            PhotoAddFailure.pdfNoPathMessage)),
+      );
+    });
+
+    test('用户取消（返回 null）→ 返回 null，不抛错', () async {
+      FilePickerPlatform.instance = _FakeFilePicker(null);
+      expect(await PhotoService.instance.pickPdfPath(), isNull);
+    });
+
+    test('正常返回路径', () async {
+      FilePickerPlatform.instance = _FakeFilePicker(
+        DarwinPlatformFile(
+          name: 'policy.pdf',
+          uri: Uri.file('/tmp/x.pdf'),
+        ),
+      );
+      expect(await PhotoService.instance.pickPdfPath(), '/tmp/x.pdf');
+    });
+  });
 }

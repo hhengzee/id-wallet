@@ -74,6 +74,25 @@ void main() {
       expect(failure.kind, PhotoAddFailureKind.unknown);
     });
 
+    test('RENDER_ERROR（pdfx 打不开 PDF）-> 文件无法打开文案', () {
+      final failure = PhotoAddFailure.fromPickError(
+        PlatformException(
+          code: 'RENDER_ERROR',
+          message: 'Invalid PDF format',
+        ),
+      );
+      expect(failure.kind, PhotoAddFailureKind.unknown);
+      expect(failure.message, PhotoAddFailure.pdfUnreadableMessage);
+    });
+
+    test('MissingPluginException（插件未注册）-> 组件加载失败文案', () {
+      final failure = PhotoAddFailure.fromPickError(
+        MissingPluginException('No implementation found for method x'),
+      );
+      expect(failure.kind, PhotoAddFailureKind.unknown);
+      expect(failure.message, PhotoAddFailure.pdfComponentMessage);
+    });
+
     test('传入已是 PhotoAddFailure 时原样返回', () {
       const original = PhotoAddFailure(
           PhotoAddFailureKind.permission, 'x');
