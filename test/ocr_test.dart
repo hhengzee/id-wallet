@@ -1228,6 +1228,125 @@ void main() {
       expect(periodFieldKey('bank_card'), isNull);
       expect(periodFieldKey('household'), isNull);
     });
+
+    test('第 10 条：机动车商业保险电子保单——标题/跨行公司名/拆行被保险人/带时分保险期', () {
+      // 按机动车商业保险电子保单的版式构造的假值 OCR 行：
+      // 标题行、鉴于条款、被保险人表格行拆成独占行、保险期间
+      // “自…00时00分起 至…24时00分止”、重要提示条款干扰行、
+      // 保险人栏公司名称跨行断开。全部为通用假值。
+      // 注：“交付保 险费”里的空格模拟 Vision 在词间插入的空格，
+      // 真实识别中保费仍能正确命中“保险费合计”行。
+      final parsed = parseOcr(
+        'insurance',
+        lines([
+          '国家金融监督管理总局监制',
+          '机动车商业保险保险单（电子保单）',
+          '鉴于投保人已向保险人提出投保申请，并同意按约定交付保 险费，保险人依照承保险种及其对应条款和特别约定承担赔偿责任。',
+          '被保险人',
+          '姓名/名称 李四',
+          '证件号码 110101199001011237',
+          '住所 示例省示例市示例区示例路1号',
+          '号牌号码 京B12345',
+          '保险费合计（人民币大写）： 贰仟捌佰玖拾元壹角伍分 （¥： 2890.15 元）',
+          '保险期间',
+          '自 2026年03月01日00时00分 起 至 2027年02月28日24时00分 止',
+          '3. 请详细阅读承保险种对应的保险条款，特别是责任免除、投保人、被保险人义务、赔偿处理和通用条款等。',
+          '保险人',
+          '公司名称： 示例财产保险股份有限公司杭',
+          '州分公司',
+          '公司地址： 示例省杭州市示例区示例路2号',
+          '签单日期： 2026年01月21日',
+        ]),
+      );
+      expect(parsed.valueOf('policy_name'), '机动车商业保险保险单（电子保单）');
+      expect(parsed.valueOf('insurer'), '示例财产保险股份有限公司杭州分公司');
+      expect(parsed.valueOf('insured'), '李四');
+      expect(parsed.valueOf('insurance_period'),
+          '2026年03月01日 — 2027年02月28日');
+      expect(parsed.field('insurance_period')?.issue, isNull);
+      expect(parsed.valueOf('premium'), '2890.15元');
+      expect(parsed.valueOf('plate_number'), '京B12345');
+    });
+
+    test('第 10 条：保险人栏公司名不跨行时直接取，条款句不干扰', () {
+      final parsed = parseOcr(
+        'insurance',
+        lines([
+          '机动车商业保险保险单（电子保单）',
+          '鉴于投保人已向保险人提出投保申请，并同意按约定交付保 险费，保险人依照承保险种及其对应条款和特别约定承担赔偿责任。',
+          '被保险人张三',
+          '保险人',
+          '公司名称： 示例人寿保险股份有限公司',
+          '公司地址： 示例省示例市示例路3号',
+          '保险期间2026年1月1日 至 2027年1月1日',
+        ]),
+      );
+      expect(parsed.valueOf('policy_name'), '机动车商业保险保险单（电子保单）');
+      expect(parsed.valueOf('insurer'), '示例人寿保险股份有限公司');
+      expect(parsed.valueOf('insured'), '张三');
+    });
+
+    test('第 10 条：被保险人行合并成一行时取姓名/名称后的名字', () {
+      final parsed = parseOcr(
+        'insurance',
+        lines([
+          '被保险人 姓名/名称 王五 证件号码 110101199001011237',
+          '保险期间2026年1月1日 至 2027年1月1日',
+        ]),
+      );
+      expect(parsed.valueOf('insured'), '王五');
+    });
+
+    test('第 10 条：被保险方是单位时取全名', () {
+      final parsed = parseOcr(
+        'insurance',
+        lines([
+          '被保险人',
+          '姓名/名称 示例科技有限公司',
+          '保险期间2026年1月1日 至 2027年1月1日',
+        ]),
+      );
+      expect(parsed.valueOf('insured'), '示例科技有限公司');
+    });
+
+    test('第 10 条：保险期间单行“自…00时00分起 至…24时00分止”', () {
+      final parsed = parseOcr(
+        'insurance',
+        lines([
+          '保险期间 自 2026年03月01日00时00分 起 至 2027年02月28日24时00分 止',
+          '车牌号京B12345',
+        ]),
+      );
+      expect(parsed.valueOf('insurance_period'),
+          '2026年03月01日 — 2027年02月28日');
+      expect(parsed.field('insurance_period')?.issue, isNull);
+    });
+
+    test('第 10 条：只有条款句时保险方与被保险方留空，不编造', () {
+      final parsed = parseOcr(
+        'insurance',
+        lines([
+          '鉴于投保人已向保险人提出投保申请，并同意按约定交付保险费，保险人依照承保险种及其对应条款和特别约定承担赔偿责任。',
+          '3. 请详细阅读承保险种对应的保险条款，特别是责任免除、投保人、被保险人义务、赔偿处理和通用条款等。',
+          '5. 被保险人应当在保险事故发生后及时通知保险人。',
+          '保险期间2026年1月1日 至 2027年1月1日',
+        ]),
+      );
+      expect(parsed.field('insurer'), isNull);
+      expect(parsed.field('insured'), isNull);
+    });
+
+    test('第 10 条：标题行不带（电子保单）时也取；保险单号不被当标题', () {
+      final parsed = parseOcr(
+        'insurance',
+        lines([
+          '机动车交通事故责任强制保险单',
+          '保险单号PD202600000001',
+          '保险期间2026年1月1日 至 2027年1月1日',
+        ]),
+      );
+      expect(parsed.valueOf('policy_name'), '机动车交通事故责任强制保险单');
+    });
   });
 
   group('车牌校验（第 7 条，宽松）', () {

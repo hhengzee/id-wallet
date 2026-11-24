@@ -30,10 +30,12 @@ IconData iconForType(String iconKey) {
 /// 卡片副标题（参考随身卡夹排版）：
 /// - 银行卡：银行名＋卡类（第 4 条，如“招商银行储蓄卡”）；只有银行名
 ///   时只显示银行名，只有卡类时只显示卡类；两者都没有时显示“尾号XXXX”
-///   兜底；号码也没有时返回 null（不占位置）。折叠态只露类型名一行时，
-///   副标题被下一张卡盖住，展开后才显示（第 1 条配合）；
+///   兜底；号码也没有时返回 null（不占位置）。
 /// - 其他证件显示有效期（起止都有时 “2020.09-2023.06”，只有截止时 “2028-09-08”）；
 /// - 号码和日期都没有时返回 null（不占位置）。
+///
+/// 副标题只在展开态显示（第 9 条 v1.0.18）：由调用方按展开态传
+/// [WalletCard.showSubtitle]，折叠露出态只显示大字证件名。
 String? cardSubtitleFor(DocumentRecord doc) {
   final number = doc.number.trim();
   final start = validityStartOf(
@@ -67,9 +69,10 @@ String _yearMonth(DateTime d) =>
 
 /// 钱包风格的证件卡片：圆角、渐变配色、柔和阴影，样式参考 Apple Wallet。
 ///
-/// 正面排版（参考随身卡夹）：左上角类型名加粗（第 3 条修订：证件名称字段
-/// 已去掉，卡片标题恒为类型名）、下一行小字副标题（银行名/尾号/有效期），
-/// 右上角只留小图标；所有卡片一样大。
+/// 正面排版（参考随身卡夹）：左上角大字类型名加粗、紧跟其后的小字副标题
+/// 在同一行（第 9 条 v1.0.18：基线对齐，副标题过长时截断，不挤占右上角
+/// 图标；折叠露出态只显示大字证件名，副标题在展开后才显示），右上角只留
+/// 小图标；所有卡片一样大。
 class WalletCard extends StatelessWidget {
   const WalletCard({
     super.key,
@@ -77,6 +80,7 @@ class WalletCard extends StatelessWidget {
     required this.typeName,
     required this.typeIcon,
     this.showNumber = false,
+    this.showSubtitle = true,
     this.onTap,
     this.heroTag,
   });
@@ -87,6 +91,10 @@ class WalletCard extends StatelessWidget {
 
   /// true 显示完整号码，false 打码显示。
   final bool showNumber;
+
+  /// true 显示副标题（详情页、展开态），false 只显示大字证件名
+  /// （首页折叠露出态，第 9 条）。
+  final bool showSubtitle;
   final VoidCallback? onTap;
   final String? heroTag;
 
@@ -139,37 +147,48 @@ class WalletCard extends StatelessWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                // 顶部：左证件名（加粗）+ 副标题，右证件类型 + 小图标。
+                // 顶部：左大字证件名 + 紧跟其后的小字副标题（同一行，
+                // 第 9 条），右证件类型 + 小图标。
                 Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
+                      // 标题行：大字证件名 + 小字副标题同一行、基线对齐；
+                      // 副标题过长时截断（Flexible + ellipsis），不挤占
+                      // 右上角的图标；折叠态不显示副标题（showSubtitle）。
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.baseline,
+                        textBaseline: TextBaseline.alphabetic,
                         children: [
-                          Text(
-                            typeName,
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 20,
-                              fontWeight: FontWeight.w700,
-                              letterSpacing: 0.5,
-                            ),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                          if (subtitle != null) ...[
-                            const SizedBox(height: 4),
-                            Text(
-                              subtitle,
-                              style: TextStyle(
-                                color: Colors.white.withValues(alpha: 0.85),
-                                fontSize: 13,
+                          Flexible(
+                            flex: 0,
+                            child: Text(
+                              typeName,
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 20,
+                                fontWeight: FontWeight.w700,
+                                letterSpacing: 0.5,
                               ),
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                             ),
-                          ],
+                          ),
+                          if (subtitle != null && showSubtitle)
+                            Flexible(
+                              child: Padding(
+                                padding: const EdgeInsets.only(left: 8),
+                                child: Text(
+                                  subtitle,
+                                  style: TextStyle(
+                                    color: Colors.white.withValues(alpha: 0.85),
+                                    fontSize: 13,
+                                  ),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                            ),
                         ],
                       ),
                     ),

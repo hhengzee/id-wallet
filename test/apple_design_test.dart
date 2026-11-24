@@ -209,4 +209,148 @@ void main() {
       expect(curve.transform(0.5), greaterThan(0.5));
     });
   });
+
+  group('SwipeBack（第 6 条：右滑返回手感）', () {
+    // 通用假值：首页 + 经 ApplePageRoute 打开的详情页，测试屏宽默认 800。
+    Widget buildSwipeBackApp() {
+      return MaterialApp(
+        home: SwipeBackUnderlay(
+          child: Scaffold(
+            body: Center(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Text('home-body'),
+                  Builder(
+                    builder: (context) => TextButton(
+                      onPressed: () {
+                        Navigator.of(context).push(
+                          ApplePageRoute(
+                            builder: (_) => const Scaffold(
+                              body: Center(child: Text('detail-body')),
+                            ),
+                          ),
+                        );
+                      },
+                      child: const Text('go-detail'),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    Future<void> openDetail(WidgetTester tester) async {
+      await tester.pumpWidget(buildSwipeBackApp());
+      await tester.tap(find.text('go-detail'));
+      await tester.pumpAndSettle();
+      expect(find.text('detail-body'), findsOneWidget);
+    }
+
+    /// 首页底层视差组件：首页被不透明顶页盖住时处于 offstage，查找时要带
+    /// skipOffstage: false；用 home-body 做祖先定位，避免与详情页的
+    /// 同 key 组件混淆。
+    Finder homeUnderlay(WidgetTester tester) => find.ancestor(
+          of: find.text('home-body', skipOffstage: false),
+          matching: find.byKey(
+            const ValueKey('swipe-back-parallax'),
+            skipOffstage: false,
+          ),
+        );
+
+    /// 首页底层视差 Transform 的横向位移（px）。
+    double homeParallaxX(WidgetTester tester) {
+      final transform = tester.widget<Transform>(homeUnderlay(tester));
+      return transform.transform.getTranslation().x;
+    }
+
+    /// 首页变暗遮罩（无遮罩时返回 null）。
+    Container? homeDim(WidgetTester tester) {
+      final finder = find.descendant(
+        of: homeUnderlay(tester),
+        matching: find.byKey(
+          const ValueKey('swipe-back-dim'),
+          skipOffstage: false,
+        ),
+      );
+      if (finder.evaluate().isEmpty) return null;
+      return tester.widget<Container>(finder.first);
+    }
+
+    testWidgets('右滑跟手：当前页随手指横移，上一页视差回位、变亮', (tester) async {
+      await openDetail(tester);
+      // 顶页完全盖住时：上一页左移 30px、最暗；顶页自身无偏移、无遮罩。
+      // 首页被盖住时处于 offstage，计数查找要带 skipOffstage: false。
+      expect(
+        find.byKey(
+          const ValueKey('swipe-back-parallax'),
+          skipOffstage: false,
+        ),
+        findsNWidgets(2),
+      );
+      expect(homeParallaxX(tester), closeTo(-30, 0.5));
+      expect(homeDim(tester)?.color?.a, closeTo(0.2, 0.01));
+      expect(
+        find.byKey(const ValueKey('swipe-back-dim'), skipOffstage: false),
+        findsOneWidget,
+      );
+
+      final before = tester.getTopLeft(find.text('detail-body'));
+      final center = tester.getCenter(find.text('detail-body'));
+      final gesture = await tester.startGesture(center);
+      await gesture.moveBy(const Offset(200, 0));
+      await tester.pump();
+      // (a) 当前页跟手横移约 200px。
+      expect(
+        tester.getTopLeft(find.text('detail-body')).dx,
+        closeTo(before.dx + 200, 2.0),
+      );
+      // (b) 进度 1/4：上一页从 -30 回到 -22.5，遮罩从 0.2 淡到 0.15。
+      expect(homeParallaxX(tester), closeTo(-22.5, 1.0));
+      expect(homeDim(tester)?.color?.a, closeTo(0.15, 0.02));
+
+      // 松手（200 < 400 一半）：弹簧弹回，不返回。
+      await gesture.up();
+      await tester.pumpAndSettle();
+      expect(find.text('detail-body'), findsOneWidget);
+      expect(
+        tester.getTopLeft(find.text('detail-body')).dx,
+        closeTo(before.dx, 2.0),
+      );
+      expect(homeParallaxX(tester), closeTo(-30, 0.5));
+      expect(homeDim(tester)?.color?.a, closeTo(0.2, 0.01));
+    });
+
+    testWidgets('松手超过一半屏宽 → 返回上一页，上一页回位变亮', (tester) async {
+      await openDetail(tester);
+      final center = tester.getCenter(find.text('detail-body'));
+      final gesture = await tester.startGesture(center);
+      await gesture.moveBy(const Offset(500, 0));
+      await tester.pump();
+      await gesture.up();
+      await tester.pumpAndSettle();
+      expect(find.text('detail-body'), findsNothing);
+      expect(find.text('home-body'), findsOneWidget);
+      // 上一页回位：偏移 0、无遮罩。
+      expect(
+        find.byKey(const ValueKey('swipe-back-parallax')),
+        findsOneWidget,
+      );
+      expect(homeParallaxX(tester), closeTo(0, 0.5));
+      expect(homeDim(tester), isNull);
+    });
+
+    testWidgets('快甩但不足半屏 → 不返回（松手判定只看宽度，不看速度）',
+        (tester) async {
+      await openDetail(tester);
+      await tester.fling(find.text('detail-body'), const Offset(300, 0), 5000);
+      await tester.pumpAndSettle();
+      expect(find.text('detail-body'), findsOneWidget);
+      expect(homeParallaxX(tester), closeTo(-30, 0.5));
+      expect(homeDim(tester)?.color?.a, closeTo(0.2, 0.01));
+    });
+  });
 }

@@ -43,7 +43,10 @@ class _HomeScreenState extends State<HomeScreen> {
   /// 正好被下一张卡盖住，展开后才显示；折叠占的纵向空间更小，
   /// 一屏能看到更多张卡。间距同时是跟手拖动的换算单位（48px 一划
   /// 换一张卡），松手弹簧吸附的逻辑不变。
-  static const double _peekHeight = 48;
+  /// 折叠露出高度（第 8 条 v1.0.18：48 → 56）：类型名行高约 24px，
+  /// 卡片内边距 18px，露出 56 时类型名下方留约 14px 空间、不再贴边；
+  /// 仍远小于旧的 190。
+  static const double _peekHeight = 56;
 
   /// 堆叠顶部偏移：第一张卡静止时顶在 y72（顶部按钮 y 8–64，下沿
   /// 64，卡顶 72，留 8px，打开首页不重叠）。这是 WalletStack 自身

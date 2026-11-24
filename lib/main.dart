@@ -6,6 +6,7 @@ import 'screens/lock_screen.dart';
 import 'services/document_repository.dart';
 import 'services/lock_service.dart';
 import 'services/notification_service.dart';
+import 'widgets/apple_design.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -114,7 +115,9 @@ class _IdWalletAppState extends State<IdWalletApp> {
                 // 首页常驻在锁屏之下：锁屏是半透明覆盖层，透出后面
                 // 首页卡片堆叠的模糊轮廓（毛玻璃透视），而不是整页替换；
                 // 解锁后锁屏移走，首页已在原地、无需重建。
-                const HomeScreen(),
+                // 首页包一层 SwipeBackUnderlay（第 6 条）：有页面盖上来时
+                // 首页向左滑 30px 并变暗，顶页右滑返回时随手指进度回位变亮。
+                const SwipeBackUnderlay(child: HomeScreen()),
                 if (_locked || _needsSetup)
                   LockScreen(
                     isSetup: _needsSetup,

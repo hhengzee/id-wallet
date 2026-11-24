@@ -88,6 +88,12 @@ const double kAdvanceProgressThreshold = 0.5;
 /// 向上甩得够快时即使拖得不够远也顺势完成。
 const double kAdvanceFlingVelocity = 600;
 
+/// 展开进度视为“已收起”的误差（第 3、5 条）：弹簧模拟的终值只在容差
+/// 内接近目标、不会精确等于 0（实测收起后 e≈0.00004），直接用 > 0
+/// 判断会永远认为还展开着——面板一直留在树里、左滑也一直被禁。
+/// e < 0.01 时面板透明度已不足 1%、视觉上完全收起，可以按收起算。
+const double kExpandSettledEpsilon = 0.01;
+
 class WalletStack extends StatefulWidget {
   const WalletStack({
     super.key,
@@ -251,6 +257,23 @@ class _WalletStackState extends State<WalletStack>
 
   bool get _expanded => widget.expandedDocId != null;
 
+  /// 收起动画期间仍展开的那张卡（第 3、5 条）：expandedDocId 在收起
+  /// 开始时就变 null，但卡片视觉上仍展开、直到展开进度 e 回到 0。
+  /// 布局与手势守卫看“视觉展开态”而不是父组件的 flag，否则收起
+  /// 动画进行中卡片会瞬间跳回轮播位、左滑也会趁虚而入。
+  String? _lastExpandedDocId;
+
+  /// 视觉展开态：父组件已展开，或展开进度还没回到 0（展开中/收起中）。
+  /// 用误差阈值而不用 > 0（弹簧终值不会精确等于 0，见
+  /// [kExpandSettledEpsilon]）。
+  bool get _visuallyExpanded =>
+      widget.expandedDocId != null ||
+      _expandController.value > kExpandSettledEpsilon;
+
+  /// 布局用的展开卡 id：父组件的展开卡，或收起动画中仍在淡出的那张。
+  String? get _layoutExpandedDocId =>
+      widget.expandedDocId ?? _lastExpandedDocId;
+
   @override
   void initState() {
     super.initState();
@@ -266,6 +289,14 @@ class _WalletStackState extends State<WalletStack>
     _swipeController = AnimationController.unbounded(vsync: this, value: 0);
     _downController = AnimationController.unbounded(vsync: this, value: 0);
     _reorderController = AnimationController.unbounded(vsync: this, value: 0);
+    // 展开进度回到 0：收起动画跑完，视觉展开态结束，忘掉上张展开卡。
+    // 按值判断而不是等 status == dismissed——弹簧终值不会精确等于 0，
+    // 结束时状态是 completed 而不是 dismissed（实测）。
+    _expandController.addStatusListener((status) {
+      if (_expandController.value < kExpandSettledEpsilon) {
+        _lastExpandedDocId = null;
+      }
+    });
   }
 
   @override
@@ -281,6 +312,11 @@ class _WalletStackState extends State<WalletStack>
         _expandController.springTo(1, dampingRatio: 1.0, response: 0.35);
       } else {
         layoutChanged = true;
+      }
+      // 记下展开的那张卡：收起时 expandedDocId 先变 null，
+      // 布局仍按这张卡展开、直到展开进度回到 0（第 3 条）。
+      if (widget.expandedDocId != null) {
+        _lastExpandedDocId = widget.expandedDocId;
       }
     }
     if (widget.infoHeight != oldWidget.infoHeight) layoutChanged = true;
@@ -382,15 +418,23 @@ class _WalletStackState extends State<WalletStack>
     if (index < 0) return widget.topOffset;
     final s = _offsetController.value;
     final carouselTop = (index - s) * _carouselPitch();
+    // 第 3 条：布局按“视觉展开态”插值——收起动画进行中 expandedDocId
+    // 已是 null，但展开进度 e 还没回到 0，仍按展开布局走、由 e 带回
+    // 轮播位；否则收起瞬间所有卡跳回轮播位、面板也立刻消失（卡顿感的
+    // 另一半来源）。展开卡 id 取布局用的那张（收起中是上张展开卡）。
+    final layoutExpandedId = _layoutExpandedDocId;
+    final visuallyExpanded =
+        layoutExpandedId != null &&
+        _expandController.value > kExpandSettledEpsilon;
     double expandedTop;
-    if (!_expanded) {
+    if (!visuallyExpanded) {
       expandedTop = carouselTop;
-    } else if (id == widget.expandedDocId) {
+    } else if (id == layoutExpandedId) {
       expandedTop = 0;
     } else {
       var k = 0;
       for (final d in _displayDocs) {
-        if (d.id == widget.expandedDocId) continue;
+        if (d.id == layoutExpandedId) continue;
         if (d.id == id) break;
         k++;
       }
@@ -652,7 +696,9 @@ class _WalletStackState extends State<WalletStack>
   }
 
   void _onHorizontalDragStart(DragStartDetails details, DocumentRecord doc) {
-    if (_expanded || _reorderDocId != null) return;
+    // 第 5 条：视觉展开态都禁左滑——不只看父组件的 expandedDocId，
+    // 收起动画进行中它已是 null、卡片视觉上仍展开，左滑会趁虚而入。
+    if (_visuallyExpanded || _reorderDocId != null) return;
     // 在别的卡上开始左滑：已打开的操作区直接收起（不弹动画）。
     if (_swipeDocId != null && _swipeDocId != doc.id) {
       _swipeDocId = null;
@@ -668,8 +714,15 @@ class _WalletStackState extends State<WalletStack>
   void _onHorizontalDragUpdate(DragUpdateDetails details, DocumentRecord doc) {
     if (_swipeDocId != doc.id) return;
     var dx = _swipeController.value + details.delta.dx;
-    // 向右只允许一点点（橡皮筋），向左随便滑。
-    if (dx > 0) dx = rubberband(dx, 200);
+    // 向右只允许一点点（橡皮筋），向左滑过操作区宽度后也橡皮筋收力
+    // （第 7 条）：卡片不会无限左移、露出操作区之外的透明空洞。
+    if (dx > 0) {
+      dx = rubberband(dx, 200);
+    } else if (dx < -kSwipeActionsWidth) {
+      dx =
+          -kSwipeActionsWidth -
+          rubberband(-dx - kSwipeActionsWidth, kSwipeActionsWidth);
+    }
     _swipeController.value = dx;
     if (!_swipePastThreshold && dx < -kSwipeActionsThreshold) {
       _swipePastThreshold = true;
@@ -688,11 +741,13 @@ class _WalletStackState extends State<WalletStack>
       return;
     }
     // 滑过阈值：弹簧停在操作区宽度处，露出隐藏与删除，不弹确认框。
+    // 第 7 条：归位弹簧带轻微超调（阻尼比 0.8，与轮播吸附一致），
+    // 临界阻尼（1.0）手感发死。
     _swipeActionsOpen = true;
     _swipeController.springTo(
       -kSwipeActionsWidth,
-      dampingRatio: 1.0,
-      response: 0.3,
+      dampingRatio: 0.8,
+      response: 0.35,
       instant: reduceMotion(context),
     );
   }
@@ -790,7 +845,8 @@ class _WalletStackState extends State<WalletStack>
   // ---------- 长按拖动排序 ----------
 
   void _onLongPressStart(LongPressStartDetails details, DocumentRecord doc) {
-    if (_expanded) return;
+    // 同第 5 条：收起动画进行中也禁长按排序（与左滑同一窗口）。
+    if (_visuallyExpanded) return;
     final index = _displayDocs.indexWhere((d) => d.id == doc.id);
     if (index < 0) return;
     _reorderDocId = doc.id;
@@ -893,17 +949,26 @@ class _WalletStackState extends State<WalletStack>
             _reorderController,
             _rebuildSignal,
           ]),
-          builder: (context, _) {
+          // 第 3 条：静态子树——卡片内容与信息面板只在外层 build 时建一次；
+          // 拖动帧里 AnimatedBuilder 只重跑 builder（位置/透明度），
+          // 不重建照片与模糊层。
+          child: _buildStaticChildren(),
+          builder: (context, staticChild) {
             // 离散布局变化：做位移补偿（卡片从当前屏上位置弹簧过渡）。
             if (_layoutGeneration != _lastCompensatedGeneration) {
               _lastCompensatedGeneration = _layoutGeneration;
               _compensateTops();
             }
-            final expandedDoc = _expanded
-                ? _displayDocs
-                      .where((d) => d.id == widget.expandedDocId)
-                      .firstOrNull
-                : null;
+            // 第 3 条：收起动画期间面板也保留、随 e 淡出（不用父组件 flag，
+            // 否则收起瞬间面板立刻消失、卡片跳回轮播位）。
+            final layoutExpandedId = _layoutExpandedDocId;
+            final expandedDoc =
+                layoutExpandedId != null &&
+                        _expandController.value > kExpandSettledEpsilon
+                    ? _displayDocs
+                          .where((d) => d.id == layoutExpandedId)
+                          .firstOrNull
+                    : null;
             // 绘制顺序（对照用户给的卡夹参考图）：静止层叠时后一张卡盖
             // 在前一张之上——top 大的（靠下/靠后）后画，在上面；top 小
             // 的（靠前）先画，在下面；最底下那张完整露出来。展开的那张
@@ -913,10 +978,10 @@ class _WalletStackState extends State<WalletStack>
               (a, b) => _visualTop(a.id).compareTo(_visualTop(b.id)),
             );
             // 展开的卡：展开态它在最上方 top=0，升序会把它排到最底下，
-            // 须显式置顶；展开动画全程同样置顶。
-            if (widget.expandedDocId != null) {
+            // 须显式置顶；展开动画全程同样置顶（收起动画中也一样）。
+            if (layoutExpandedId != null) {
               final expanded = drawOrder
-                  .where((d) => d.id == widget.expandedDocId)
+                  .where((d) => d.id == layoutExpandedId)
                   .firstOrNull;
               if (expanded != null) {
                 drawOrder.remove(expanded);
@@ -932,7 +997,20 @@ class _WalletStackState extends State<WalletStack>
                 drawOrder.add(dragged);
               }
             }
+            // 第 2 条：左滑的卡（拖动中或操作区打开时）置顶——它的操作区
+            // （隐藏/删除按钮）才不会被下一张叠着的卡盖住；卡片在卡堆里
+            // 的顺序本身不变，只是绘制层级临时提到最上。
+            if (_swipeDocId != null) {
+              final swiped = drawOrder
+                  .where((d) => d.id == _swipeDocId)
+                  .firstOrNull;
+              if (swiped != null) {
+                drawOrder.remove(swiped);
+                drawOrder.add(swiped);
+              }
+            }
             final e = _expandController.value;
+            final static = staticChild as _WalletStackStatic;
             // 内层 Stack 不裁剪（Clip.none）：卡片上滑时可以越过堆叠顶边、
             // 进入顶部悬浮按钮的区域、从按钮后面经过；裁掉它就永远到不了
             // 按钮区，顶部的“悬浮”就是假的。超出顶边的部分由外层
@@ -946,31 +1024,30 @@ class _WalletStackState extends State<WalletStack>
               child: Stack(
                 clipBehavior: Clip.none,
                 children: [
-                  for (final doc in drawOrder) _positionedCard(context, doc),
-                  // 展开信息面板：跟展开进度淡入，收起时不接手势。
-                  if (expandedDoc != null)
-                    Positioned(
-                      top:
-                          widget.topOffset +
-                          widget.cardHeight +
-                          widget.gap +
-                          _downController.value,
-                      left: 0,
-                      right: 0,
-                      height: _currentInfoHeight,
-                      child: IgnorePointer(
-                        ignoring: e < 0.5,
-                        child: Opacity(
-                          opacity: e,
-                          child: _ExpandedInfo(
-                            key: ValueKey(expandedDoc.id),
-                            doc: expandedDoc,
-                            typeName: widget.typeName(expandedDoc.typeId),
-                            photosLoader: widget.photosLoader,
-                            onPhotosChanged: widget.onPhotosChanged,
-                            onOpenDetail: () =>
-                                widget.onOpenDetail(expandedDoc),
-                            onCollapse: widget.onCollapse,
+                  for (final doc in drawOrder)
+                    _positionedCard(doc, child: static.cardFor(doc.id)),
+                  // 展开信息面板：跟展开进度淡入、收起时随 e 淡出，
+                  // 收起时不接手势；位移走 Transform（第 3 条，与卡片
+                  // 同理：Transform 直接挂在 Stack 下，命中测试跟视觉走）。
+                  if (expandedDoc != null && static.panel != null)
+                    Transform.translate(
+                      offset: Offset(
+                        0,
+                        widget.topOffset +
+                            widget.cardHeight +
+                            widget.gap +
+                            _downController.value,
+                      ),
+                      child: SizedBox(
+                        width: double.infinity,
+                        height: _currentInfoHeight,
+                        child: RepaintBoundary(
+                          child: IgnorePointer(
+                            ignoring: e < 0.5,
+                            child: Opacity(
+                              opacity: e,
+                              child: static.panel!,
+                            ),
                           ),
                         ),
                       ),
@@ -984,24 +1061,40 @@ class _WalletStackState extends State<WalletStack>
     );
   }
 
-  Widget _positionedCard(BuildContext context, DocumentRecord doc) {
-    final top =
-        _visualTop(doc.id) +
-        (doc.id == widget.expandedDocId ? _downController.value : 0);
-    // 记录不含下滑位移的 top：位移补偿只比较“布局目标位置”，
-    // 下滑位移是临时手势量，不参与补偿计算。
-    _lastVisualTop[doc.id] = _visualTop(doc.id);
-    final swipeDx = doc.id == _swipeDocId ? _swipeController.value : 0.0;
-    final card = PressScale(
-      child: WalletCard(
-        doc: doc,
-        typeName: widget.typeName(doc.typeId),
-        typeIcon: widget.typeIcon(doc.typeId),
-        heroTag: 'card-${doc.id}',
-        onTap: () => _onCardTap(doc),
-      ),
+  /// 拖动帧里不重建的静态子树（第 3 条）：卡片内容（手势 + 压感 + 卡面）
+  /// 与信息面板只在外层 build 时建一次；位移、透明度等动画量都在
+  /// builder 的壳里，帧里只复用、不重建。
+  /// 面板按布局用的展开卡 id 建（不用 e 判断）：展开动画刚开始时
+  /// e 还是 0，面板内容必须已经建好、等 e 起来才淡入。
+  _WalletStackStatic _buildStaticChildren() {
+    final layoutExpandedId = _layoutExpandedDocId;
+    final expandedDoc = layoutExpandedId == null
+        ? null
+        : _displayDocs
+              .where((d) => d.id == layoutExpandedId)
+              .firstOrNull;
+    return _WalletStackStatic(
+      cards: {
+        for (final doc in _displayDocs) doc.id: _cardContent(doc),
+      },
+      panel: expandedDoc == null
+          ? null
+          : _ExpandedInfo(
+              key: ValueKey(expandedDoc.id),
+              doc: expandedDoc,
+              typeName: widget.typeName(expandedDoc.typeId),
+              photosLoader: widget.photosLoader,
+              onPhotosChanged: widget.onPhotosChanged,
+              onOpenDetail: () => widget.onOpenDetail(expandedDoc),
+              onCollapse: widget.onCollapse,
+            ),
     );
-    final withGestures = GestureDetector(
+  }
+
+  /// 某张卡的内容（手势 + 压感 + 卡面）：不依赖任何动画值，
+  /// 由 [_buildStaticChildren] 建一次、拖动帧里复用（第 3 条）。
+  Widget _cardContent(DocumentRecord doc) {
+    return GestureDetector(
       behavior: HitTestBehavior.translucent,
       onHorizontalDragStart: (d) => _onHorizontalDragStart(d, doc),
       onHorizontalDragUpdate: (d) => _onHorizontalDragUpdate(d, doc),
@@ -1011,55 +1104,114 @@ class _WalletStackState extends State<WalletStack>
       onLongPressMoveUpdate: (d) => _onLongPressMoveUpdate(d, doc),
       onLongPressEnd: (d) => _onLongPressEnd(d, doc),
       onLongPressCancel: () => _onLongPressCancel(doc),
-      child: card,
-    );
-    return Positioned(
-      key: ValueKey(doc.id),
-      top: top,
-      left: 0,
-      right: 0,
-      height: widget.cardHeight,
-      child: Stack(
-        children: [
-          // 左滑操作区（第 13 条）：卡片向左滑开后在右侧露出
-          // “隐藏 + 删除”两个按钮（各 80px，共 160px）；
-          // 卡片盖住的部分看不见，圆角由 ClipRRect 兜底。
-          if (swipeDx < 0)
-            Positioned.fill(
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(20),
-                child: Container(
-                  alignment: Alignment.centerRight,
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      _swipeActionButton(
-                        context,
-                        icon: Icons.visibility_off_outlined,
-                        label: '隐藏',
-                        onTap: () => _onHideTap(doc),
-                      ),
-                      _swipeActionButton(
-                        context,
-                        icon: Icons.delete_outline,
-                        label: '删除',
-                        background: Theme.of(context).colorScheme.error,
-                        foreground: Colors.white,
-                        onTap: () => _onDeleteTap(doc),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-          Transform.translate(
-            offset: Offset(swipeDx, 0),
-            child: withGestures,
-          ),
-        ],
+      child: PressScale(
+        child: WalletCard(
+          doc: doc,
+          typeName: widget.typeName(doc.typeId),
+          typeIcon: widget.typeIcon(doc.typeId),
+          // 第 9 条：折叠露出态只显示大字证件名，副标题在展开后才显示。
+          showSubtitle: doc.id == widget.expandedDocId,
+          heroTag: 'card-${doc.id}',
+          onTap: () => _onCardTap(doc),
+        ),
       ),
     );
   }
+
+  /// 某张卡的定位壳（第 3、7 条）：只负责位置与左滑操作区，
+  /// 卡面内容是静态子树（[_cardContent]）传进来。
+  ///
+  /// - 位置：位移走 Transform 而不是 Positioned top——拖动时不再触发
+  ///   全栈重新布局；Transform 是 Stack 的直接子节点（不用 Positioned
+  ///   定盒子），RenderTransform 的命中测试只按变换后的位置测子节点，
+  ///   手指点到的就是视觉上的卡片；RepaintBoundary 让每张卡自成一层，
+  ///   移动时只合成、不重绘。
+  /// - 操作区：整片铺不透光底色（与隐藏按钮同色），卡片滑过
+  ///   操作区宽度后左侧也不留透明空洞；圆角由 ClipRRect 兜底，
+  ///   与卡面圆角（20）一致。
+  Widget _positionedCard(DocumentRecord doc, {required Widget child}) {
+    final top =
+        _visualTop(doc.id) +
+        (doc.id == _layoutExpandedDocId ? _downController.value : 0);
+    // 记录不含下滑位移的 top：位移补偿只比较“布局目标位置”，
+    // 下滑位移是临时手势量，不参与补偿计算。
+    _lastVisualTop[doc.id] = _visualTop(doc.id);
+    final swipeDx = doc.id == _swipeDocId ? _swipeController.value : 0.0;
+    return Transform.translate(
+      key: ValueKey(doc.id),
+      // Transform 是 Stack 的直接子节点（不用 Positioned 定盒子）：
+      // RenderTransform 的命中测试不看自身盒子、只按变换后的位置
+      // 测子节点，手指点到的就是视觉上的卡片；同时拖动时不再触发
+      // 全栈重新布局，只合成、不重绘。
+      offset: Offset(0, top),
+      child: SizedBox(
+        width: double.infinity,
+        height: widget.cardHeight,
+        child: RepaintBoundary(
+          child: Stack(
+            children: [
+              // 左滑操作区（第 13 条）：卡片向左滑开后在右侧露出
+              // “隐藏 + 删除”两个按钮（各 80px，共 160px）；
+              // 卡片盖住的部分看不见，圆角由 ClipRRect 兜底。
+              if (swipeDx < 0)
+                Positioned.fill(
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(20),
+                    child: Container(
+                      color: Theme.of(
+                        context,
+                      ).colorScheme.surfaceContainerHigh,
+                      alignment: Alignment.centerRight,
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          _swipeActionButton(
+                            context,
+                            icon: Icons.visibility_off_outlined,
+                            label: '隐藏',
+                            onTap: () => _onHideTap(doc),
+                          ),
+                          _swipeActionButton(
+                            context,
+                            icon: Icons.delete_outline,
+                            label: '删除',
+                            background: Theme.of(context).colorScheme.error,
+                            foreground: Colors.white,
+                            onTap: () => _onDeleteTap(doc),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              Transform.translate(
+                offset: Offset(swipeDx, 0),
+                child: child,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 拖动帧里不重建的静态子树（第 3 条）：卡片内容与信息面板只在外层
+/// build 时建一次，AnimatedBuilder 的 builder 每帧只复用它们。
+/// 本身不渲染（builder 只取它的字段），build 永远不会被调用。
+class _WalletStackStatic extends StatelessWidget {
+  const _WalletStackStatic({required this.cards, required this.panel});
+
+  /// 每张卡的内容（手势 + 压感 + 卡面），按证件 id 索引。
+  final Map<String, Widget> cards;
+
+  /// 展开信息面板（展开态才有；收起动画期间也保留，淡出用）。
+  final Widget? panel;
+
+  Widget cardFor(String id) => cards[id] ?? const SizedBox.shrink();
+
+  @override
+  Widget build(BuildContext context) => const SizedBox.shrink();
 }
 
 /// 展开后显示在卡片下方的信息面板：字段列表（可单项复制）+ 操作按钮。

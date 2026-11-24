@@ -318,9 +318,11 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
     await _recognizePhotos(added);
   }
 
-  /// 上传 PDF 保单（第 7 条，仅保险类型）：选 PDF → 每页渲染成图片
+  /// 上传 PDF（第 7 条保险起步，第 11 条起所有类型）：选 PDF → 每页渲染成图片
   /// 存入沙盒 → 走同一套 OCR 识别流程。PDF 页已是整页，不再逐页弹
   /// 出裁剪；超过本次剩余页数的部分不渲染，并提示用户。
+  /// 页数按张数计入各类型的照片数量上限（maxPhotosForType）；
+  /// 保险专属字段逻辑只在类型为保险时由解析器走，与本入口无关。
   Future<void> _addPdf() async {
     final max = maxPhotosForType(_typeId ?? '');
     final remaining = max - _photos.length;
@@ -584,17 +586,19 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
                 _addPhoto(ImageSourceKind.gallery);
               },
             ),
-            // 第 7 条：保险支持上传 PDF 保单——每页渲染成图片再识别。
-            if (_typeId == 'insurance')
-              ListTile(
-                leading: const Icon(Icons.picture_as_pdf_outlined),
-                title: const Text('上传 PDF 保单'),
-                subtitle: Text('每页转为图片识别，本次最多 $remaining 页'),
-                onTap: () {
-                  Navigator.of(context).pop();
-                  _addPdf();
-                },
-              ),
+            // 第 11 条：所有类型都可上传 PDF——每页渲染成图片再识别；
+            // 保险仍叫“上传 PDF 保单”，其余类型叫“上传 PDF”。
+            // 页数按张数计入各类型的照片数量上限（见 _addPdf）。
+            ListTile(
+              leading: const Icon(Icons.picture_as_pdf_outlined),
+              title: Text(
+                  _typeId == 'insurance' ? '上传 PDF 保单' : '上传 PDF'),
+              subtitle: Text('每页转为图片识别，本次最多 $remaining 页'),
+              onTap: () {
+                Navigator.of(context).pop();
+                _addPdf();
+              },
+            ),
             ListTile(
               leading: const Icon(Icons.close),
               title: const Text('取消'),

@@ -51,26 +51,29 @@ class GlassContainer extends StatelessWidget {
     final tintColor =
         tint ?? Colors.white.withValues(alpha: 0.28);
     final radius = BorderRadius.circular(borderRadius);
-    final panel = ClipRRect(
-      borderRadius: radius,
-      child: BackdropFilter(
-        filter: ImageFilter.blur(sigmaX: blurSigma, sigmaY: blurSigma),
-        child: Container(
+    // 有不透光底色时不做 BackdropFilter——底色不透光，后面的暗背景
+    // 本来就透不进来，模糊层是白做的工，还会把暗色混进来。
+    final opaque = baseColor != null;
+    final content = Container(
           padding: padding,
           decoration: BoxDecoration(
             borderRadius: radius,
-            // 不透明底色（第 12 条）：先铺底，再叠半透明渐变——后面的
-            // 暗色透不进来，框内亮度正常；渐变与高光描边仍在，玻璃感保留。
+            // 不透明底色（第 12 条 + 第 4 条 v1.0.18）：有底色时不画渐变——
+            // BoxDecoration 里 color 和 gradient 同时存在时，同一个 Paint
+            // 先设 color、再设 shader，shader 会盖掉 color，底色根本画
+            // 不出来，半透明渐变直接盖在变暗的模糊背景上，框内还是暗灰。
             color: baseColor,
-            // 上亮下暗的微渐变，模拟玻璃表面的反光。
-            gradient: LinearGradient(
-              begin: Alignment.topLeft,
-              end: Alignment.bottomRight,
-              colors: [
-                tintColor.withValues(alpha: 0.55),
-                tintColor.withValues(alpha: 0.18),
-              ],
-            ),
+            // 上亮下暗的微渐变，模拟玻璃表面的反光（只在纯玻璃时画）。
+            gradient: baseColor == null
+                ? LinearGradient(
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                    colors: [
+                      tintColor.withValues(alpha: 0.55),
+                      tintColor.withValues(alpha: 0.18),
+                    ],
+                  )
+                : null,
             // 细高光描边：上沿更亮，下沿更淡。
             border: Border.all(
               color: Colors.white.withValues(alpha: 0.55),
@@ -89,15 +92,25 @@ class GlassContainer extends StatelessWidget {
           // Material，在不透明底之下，涟漪会被盖住（Flutter 在 debug
           // 下直接断言）。透明 Material 垫在装饰层之上，涟漪可见；
           // 无 baseColor 的纯玻璃不包，保持原样。
-          child: baseColor == null
-              ? child
-              : Material(
+          child: opaque
+              ? Material(
                   type: MaterialType.transparency,
                   child: child,
-                ),
-        ),
-      ),
+                )
+              : child,
     );
+    final Widget panel = opaque
+        ? content
+        : ClipRRect(
+            borderRadius: radius,
+            child: BackdropFilter(
+              filter: ImageFilter.blur(
+                sigmaX: blurSigma,
+                sigmaY: blurSigma,
+              ),
+              child: content,
+            ),
+          );
     if (margin == null) return panel;
     return Padding(padding: margin!, child: panel);
   }

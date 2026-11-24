@@ -584,6 +584,9 @@ class AppleSpringCurve extends Curve {
 /// 弹簧页面路由：进出用同一条弹簧曲线（路径对称），新页面从
 /// 触发源方向轻微滑入（4% 宽度）+ 淡入。替代 MaterialPageRoute。
 /// 第 9 条：页面包一层 _SwipeBackPage——任何位置向右滑都可返回。
+/// 第 6 条：右滑手势直接 scrub 路由动画控制器（见
+/// [routeAnimationController]），上一页由 [SwipeBackUnderlay] 跟随
+/// secondaryAnimation 做 30px 视差 + 变暗，与手指进度同步。
 class ApplePageRoute<T> extends PageRouteBuilder<T> {
   ApplePageRoute({required WidgetBuilder builder, super.settings})
       : super(
@@ -611,6 +614,37 @@ class ApplePageRoute<T> extends PageRouteBuilder<T> {
           },
         );
 
+  /// 驱动本路由进出过渡的动画控制器（[TransitionRoute.controller] 的
+  /// 公开别名）：右滑返回手势进行中，[_SwipeBackPage] 直接给它赋值
+  /// （controller.value = 1 - dx/屏宽），上一页的 secondaryAnimation
+  /// 与它同源（见 routes.dart `_updateSecondaryAnimation`），所以上一页
+  /// 的视差与亮度天然与手指进度同步；松手后再由它完成返回或回弹。
+  AnimationController? get routeAnimationController => controller;
+
+  /// 委托给上一页的过渡：只返回原内容，不做额外位移。
+  ///
+  /// 存在的意义是联动开关——[MaterialPageRoute.canTransitionTo] 只在
+  /// 下一页是 MaterialRouteTransitionMixin 或带 delegatedTransition
+  /// 时才放行（见 material/page.dart）；没有它，首页（MaterialApp.home
+  /// 生成的 MaterialPageRoute）的 secondaryAnimation 永远是 dismissed，
+  /// [SwipeBackUnderlay] 读不到进度。提供它之后，上一页的
+  /// secondaryAnimation 与本路由动画同源，视差/变暗由
+  /// [SwipeBackUnderlay] 直接跟随 secondaryAnimation 做；上一页原有
+  /// 的 secondary 过渡则被框架以 dismissed 代理压住，不会双重位移。
+  @override
+  DelegatedTransitionBuilder? get delegatedTransition =>
+      _swipeBackDelegatedTransition;
+
+  static Widget? _swipeBackDelegatedTransition(
+    BuildContext context,
+    Animation<double> animation,
+    Animation<double> secondaryAnimation,
+    bool allowSnapshotting,
+    Widget? child,
+  ) {
+    return child;
+  }
+
   @override
   Widget buildPage(
     BuildContext context,
@@ -618,17 +652,93 @@ class ApplePageRoute<T> extends PageRouteBuilder<T> {
     Animation<double> secondaryAnimation,
   ) {
     return _SwipeBackPage(
-      child: super.buildPage(context, animation, secondaryAnimation),
+      // 包一层底层视差：有页面盖到本页上面时，本页向左滑 30px 并变暗。
+      child: SwipeBackUnderlay(
+        child: super.buildPage(context, animation, secondaryAnimation),
+      ),
     );
   }
 }
 
-/// 全页面右滑返回（第 9 条）：所有经 ApplePageRoute 打开的页面
+/// 上一页视差 + 变暗底层（第 6 条）：包在首页与每个经 [ApplePageRoute]
+/// 打开的页面外层，跟随本路由的 [ModalRoute.secondaryAnimation]。
+///
+/// secondaryAnimation 在有页面盖上来时 0→1、顶页被划走（pop）时 1→0，
+/// 而顶页右滑手势 scrub 的正是同一个 controller（见 [_SwipeBackPage]），
+/// 所以视差与亮度与手指进度严格同步，不需要两边各自算进度：
+///
+/// - 偏移：被完全盖住时向左 [maxParallax]（默认 30px），回位时 0；
+/// - 亮度：被完全盖住时叠一层黑色遮罩（不透明度 [maxDim]），回位时消失。
+///
+/// 没有页面盖在上面时 secondaryAnimation 恒为 0，不产生任何位移或遮罩；
+/// 顶页自身（secondaryAnimation 为 0）也不受影响。
+class SwipeBackUnderlay extends StatelessWidget {
+  const SwipeBackUnderlay({
+    super.key,
+    required this.child,
+    this.maxParallax = 30,
+    this.maxDim = 0.2,
+  });
+
+  final Widget child;
+
+  /// 被盖住时的最大左移量（px），默认 30。
+  final double maxParallax;
+
+  /// 被盖住时的最大变暗程度（黑色遮罩不透明度），默认 0.2。
+  final double maxDim;
+
+  @override
+  Widget build(BuildContext context) {
+    final secondary =
+        ModalRoute.of(context)?.secondaryAnimation ??
+        kAlwaysDismissedAnimation;
+    return AnimatedBuilder(
+      animation: secondary,
+      builder: (context, child) {
+        // covered：0 = 完全露出（回位、正常亮度），1 = 被顶页完全盖住
+        // （左移 30px、最暗）。
+        final covered = secondary.value.clamp(0.0, 1.0);
+        return Transform.translate(
+          key: const ValueKey('swipe-back-parallax'),
+          offset: Offset(-maxParallax * covered, 0),
+          child: Stack(
+            children: [
+              child!,
+              if (covered > 0)
+                Positioned.fill(
+                  child: IgnorePointer(
+                    child: Container(
+                      key: const ValueKey('swipe-back-dim'),
+                      color: Colors.black.withValues(
+                        alpha: maxDim * covered,
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        );
+      },
+      child: child,
+    );
+  }
+}
+
+/// 全页面右滑返回（第 9 条，第 6 条改手感）：所有经 ApplePageRoute 打开的页面
 /// （详情页、编辑页、照片全屏查看器、设置页、裁剪页、改 PIN 页…），
-/// 在页面任何位置向右滑都可以返回上一页；拖动过程页面跟手横移
-/// （Transform 1:1），松手按进度（过半屏）和速度（向右甩，
-/// iOS 约定的 350px/s）决定完成返回还是回弹；根页面（首页）不是
+/// 在页面任何位置向右滑都可以返回上一页；根页面（首页）不是
 /// 经 ApplePageRoute 打开的，没有返回手势。
+///
+/// 手感（第 6 条，Cupertino 同款做法）：
+/// - 当前页跟手横移（Transform 1:1），同时直接 scrub 路由动画控制器
+///   （controller.value = 1 - dx/屏宽）：上一页的 secondaryAnimation
+///   与它同源（[SwipeBackUnderlay]），上一页便带着 30px 视差从偏暗
+///   逐渐回位、恢复正常亮度，与手指进度严格同步；
+/// - 松手只按宽度判定（用户原话）：dx 超过屏宽一半就返回，否则弹簧回弹；
+///   不再看释放速度——轻甩但没过半屏也会弹回；
+/// - 手势期间通过 didStartUserGesture/didStopUserGesture 告诉 Navigator，
+///   归位/滑出动画跑完才算手势结束。
 ///
 /// 冲突归属（手势竞技场实测，见 test/probe_gesture_test.dart，
 /// 已删除）：内层已有的横向手势优先——照片全屏查看器的左右翻页、
@@ -652,63 +762,122 @@ class _SwipeBackPageState extends State<_SwipeBackPage>
   /// 本次拖动是否在驱动返回（进场动画跑完且可返回时才认）。
   bool _dragging = false;
 
-  /// 松手后的归位/滑出动画控制器。
+  /// 是否已向 Navigator 报过手势开始（需与 didStopUserGesture 严格配对）。
+  bool _userGestureActive = false;
+
+  /// 手势开始时抓到的 Navigator（dispose 时也可能要补一次 didStop）。
+  NavigatorState? _navigatorState;
+
+  /// 松手后的归位/滑出动画控制器：直接存横移量 _dx（unbounded，弹簧
+  /// 可轻微超调），每帧把 _dx 同步回路由 controller（1 - _dx/屏宽），
+  /// 上一页的视差/亮度便与归位动画同步。
   late final AnimationController _settleController;
 
   @override
   void initState() {
     super.initState();
-    _settleController = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 250),
-    );
+    _settleController = AnimationController.unbounded(vsync: this, value: 0);
   }
 
   @override
   void dispose() {
+    if (_userGestureActive) {
+      _userGestureActive = false;
+      _navigatorState?.didStopUserGesture();
+    }
     _settleController.dispose();
     super.dispose();
   }
 
   double get _width => MediaQuery.sizeOf(context).width;
 
-  /// 松手后把横移量动画到目标（0 = 回弹，屏宽 = 滑出后返回）；
+  /// 把当前横移量同步回路由动画控制器：controller.value = 1 - dx/屏宽。
+  /// 上一页的 secondaryAnimation 与它同源，视差/亮度随之联动。
+  /// 路由已不是当前页时不同步（避免对已 pop 的路由控制器赋值）。
+  void _syncRouteController() {
+    if (!mounted) return;
+    final route = ModalRoute.of(context);
+    if (route is! ApplePageRoute || !route.isCurrent) return;
+    final controller = route.routeAnimationController;
+    if (controller == null) return;
+    controller.value = (1 - _dx / _width).clamp(0.0, 1.0);
+  }
+
+  void _stopUserGesture() {
+    if (!_userGestureActive) return;
+    _userGestureActive = false;
+    _navigatorState?.didStopUserGesture();
+  }
+
+  /// 松手后把横移量用弹簧动画到目标（0 = 回弹，屏宽 = 滑出后返回）；
   /// 滑出完成后再 pop——页面已在屏外，pop 的反向过渡看不见，不跳变。
-  /// pop 被拦截（PopScope canPop 为 false）时滑回原位。
-  Future<void> _settleTo(double target, {required bool thenPop}) async {
+  /// pop 被拦截（PopScope canPop 为 false）时弹簧滑回原位。
+  Future<void> _settleTo(
+    double target, {
+    required bool thenPop,
+    double dampingRatio = 1.0,
+  }) async {
     final start = _dx;
+    _syncRouteController();
     if ((target - start).abs() < 0.5) {
+      setState(() {
+        _dx = target;
+        _syncRouteController();
+      });
       if (thenPop) await _pop();
       return;
     }
     _settleController.stop();
-    _settleController.value = 0;
-    final animation = Tween<double>(begin: start, end: target).animate(
-      CurvedAnimation(
-        parent: _settleController,
-        curve: Curves.fastLinearToSlowEaseIn,
-      ),
-    );
+    _settleController.value = start;
     void tick() {
       if (!mounted) return;
-      setState(() => _dx = animation.value);
+      setState(() {
+        _dx = _settleController.value;
+        _syncRouteController();
+      });
     }
 
-    animation.addListener(tick);
+    _settleController.addListener(tick);
     try {
-      await _settleController.forward();
+      await _settleController.springTo(
+        target,
+        dampingRatio: dampingRatio,
+        response: 0.35,
+        instant: reduceMotion(context),
+      );
     } finally {
-      animation.removeListener(tick);
+      _settleController.removeListener(tick);
     }
     if (!mounted) return;
+    // 弹簧落点即目标（阻尼比 0.8 会轻微超调再收敛，收尾时补一次精确值）。
+    setState(() {
+      _dx = target;
+      _syncRouteController();
+    });
     if (thenPop) await _pop();
   }
 
   Future<void> _pop() async {
     final popped = await Navigator.of(context).maybePop();
     if (!popped && mounted) {
-      // 被 PopScope 拦截：滑回原位。
-      await _settleTo(0, thenPop: false);
+      // 被 PopScope 拦截：弹簧滑回原位，路由 controller 同步回 1。
+      await _settleTo(0, thenPop: false, dampingRatio: 0.8);
+    }
+  }
+
+  /// 松手收尾：滑出/回弹动画跑完才算手势结束；中途 dispose（如路由被
+  /// 外部 pop）时抛出的异常无害，直接收尾即可。
+  Future<void> _finishDrag(bool shouldPop) async {
+    try {
+      if (shouldPop) {
+        await _settleTo(_width, thenPop: true, dampingRatio: 1.0);
+      } else {
+        await _settleTo(0, thenPop: false, dampingRatio: 0.8);
+      }
+    } catch (_) {
+      // 路由中途被 dispose 等情况：动画已无处落点，直接收尾。
+    } finally {
+      _stopUserGesture();
     }
   }
 
@@ -721,8 +890,20 @@ class _SwipeBackPageState extends State<_SwipeBackPage>
       _dragging = false;
       return;
     }
-    // 认领：停掉可能还在跑的归位动画，横移量从当前位置连续接手，不重置。
+    if (route is! ApplePageRoute ||
+        route.routeAnimationController == null) {
+      _dragging = false;
+      return;
+    }
+    // 认领：停掉可能还在跑的归位动画，横移量从当前位置连续接手，不重置；
+    // 同时告诉 Navigator 手势开始，归位/滑出跑完才报结束。
+    _navigatorState = Navigator.of(context);
+    _navigatorState!.didStartUserGesture();
+    _userGestureActive = true;
     _settleController.stop();
+    _dx = (1 - route.routeAnimationController!.value).clamp(0.0, 1.0) *
+        _width;
+    _settleController.value = _dx;
     _dragging = true;
   }
 
@@ -730,25 +911,22 @@ class _SwipeBackPageState extends State<_SwipeBackPage>
     if (!_dragging) return;
     setState(() {
       _dx = (_dx + details.delta.dx).clamp(0.0, _width);
+      _syncRouteController();
     });
   }
 
   void _onDragEnd(DragEndDetails details) {
     if (!_dragging) return;
     _dragging = false;
-    final progress = _dx / _width;
-    final velocity = details.velocity.pixelsPerSecond.dx;
-    if (progress > 0.5 || velocity > 350) {
-      unawaited(_settleTo(_width, thenPop: true));
-    } else {
-      unawaited(_settleTo(0, thenPop: false));
-    }
+    // 只按宽度判定（用户原话）：超过屏宽一半就返回，否则弹簧回弹。
+    // 不看释放速度：轻甩但没过半屏也会弹回。
+    unawaited(_finishDrag(_dx > _width / 2));
   }
 
   void _onDragCancel() {
     if (!_dragging) return;
     _dragging = false;
-    unawaited(_settleTo(0, thenPop: false));
+    unawaited(_finishDrag(false));
   }
 
   @override

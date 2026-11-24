@@ -388,9 +388,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   /// 设置里的分组卡片（第 6 条）：与顶部悬浮按键同一套玻璃质感，
   /// 不用半透明纯色底。顶部导航条已是 FloatingGlassBar（第 10 条）。
+  /// 第 1 条 v1.0.18：圆角 14 → 20，与展开面板、卡片圆角统一。
   Widget _card(BuildContext context, List<Widget> children) {
     return GlassContainer(
-      borderRadius: 14,
+      borderRadius: 20,
       blurSigma: 14,
       child: Column(children: children),
     );
