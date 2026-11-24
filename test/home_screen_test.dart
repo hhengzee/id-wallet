@@ -10,6 +10,7 @@ import 'package:id_wallet/services/database_service.dart';
 import 'package:id_wallet/services/document_repository.dart';
 import 'package:id_wallet/widgets/document_card.dart';
 import 'package:id_wallet/widgets/glass.dart';
+import 'package:id_wallet/widgets/wallet_stack.dart';
 import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
@@ -164,6 +165,41 @@ void main() {
     }
     // 按钮不把整张卡顶盖住：卡顶在按钮顶边之下（按钮 y 8 起）。
     expect(topCardTop, greaterThan(memberTopLeft.dy));
+  });
+
+  testWidgets('滑动切换时卡片上滑进按钮区、从按钮后面经过', (tester) async {
+    await pumpHome(tester);
+
+    // 按钮下沿 y 64（56 高、top 8）。
+    Finder glassOf(Finder inner) =>
+        find.ancestor(of: inner, matching: find.byType(GlassContainer));
+    final settingsGlass = glassOf(find.byIcon(Icons.settings_outlined));
+    final buttonBottom = tester.getBottomLeft(settingsGlass).dy;
+    expect(buttonBottom, moreOrLessEquals(64, epsilon: 1));
+
+    // 内层 Stack 必须 Clip.none，否则卡片上滑到堆叠顶边就被裁掉、
+    // 永远进不了按钮区，顶部的“悬浮”就是假的。
+    expect(
+      find.descendant(
+        of: find.byType(WalletStack),
+        matching: find.byWidgetPredicate(
+          (w) => w is Stack && w.clipBehavior == Clip.none,
+        ),
+      ),
+      findsOneWidget,
+    );
+
+    // 上滑途中（手指不松）：第一张卡顶滑进按钮区（< 64）。
+    final center = tester.getCenter(find.text('我的身份证').first);
+    final gesture = await tester.startGesture(center);
+    for (var i = 0; i < 5; i++) {
+      await gesture.moveBy(const Offset(0, -20));
+      await tester.pump();
+    }
+    final cardTop = tester.getTopLeft(find.byType(WalletCard).first).dy;
+    expect(cardTop, lessThan(buttonBottom));
+    await gesture.up();
+    await tester.pumpAndSettle();
   });
 
   testWidgets('类型弹层选“身份证”后只显示身份证', (tester) async {

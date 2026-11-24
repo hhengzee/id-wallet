@@ -35,6 +35,17 @@ List<Map<String, Object>> goodHorizontalAt(double conf) => [
       line('公民身份号码110101199001011234', conf),
     ];
 
+/// 身份证反面（国徽面）文字稀疏：三行、置信度偏低（可调），
+/// 41 字 × 0.55 ≈ 22.6 分——与 1.0.13 真机反面首认 26.3 分同量级，
+/// 低于 looksUpright 门槛（置信度 < 0.6）。
+List<Map<String, Object>> sparseBackSideAt(double conf) => [
+      line('中华人民共和国居民身份证', conf),
+      line('签发机关北京市公安局', conf),
+      line('有效期限2020.01-2040.01', conf),
+    ];
+
+List<Map<String, Object>> sparseBackSide() => sparseBackSideAt(0.55);
+
 List<Map<String, Object>> poorGarbage() => [
       line('张三', 0.4),
       line('X', 0.3),
@@ -187,6 +198,31 @@ void main() {
         await OcrService.instance.autoOrient('/tmp/blank.jpg');
     expect(rotated, 0);
     expect(calls.any((c) => c.$1 == 'rotateImage'), isFalse);
+    // 调试行注明原因：首认文字不足。
+    final debug = OcrService.instance.orientationDebug('/tmp/blank.jpg');
+    expect(debug, contains('文字不足'));
+    expect(debug, contains('无法确认方向'));
+  });
+
+  test('首认文字不足：即使几何证据指向 0°，也不修正 EXIF', () async {
+    // 首认只有一两个字（2 字 × 0.3），行是横的、两个侧置试认
+    // 的行也不是横的——几何上像 0°，但文字太少，可能是噪声，
+    // 不能凭此修正 EXIF；保持原图、不调 rotateImage。
+    mockChannel(
+      exif: 6,
+      recognize: () => [line('张', 0.3), line('X', 0.3)],
+      oriented: (degrees) => degrees == 180
+          ? poorGarbage()
+          : [line('张三', 0.4, width: 0.06, height: 0.4)],
+    );
+    final rotated =
+        await OcrService.instance.autoOrient('/tmp/too_few_chars.jpg');
+    expect(rotated, 0);
+    expect(calls.any((c) => c.$1 == 'rotateImage'), isFalse);
+    final debug =
+        OcrService.instance.orientationDebug('/tmp/too_few_chars.jpg');
+    expect(debug, contains('文字不足'));
+    expect(debug, contains('无法确认方向'));
   });
 
   test('旋转失败时保持原图、不抛错，返回 0', () async {
@@ -390,5 +426,63 @@ void main() {
     expect(debug, contains('分数分支'));
     expect(debug, contains('180°='));
     expect(debug, contains('原始像素首认'));
+  });
+
+  test('反面用例（1.0.13 真机）：国徽面文字稀疏、首认低分但几何证据明确 → 只修正 EXIF', () async {
+    // 1.0.13 真机调试行：反面 EXIF=6，原始像素首认 26.3 分 横向=true，
+    // 试认 90°=24.3 分 横向=false / 180°=25.2 分 横向=true /
+    // 270°=26.5 分 横向=false，[分数分支] best=0° 但首认不够好，
+    // 无法确认方向，保持原图——反面照片没转过来。
+    // 根因：分数分支的 looksUpright 门槛（置信度≥0.6）把首认拦住了，
+    // 尽管方向证据明确：只有首认的行是横的，两个侧置试认的行都
+    // 不是横的。原始像素本身正向，错的只是 EXIF=6 标签，和正面
+    // 一样只修正 EXIF 即可。
+    mockChannel(
+      exif: 6,
+      recognize: sparseBackSide,
+      oriented: (degrees) {
+        switch (degrees) {
+          // 侧置试认：行是竖的；270° 分数甚至高于首认 1.25×（真实数据
+          // 26.5 > 26.3），但置信度 0.55 不达标——decideRotation 先卡
+          // 置信度，bestAngle 仍为 0。
+          case 90:
+            return List.generate(
+              5,
+              (_) => line('侧置文字内容填充行', 0.55,
+                  width: 0.06, height: 0.4),
+            );
+          case 180:
+            // 180° 试认行横向、分数略低于首认（真实数据 25.2 < 26.3）。
+            return sparseBackSideAt(0.5);
+          case 270:
+            return List.generate(
+              6,
+              (_) => line('侧置文字内容填充行', 0.55,
+                  width: 0.06, height: 0.4),
+            );
+          default:
+            return poorGarbage();
+        }
+      },
+    );
+    final rotated =
+        await OcrService.instance.autoOrient('/tmp/back_1_0_13.jpg');
+    expect(rotated, 0);
+    expect(calls.where((c) => c.$1 == 'rotateImage').length, 1);
+    expect(rotateCalledWith(0), isTrue);
+    // 随后识别用的是首认（原始像素视图）的结果。
+    final fresh =
+        await OcrService.instance.recognize('/tmp/back_1_0_13.jpg');
+    expect(fresh.lines.length, 3);
+    expect(fresh.text, contains('签发机关'));
+    // 调试行含 best=0° 与“已修正 EXIF”，以及每路的字符数/置信度。
+    final debug =
+        OcrService.instance.orientationDebug('/tmp/back_1_0_13.jpg');
+    expect(debug, contains('best=0°'));
+    expect(debug, contains('已修正 EXIF'));
+    expect(debug, contains('分数分支'));
+    expect(debug, contains('41字'));
+    expect(debug, contains('0.55'));
+    expect(debug, contains('270°='));
   });
 }

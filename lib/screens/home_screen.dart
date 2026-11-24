@@ -14,13 +14,15 @@ import 'settings_screen.dart';
 ///
 /// 布局是 SafeArea 内 Stack：顶部三个独立的磨砂悬浮按钮（左成员选择、
 /// 右设置、挨着设置的全部类型筛选，各自独立、不连成一条）浮在卡片
-/// 堆叠之上——卡片堆叠向上延伸到按钮下方，按钮下沿压住第一张卡片
-/// 顶部约半个按钮高（卡片从按钮后面经过、滚动时按钮固定不动，
-/// 和底部 + /搜索两个悬浮按钮一样的浮法）；下方 Column（搜索框、
-/// 到期提醒、卡片堆叠），底部两个圆形悬浮按钮（添加 / 搜索）浮在
-/// 卡面之上——卡片堆叠占满剩余空间、独占纵向手势（上下滑动切换
-/// 卡片），不再与外层滚动抢手势（上一轮 CustomScrollView 里堆叠的
-/// 滑动和页面滚动抢手势，卡片跟手感出不来）。
+/// 堆叠之上——卡片堆叠向上延伸到 Stack 顶部、整个卡片区域伸到按钮
+/// 下方；静止时第一张卡顶在 y72（按钮下沿 y64 下方 8px，打开首页不
+/// 重叠），这个 72 由 WalletStack 自身的 topOffset 实现、不占 Column
+/// 位置；卡片滑动时可以越过 72 上滑进按钮区、从按钮后面经过（内层
+/// Stack Clip.none，和底部 + /搜索两个悬浮按钮一样的真悬浮）；
+/// 下方 Column（搜索框、到期提醒、卡片堆叠），底部两个圆形悬浮按钮
+/// （添加 / 搜索）浮在卡面之上——卡片堆叠占满剩余空间、独占纵向手势
+/// （上下滑动切换卡片），不再与外层滚动抢手势（上一轮 CustomScrollView
+/// 里堆叠的滑动和页面滚动抢手势，卡片跟手感出不来）。
 ///
 /// 手势（见 [WalletStack]）：上下滑动切换卡片（跟手 + 弹簧吸附）、
 /// 点卡展开/收起、展开时下滑收起、右滑删除（确认框）、长按拖动排序（写库）。
@@ -38,6 +40,12 @@ class _HomeScreenState extends State<HomeScreen> {
   /// 间距约一整张卡高（仅 10px 交叠出层叠感）；上滑一张顶上来、
   /// 下滑一张从顶部回来，松手弹簧吸附。
   static const double _peekHeight = 190;
+
+  /// 堆叠顶部偏移：第一张卡静止时顶在 y72（顶部按钮 y 8–64，下沿
+  /// 64，卡顶 72，留 8px，打开首页不重叠）。这是 WalletStack 自身
+  /// 的偏移、不是 Column 占位——堆叠盒子本身伸到 Stack 顶部，
+  /// 卡片滑动时才能越过 72 上滑进按钮区、从按钮后面经过。
+  static const double _stackTopOffset = 72;
 
   /// 展开时其余卡片露出的边缘高度（刚好露出标题行）。
   static const double _edgeHeight = 48;
@@ -426,12 +434,6 @@ class _HomeScreenState extends State<HomeScreen> {
               children: [
                 Column(
                   children: [
-                    // 顶部三个悬浮按钮不占布局位置（用 Positioned 浮在卡片
-                    // 上面），但静止时第一张卡的顶部要落在按钮下沿的下面、
-                    // 留约 8px 空隙：按钮 y 8–64，卡片顶在 72（占位 68 +
-                    // 堆叠内边距 4）。一打开首页就重叠看着奇怪，所以不再
-                    // 让按钮压住卡片；滚动时卡片仍从按钮后经过（按钮固定）。
-                    const SizedBox(height: 68),
                     // 搜索框：默认收起，右下角放大镜点一下才弹出并聚焦。
                     if (_searchVisible)
                       Padding(
@@ -560,10 +562,11 @@ class _HomeScreenState extends State<HomeScreen> {
                               ),
                             )
                           : Padding(
-                              padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
+                              padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
                               child: WalletStack(
                                 docs: visible,
                                 cardHeight: _cardHeight,
+                                topOffset: _stackTopOffset,
                                 peekHeight: _peekHeight,
                                 edgeHeight: _edgeHeight,
                                 // 展开的证件有照片时，信息面板加高一截放照片横滑区。
@@ -589,11 +592,10 @@ class _HomeScreenState extends State<HomeScreen> {
                 ),
                 // 顶部三个独立悬浮按钮（左成员选择、右设置、挨着设置的
                 // 全部类型筛选）：各自用 Positioned 浮在卡片堆叠之上，
-                // 不连成一条；卡片堆叠向上延伸到按钮下方，按钮下沿压住
-                // 第一张卡片顶部约三分之一个按钮高（20px），和底部两个
-                // 圆形悬浮按钮一样的浮法——卡片从按钮后面经过，按钮固定不动。
-                // 顶部悬浮按钮：左成员选择（胶囊）、右设置（圆形）、
-                // 挨着设置的类型筛选（胶囊），各自独立悬浮在卡片上方，
+                // 不连成一条；卡片堆叠向上延伸到 Stack 顶部、整个卡片区
+                // 域伸到按钮下方——静止时第一张卡顶在按钮下沿下方 8px
+                // （y72），滑动时卡片越过卡顶上滑进按钮区、从按钮后面
+                // 经过，按钮固定不动，和底部两个圆形悬浮按钮一样的真悬浮。
                 // 质感与底部两个圆形悬浮按钮一致（磨砂玻璃 + 按压缩放）。
                 Positioned(
                   top: 8,

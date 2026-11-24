@@ -23,11 +23,19 @@ DocumentRecord fakeDoc(String id, String label) => DocumentRecord(
 );
 
 class _Harness extends StatefulWidget {
-  const _Harness({required this.docs, this.onDelete, this.onReorder});
+  const _Harness({
+    required this.docs,
+    this.onDelete,
+    this.onReorder,
+    this.topOffset = 0,
+  });
 
   final List<DocumentRecord> docs;
   final void Function(DocumentRecord)? onDelete;
   final void Function(List<String>)? onReorder;
+
+  /// 堆叠顶部偏移（首页传 72，让出顶部悬浮按钮区）。
+  final double topOffset;
 
   @override
   State<_Harness> createState() => _HarnessState();
@@ -50,6 +58,7 @@ class _HarnessState extends State<_Harness> {
             edgeHeight: 48,
             infoHeight: 340,
             gap: 12,
+            topOffset: widget.topOffset,
             expandedDocId: expandedId,
             typeName: (_) => '身份证',
             typeIcon: (_) => 'id_card',
@@ -152,9 +161,15 @@ void main() {
       WidgetTester tester, {
       void Function(DocumentRecord)? onDelete,
       void Function(List<String>)? onReorder,
+      double topOffset = 0,
     }) async {
       await tester.pumpWidget(
-        _Harness(docs: docs, onDelete: onDelete, onReorder: onReorder),
+        _Harness(
+          docs: docs,
+          onDelete: onDelete,
+          onReorder: onReorder,
+          topOffset: topOffset,
+        ),
       );
       await tester.pumpAndSettle();
     }
@@ -190,6 +205,53 @@ void main() {
       // 第二张卡吸附到顶（标题行在卡片内 18px 处），第一张滑到屏幕上方。
       expect(topOf(tester, '证件二'), closeTo(18, 2));
       expect(topOf(tester, '证件一'), lessThan(0));
+    });
+
+    testWidgets('topOffset=72：静止与展开时卡顶都在 72', (tester) async {
+      await pumpStack(tester, topOffset: 72);
+      // 标题行在卡片内 18px 处。
+      expect(topOf(tester, '证件一'), closeTo(72 + 18, 2));
+      expect(topOf(tester, '证件二'), closeTo(72 + 190 + 18, 2));
+      await tester.tap(find.text('证件一').first);
+      await tester.pumpAndSettle();
+      expect(find.text('复制全部'), findsOneWidget);
+      // 展开的卡顶在 72 不动，面板接在它下方。
+      expect(topOf(tester, '证件一'), closeTo(72 + 18, 2));
+    });
+
+    testWidgets('上滑途中卡片越过 topOffset 进入按钮区、内层 Stack 不裁剪', (tester) async {
+      await pumpStack(tester, topOffset: 72);
+      // 内层 Stack 必须 Clip.none，否则卡片上滑到堆叠顶边就被裁掉、
+      // 永远进不了按钮区（首页按钮区 y 8–64，即卡顶 < 64）。
+      expect(
+        find.descendant(
+          of: find.byType(WalletStack),
+          matching: find.byWidgetPredicate(
+            (w) => w is Stack && w.clipBehavior == Clip.none,
+          ),
+        ),
+        findsOneWidget,
+      );
+      final center = tester.getCenter(find.text('证件一').first);
+      final gesture = await tester.startGesture(center);
+      // 小步递增移动（模拟手指滑动），每次 pump。第一步被触摸
+      // slop 吃掉、位移从第二步起算，5 步后 s≈0.42、卡顶已进按钮区。
+      for (var i = 0; i < 5; i++) {
+        await gesture.moveBy(const Offset(0, -20));
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+      // 切换途中：第一张卡顶已滑进按钮区（< 64），甚至滑出堆叠顶边
+      // （< 0）也不被裁掉。
+      expect(topOf(tester, '证件一'), lessThan(64));
+      // 再滑 5 步（共约 -180px 有效位移）：s 过 0.5，松手吸附到下一张。
+      for (var i = 0; i < 5; i++) {
+        await gesture.moveBy(const Offset(0, -20));
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+      await gesture.up();
+      await tester.pumpAndSettle();
+      // 吸附到位后第二张卡顶到 72。
+      expect(topOf(tester, '证件二'), closeTo(72 + 18, 2));
     });
 
     testWidgets('顶部下滑：橡皮筋回弹，仍是第一张在最上', (tester) async {

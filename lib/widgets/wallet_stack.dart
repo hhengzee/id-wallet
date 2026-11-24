@@ -33,7 +33,11 @@ import 'glass.dart';
 /// 布局模型：每张卡的 top 由三个连续量决定——轮播偏移 s（单位：张）、
 /// 展开进度 e（0 轮播 → 1 展开）、长按拖动位移；展开切换、换卡展开、
 /// 排序换位这类“目标突变”时，用每张卡自己的位移补偿弹簧从当前屏上
-/// 位置起跳（不跳变），其余时间 top 就是 s/e 的纯函数。
+/// 位置起跳（不跳变），其余时间 top 就是 s/e 的纯函数；最后统一加
+/// 上顶部的 [WalletStack.topOffset]（静止/展开时第一张卡的顶边位置，
+/// 首页用它让出顶部悬浮按钮的区域）。内层 Stack 是 Clip.none：
+/// 卡片滑动时顶边可以越过堆叠顶边、上滑进按钮区从按钮后面经过；
+/// 用 hardEdge 会把卡片裁在堆叠顶边，顶部的悬浮就是假的。
 
 /// 松手后吸附到哪张卡：按释放速度做动量投射，再就近取整、夹到 [0, count-1]。
 /// [position]：当前位置（单位：张，可带小数）；
@@ -86,6 +90,7 @@ class WalletStack extends StatefulWidget {
     required this.onDelete,
     required this.onReorder,
     this.photosLoader,
+    this.topOffset = 0,
   });
 
   /// 按展示顺序排列的证件（父组件按 sort_order 排好传进来）。
@@ -129,6 +134,12 @@ class WalletStack extends StatefulWidget {
 
   /// 展开面板加载照片（默认走仓库；测试注入空列表避免碰真库）。
   final Future<List<DocumentPhoto>> Function(String docId)? photosLoader;
+
+  /// 堆叠顶部偏移（px）：第一张卡静止时顶在这个位置（首页用 72，
+  /// 让出顶部三个悬浮按钮的区域：按钮 y 8–64，卡顶 72，留 8px）。
+  /// 偏移只定静止/展开位置——卡片滑动时可以越过它上滑进按钮区
+  /// （内层 Stack 是 Clip.none），从按钮后面经过。
+  final double topOffset;
 
   @override
   State<WalletStack> createState() => _WalletStackState();
@@ -310,9 +321,12 @@ class _WalletStackState extends State<WalletStack>
   }
 
   /// 某张卡在当前状态下的目标 top（不含位移补偿）。
+  ///
+  /// 顶部偏移只加在最终位置上：抓取槽位（_grabSlotTop）与换位计算
+  /// 都是相对量，不含偏移，两边一致、不参与偏移。
   double _computeTop(String id) {
     final index = _displayDocs.indexWhere((d) => d.id == id);
-    if (index < 0) return 0;
+    if (index < 0) return widget.topOffset;
     final s = _offsetController.value;
     final carouselTop = (index - s) * _carouselPitch();
     double expandedTop;
@@ -335,13 +349,12 @@ class _WalletStackState extends State<WalletStack>
           k * widget.edgeHeight;
     }
     // 长按拖动中的卡：跟手指走（不参与展开插值，排序时本就是轮播态）。
-    if (id == _reorderDocId) {
-      if (_reorderSettling) {
-        return carouselTop + _reorderController.value;
-      }
-      return _grabSlotTop + _reorderController.value;
-    }
-    return lerpDouble(carouselTop, expandedTop, _expandController.value)!;
+    final base = id == _reorderDocId
+        ? (_reorderSettling
+              ? carouselTop + _reorderController.value
+              : _grabSlotTop + _reorderController.value)
+        : lerpDouble(carouselTop, expandedTop, _expandController.value)!;
+    return widget.topOffset + base;
   }
 
   /// 某张卡的屏上 top（含位移补偿）。
@@ -608,9 +621,11 @@ class _WalletStackState extends State<WalletStack>
     return LayoutBuilder(
       builder: (context, constraints) {
         // 展开面板按可用空间压矮（内容多时内部滚动），不把底部的卡顶出屏幕。
+        // 面板顶在 topOffset + 卡高 + 间距处，可用高度要把顶部偏移也扣掉。
         final others = (_displayDocs.length - 1).clamp(0, 1 << 30);
         final maxInfo =
             constraints.maxHeight -
+            widget.topOffset -
             widget.cardHeight -
             widget.gap * 2 -
             others * widget.edgeHeight -
@@ -667,6 +682,10 @@ class _WalletStackState extends State<WalletStack>
               }
             }
             final e = _expandController.value;
+            // 内层 Stack 不裁剪（Clip.none）：卡片上滑时可以越过堆叠顶边、
+            // 进入顶部悬浮按钮的区域、从按钮后面经过；裁掉它就永远到不了
+            // 按钮区，顶部的“悬浮”就是假的。超出顶边的部分由外层
+            // SafeArea/Stack 拦住，不会画到状态栏里。
             return GestureDetector(
               behavior: HitTestBehavior.translucent,
               onVerticalDragStart: _onVerticalDragStart,
@@ -674,13 +693,14 @@ class _WalletStackState extends State<WalletStack>
               onVerticalDragEnd: _onVerticalDragEnd,
               onVerticalDragCancel: _onVerticalDragCancel,
               child: Stack(
-                clipBehavior: Clip.hardEdge,
+                clipBehavior: Clip.none,
                 children: [
                   for (final doc in drawOrder) _positionedCard(context, doc),
                   // 展开信息面板：跟展开进度淡入，收起时不接手势。
                   if (expandedDoc != null)
                     Positioned(
                       top:
+                          widget.topOffset +
                           widget.cardHeight +
                           widget.gap +
                           _downController.value,

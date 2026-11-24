@@ -14,6 +14,14 @@ import 'photo_orientation.dart';
 /// - 非 iOS 平台返回 [OcrStatus.unsupported]，调用方据此提示用户。
 /// ML Kit 在 iOS 上只支持拉丁字符（中文会静默回退，认不出中文），
 /// 且需手动下载资源包，因此本应用不使用 ML Kit。
+/// 一次识别结果的调试摘要：分数、字符数、平均置信度，
+/// 例如 `40.8分 18字 0.72`。调试行里首认和每路试认都带上它，
+/// 下次失败能直接看出是分数、字数还是置信度哪一项没过。
+String _resultSummary(OcrResult result) =>
+    '${orientationScore(result).toStringAsFixed(1)}分 '
+    '${orientationCharCount(result)}字 '
+    '${orientationAvgConfidence(result).toStringAsFixed(2)}';
+
 class OcrService {
   OcrService._();
 
@@ -191,6 +199,9 @@ class OcrService {
   /// - EXIF 只作为待修正的显示标签写进调试行，不再参与识别决策；
   /// - 原始像素已正向 → bestAngle==0 → 只修正 EXIF（像素不动），
   ///   并缓存首认结果做解析；EXIF 已是 1 时跳过修正、不重写文件；
+  /// - 分数分支确认 0° 有两条路：首认够好（looksUpright），或几何
+  ///   证据已定（首认横向、90°/270° 试认都不横向）且首认有文字
+  ///   （≥4 字）——文字稀疏的反面（国徽面）走后一条；
   /// - 原始像素侧置/倒置 → 按 [decideRotation] 的获胜方向转像素；
   /// - 无法确定方向时保持原图、不抛错，不阻塞照片添加。
   ///
@@ -220,7 +231,7 @@ class OcrService {
       final first = await recognize(imagePath);
       debugPrint(
         '[autoOrient] $imagePath exif=$exif '
-        'firstScore=${orientationScore(first).toStringAsFixed(1)} '
+        'first=${_resultSummary(first)} '
         'horizontal=${linesLookHorizontal(first)}',
       );
       // 方向决策调试摘要（Fix C'）：记到 _orientationDebug，
@@ -231,8 +242,7 @@ class OcrService {
       final trialDetails = <String>[];
       void recordDebug(String outcome) {
         _orientationDebug[imagePath] =
-            '方向调试 EXIF=$exif 原始像素首认'
-            '${orientationScore(first).toStringAsFixed(1)}分 '
+            '方向调试 EXIF=$exif 原始像素首认${_resultSummary(first)} '
             '横向=${linesLookHorizontal(first)} '
             '试认 ${trialDetails.join(' / ')} $outcome';
       }
@@ -241,12 +251,11 @@ class OcrService {
         trials[angle] = await _recognizeWithOrientation(imagePath, angle);
         final trial = trials[angle]!;
         trialDetails.add(
-          '$angle°=${orientationScore(trial).toStringAsFixed(1)}分 '
+          '$angle°=${_resultSummary(trial)} '
           '横向=${linesLookHorizontal(trial)}',
         );
         debugPrint(
-          '[autoOrient] trial $angle° score='
-          '${orientationScore(trial).toStringAsFixed(1)} '
+          '[autoOrient] trial $angle° ${_resultSummary(trial)} '
           'horizontal=${linesLookHorizontal(trial)}',
         );
       }
@@ -273,11 +282,36 @@ class OcrService {
           _cacheResult(imagePath, first);
           return 0;
         }
-        // 分数分支：原始像素视图已是最好。首认不够好时无法确认
-        // 原始像素正向（例如无文字的照片），保持原图、不乱修 EXIF。
-        if (!looksUpright(first)) {
+        // 分数分支：原始像素视图已是最好。确认原始像素正向有两条路：
+        // (a) 首认本身够好（looksUpright：字符数≥8 且平均置信度≥0.6、
+        //     行横向）——正面照片走这条；
+        // (b) 几何证据已定：首认行横向、且 90°/270° 两个试认的行
+        //     都不是横向——文字稀疏的反面（国徽面）首认分数低、
+        //     置信度不过 looksUpright 门槛，但方向证据本身明确：
+        //     只有原始像素视图的行是横的，侧置试认认出的都是竖行。
+        //     1.0.13 真机反面就是这么被拦住的。此时只要求首认
+        //     确实有文字（字符数≥4），不再要求分数/置信度过门槛；
+        //     无文字的照片仍保持原图、不乱修 EXIF。
+        // 180° 覆盖仍由 decideRotation 的 1.25× 规则管，不动；
+        // 首认横向=false 的几何分支也不动。
+        final trial90 = trials[90];
+        final trial270 = trials[270];
+        final geometryConfirmsUpright =
+            linesLookHorizontal(first) == true &&
+            trial90 != null &&
+            linesLookHorizontal(trial90) == false &&
+            trial270 != null &&
+            linesLookHorizontal(trial270) == false;
+        final hasText = orientationCharCount(first) >= 4;
+        final confirmed =
+            looksUpright(first) || (geometryConfirmsUpright && hasText);
+        if (!confirmed) {
           debugPrint('[autoOrient] 首认不够好，无法确认方向，保持原图');
-          recordDebug('[$branch] best=0° 但首认不够好，无法确认方向，保持原图');
+          recordDebug(
+            !hasText
+                ? '[$branch] best=0° 但首认文字不足，无法确认方向，保持原图'
+                : '[$branch] best=0° 但首认不够好，无法确认方向，保持原图',
+          );
           _cacheResult(imagePath, first);
           return 0;
         }
