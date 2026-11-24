@@ -4,7 +4,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:id_wallet/models/document.dart';
 import 'package:id_wallet/screens/photo_crop_screen.dart';
+import 'package:id_wallet/widgets/apple_design.dart';
 import 'package:id_wallet/widgets/document_card.dart';
+import 'package:id_wallet/widgets/photo_image.dart';
 import 'package:id_wallet/widgets/wallet_stack.dart';
 import 'package:image/image.dart' as img;
 
@@ -445,9 +447,12 @@ void main() {
       expect(find.text('删除「身份证」？'), findsNothing);
     });
 
-    testWidgets('全览 peek 48：左滑中间卡，隐藏/删除可见且可点（第 2 条）', (tester) async {
+    testWidgets('全览 peek 48：左滑中间卡，下方卡下移让位、隐藏/删除可点（第 2 条 v1.0.19）',
+        (tester) async {
       DocumentRecord? hidden;
       await pumpStack(tester, onHide: (d) => hidden = d, peekHeight: 48);
+      final beforeTop = topOf(tester, '护照');
+      final swipedTopBefore = topOf(tester, '银行卡');
       await tester.timedDrag(
         find.text('银行卡').first,
         const Offset(-220, 0),
@@ -456,6 +461,10 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('隐藏'), findsOneWidget);
       expect(find.text('删除'), findsOneWidget);
+      // 被滑的卡留在原位（不再提到一堆卡前面），下方卡整体下移让位：
+      // 下移量 = 卡高 − 轮播间距 = 200 − 48 = 152。
+      expect(topOf(tester, '银行卡'), closeTo(swipedTopBefore, 2));
+      expect(topOf(tester, '护照'), closeTo(beforeTop + 152, 5));
       // 按钮必须可点中（不被下一张叠着的卡盖住）。
       expect(find.text('隐藏').hitTestable(), findsOneWidget);
       await tester.tap(find.text('隐藏'));
@@ -463,33 +472,38 @@ void main() {
       expect(hidden?.id, 'b');
     });
 
-    testWidgets('展开态：左滑展开卡与下方折叠卡均不出现操作（第 5 条）', (tester) async {
+    testWidgets('展开态：左滑展开卡出现操作，点隐藏回调 onHide（第 3 条 v1.0.19）',
+        (tester) async {
       DocumentRecord? hidden;
       await pumpStack(tester, onHide: (d) => hidden = d);
       await tester.tap(find.text('身份证').first);
       await tester.pumpAndSettle();
       expect(find.text('复制信息'), findsOneWidget);
+      // 展开卡左滑：隐藏/删除出现（v1.0.18 第 5 条的禁用已删掉）。
       await tester.timedDrag(
         find.text('身份证').first,
         const Offset(-220, 0),
         const Duration(milliseconds: 300),
       );
       await tester.pumpAndSettle();
-      expect(find.text('隐藏'), findsNothing);
-      expect(find.text('删除'), findsNothing);
-      // 下方折叠卡（银行卡）在展开态收到底部，在它上面左滑也不出操作。
+      expect(find.text('隐藏'), findsOneWidget);
+      expect(find.text('删除'), findsOneWidget);
+      expect(find.text('隐藏').hitTestable(), findsOneWidget);
+      await tester.tap(find.text('隐藏'));
+      await tester.pumpAndSettle();
+      expect(hidden?.id, 'a');
+      // 下方折叠卡（银行卡）在展开态左滑也出现操作。
       await tester.timedDrag(
         find.text('银行卡').first,
         const Offset(-220, 0),
         const Duration(milliseconds: 300),
       );
       await tester.pumpAndSettle();
-      expect(find.text('隐藏'), findsNothing);
-      expect(find.text('删除'), findsNothing);
-      expect(hidden, isNull);
+      expect(find.text('隐藏'), findsOneWidget);
+      expect(find.text('删除'), findsOneWidget);
     });
 
-    testWidgets('收起动画进行中：左滑仍不出现操作（第 5 条）', (tester) async {
+    testWidgets('收起动画进行中：左滑仍出现操作（第 3 条 v1.0.19）', (tester) async {
       DocumentRecord? hidden;
       await pumpStack(tester, onHide: (d) => hidden = d);
       await tester.tap(find.text('身份证').first);
@@ -504,13 +518,15 @@ void main() {
         const Duration(milliseconds: 300),
       );
       await tester.pumpAndSettle();
-      expect(find.text('隐藏'), findsNothing);
-      expect(find.text('删除'), findsNothing);
-      expect(hidden, isNull);
+      expect(find.text('隐藏'), findsOneWidget);
+      expect(find.text('删除'), findsOneWidget);
+      await tester.tap(find.text('隐藏'));
+      await tester.pumpAndSettle();
+      expect(hidden?.id, 'a');
       expect(find.text('复制信息'), findsNothing);
     });
 
-    testWidgets('折叠态只显示大字、展开后副标题接在大字后面（第 9 条）',
+    testWidgets('折叠态也显示副标题、展开后仍在同一行（第 4 条 v1.0.19）',
         (tester) async {
       final docsWithNumber = [
         fakeDoc('a', 'id_card'),
@@ -526,9 +542,9 @@ void main() {
       ];
       await tester.pumpWidget(_Harness(docs: docsWithNumber));
       await tester.pumpAndSettle();
-      // 折叠态：只显示大字证件名，副标题（尾号1002）不显示。
-      expect(find.text('尾号1002'), findsNothing);
-      // 点开银行卡：副标题出现在大字后面、同一行。
+      // 折叠态：副标题（尾号1002）也显示，用来分辨不同的卡。
+      expect(find.text('尾号1002'), findsOneWidget);
+      // 点开银行卡：副标题仍在，大字后面、同一行。
       await tester.tap(find.text('银行卡').first);
       await tester.pumpAndSettle();
       expect(find.text('尾号1002'), findsOneWidget);
@@ -538,10 +554,135 @@ void main() {
       final subBottom = tester.getBottomLeft(find.text('尾号1002')).dy;
       expect(subTop, greaterThan(titleTop));
       expect(subBottom, lessThan(titleBottom));
-      // 再收起：副标题又藏起来，折叠态只剩大字。
+      // 再收起：副标题仍显示，折叠态不再只剩大字。
       await tester.tap(find.text('银行卡').first);
       await tester.pumpAndSettle();
-      expect(find.text('尾号1002'), findsNothing);
+      expect(find.text('尾号1002'), findsOneWidget);
+    });
+
+    testWidgets('第 1 条：按压缩放在 RepaintBoundary 之外（卡片光栅可缓存）',
+        (tester) async {
+      await pumpStack(tester);
+      final cardB = find.byWidgetPredicate(
+        (w) => w is WalletCard && w.doc.id == 'b',
+      );
+      expect(cardB, findsOneWidget);
+      // WalletCard 外有一层 RepaintBoundary（卡片内容独立缓存）。
+      final boundary = find.ancestor(
+        of: cardB,
+        matching: find.byType(RepaintBoundary),
+      );
+      expect(boundary, findsWidgets);
+      // 该 RepaintBoundary 在 PressScale 内部：PressScale 的 scale
+      // Transform 在边界之外，按压缩放只变换缓存、不重录卡片。
+      final pressScale = find.ancestor(
+        of: boundary.first,
+        matching: find.byType(PressScale),
+      );
+      expect(pressScale, findsWidgets);
+    });
+
+    testWidgets('第 1 条：展开面板照片按显示尺寸解码（cacheWidth）',
+        (tester) async {
+      final dir = Directory.systemTemp.createTempSync('id_wallet_cachew');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final file = File('${dir.path}/big.png');
+      final image = img.Image(width: 1600, height: 1200);
+      img.fill(image, color: img.ColorRgb8(30, 60, 200));
+      file.writeAsBytesSync(img.encodePng(image));
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: PhotoImage(path: file.path, cacheWidth: 537),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      // cacheWidth 经 ResizeImage 传给解码器：按 537px 解码，不按原图解码。
+      final imageWidget = tester.widget<Image>(find.byType(Image));
+      final resizeImage = imageWidget.image as ResizeImage;
+      expect(resizeImage.width, 537);
+      // 不传 cacheWidth 时保持全分辨率（全屏查看器要缩放）。
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(body: PhotoImage(path: file.path)),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        tester.widget<Image>(find.byType(Image)).image,
+        isA<FileImage>(),
+      );
+    });
+
+    testWidgets('第 5 条：展开态上滑 28px 松手仍展开（拖动幅度收小）',
+        (tester) async {
+      await pumpStack(tester, peekHeight: 56);
+      await tester.tap(find.text('身份证').first);
+      await tester.pumpAndSettle();
+      expect(find.text('复制信息'), findsOneWidget);
+      // 从下方折叠区（面板底边以下，测试里约 y476）起手上滑 28px：
+      // 进度 = (28/56) × 0.5 = 0.25 < 0.5，松手弹回、仍展开。
+      await tester.timedDragFrom(
+        const Offset(200, 550),
+        const Offset(0, -28),
+        const Duration(milliseconds: 300),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('复制信息'), findsOneWidget);
+    });
+
+    testWidgets('第 5 条：展开态上滑 100px 松手折叠并前进到下一张',
+        (tester) async {
+      await pumpStack(tester, peekHeight: 56);
+      await tester.tap(find.text('身份证').first);
+      await tester.pumpAndSettle();
+      expect(find.text('复制信息'), findsOneWidget);
+      expect(topOf(tester, '身份证'), lessThan(topOf(tester, '银行卡')));
+      // 从下方折叠区起手上滑 100px：前约 20px 被手势阈值吃掉，
+      // 累计约 80px，进度 = (80/56) × 0.5 ≈ 0.71 ≥ 0.5，
+      // 松手折叠并前进一格（下一张银行卡到顶部）。
+      await tester.timedDragFrom(
+        const Offset(200, 550),
+        const Offset(0, -100),
+        const Duration(milliseconds: 300),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('复制信息'), findsNothing);
+      // 前进一格：银行卡到顶部，身份证被顶到顶部之上。
+      expect(topOf(tester, '银行卡'), closeTo(19, 3));
+      expect(topOf(tester, '身份证'), lessThan(0));
+    });
+
+    testWidgets('第 6 条：最后一张卡上滑也折叠回全览、停在原地',
+        (tester) async {
+      await pumpStack(tester, peekHeight: 56);
+      // 先把轮播滑到最后一张（-200px 一划到顶，peek 56 下约 3.5 格、
+      // 夹到最后一张），再点开它。
+      await tester.timedDrag(
+        find.text('身份证').first,
+        const Offset(0, -200),
+        const Duration(milliseconds: 300),
+      );
+      await tester.pumpAndSettle();
+      // 轮播已到最后一张：护照在顶部，身份证被顶到顶部之上。
+      expect(topOf(tester, '护照'), closeTo(19, 3));
+      expect(topOf(tester, '身份证'), lessThan(0));
+      await tester.tap(find.text('护照').first);
+      await tester.pumpAndSettle();
+      expect(find.text('复制信息'), findsOneWidget);
+      // 最后一张上滑 100px（同上，阈值吃掉约 20px 后进度约 0.71）：
+      // 折叠回全览，没有下一张可下移、停在原地（顶部仍是护照，不滚动）。
+      await tester.timedDragFrom(
+        const Offset(200, 550),
+        const Offset(0, -100),
+        const Duration(milliseconds: 300),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('复制信息'), findsNothing);
+      // 停在原地：护照仍在顶部（轮播偏移没变），身份证仍在顶部之上。
+      expect(topOf(tester, '护照'), closeTo(19, 3));
+      expect(topOf(tester, '身份证'), lessThan(0));
     });
 
     testWidgets('收起动画：非首张卡从展开位连续滑回轮播位、不跳变（第 3 条）', (tester) async {
@@ -588,13 +729,14 @@ void main() {
 
     testWidgets('卡片位移走 Transform、每张卡有独立重绘边界（第 3 条）', (tester) async {
       await pumpStack(tester);
-      // 每张卡一个 RepaintBoundary（移动时只合成、不重绘整叠）。
+      // 每张卡两个 RepaintBoundary：外层（_positionedCard，移动时只合成）
+      // ＋内层（PressScale 内，v1.0.19 第 1 条，按压缩放只变换缓存）。
       expect(
         find.descendant(
           of: find.byType(WalletStack),
           matching: find.byType(RepaintBoundary),
         ),
-        findsNWidgets(3),
+        findsNWidgets(6),
       );
       // 卡片由 Transform 直接挂在 Stack 下（不是 Positioned top 驱动）。
       expect(

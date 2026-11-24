@@ -88,6 +88,13 @@ const double kAdvanceProgressThreshold = 0.5;
 /// 向上甩得够快时即使拖得不够远也顺势完成。
 const double kAdvanceFlingVelocity = 600;
 
+/// 上滑前进（第 6 条）的拖动幅度系数（第 5 条 v1.0.19）：手指拖动
+/// 距离换算成前进进度的系数——1.0 时拖一个 peekHeight（56px）就走
+/// 满一格，下一张卡要从面板下方 550px 外冲到顶部，视觉上卡堆被拉
+/// 的幅度太大；0.5 时拖 112px 才走满一格，卡堆跟手变慢一半，
+/// 松手判定（进度/速度阈值）与落点（下移一格）都不变。
+const double kAdvanceDragScale = 0.5;
+
 /// 展开进度视为“已收起”的误差（第 3、5 条）：弹簧模拟的终值只在容差
 /// 内接近目标、不会精确等于 0（实测收起后 e≈0.00004），直接用 > 0
 /// 判断会永远认为还展开着——面板一直留在树里、左滑也一直被禁。
@@ -232,6 +239,10 @@ class _WalletStackState extends State<WalletStack>
   /// 上滑前进的目标轮播偏移（展开卡的下一张到顶部）；null = 本次
   /// 不可前进（最后一张卡，或拖动不是从折叠区开始）。
   double? _advanceTarget;
+
+  /// 上滑前进只折叠、不前进（第 6 条 v1.0.19）：已是最后一张卡时
+  /// 上滑也要折叠回全览，只是没有下一张可下移、停在原地不再滚动。
+  bool _advanceCollapseOnly = false;
 
   /// 上滑前进开始时的轮播偏移（松手取消时弹回这里）。
   double _advanceStartOffset = 0;
@@ -409,11 +420,11 @@ class _WalletStackState extends State<WalletStack>
     return widget.peekHeight * (1 + kCarouselSpread * sin(pi * frac));
   }
 
-  /// 某张卡在当前状态下的目标 top（不含位移补偿）。
+  /// 某张卡在当前状态下的目标 top（不含位移补偿与左滑让位）。
   ///
   /// 顶部偏移只加在最终位置上：抓取槽位（_grabSlotTop）与换位计算
   /// 都是相对量，不含偏移，两边一致、不参与偏移。
-  double _computeTop(String id) {
+  double _layoutTop(String id) {
     final index = _displayDocs.indexWhere((d) => d.id == id);
     if (index < 0) return widget.topOffset;
     final s = _offsetController.value;
@@ -461,6 +472,38 @@ class _WalletStackState extends State<WalletStack>
     return widget.topOffset + base;
   }
 
+  /// 左滑露出量（0..1，第 2 条 v1.0.19）：按左滑位移占操作区宽度
+  /// 的比例算；操作区打开时为 1，手指拖动时跟手变化。
+  double get _swipeReveal {
+    if (_swipeDocId == null) return 0;
+    return (-_swipeController.value / kSwipeActionsWidth).clamp(0.0, 1.0);
+  }
+
+  /// 左滑时下方卡片的让位下移量（第 2 条 v1.0.19）：被滑的卡留在原位，
+  /// 它下方的卡整体往下移、让出位置露出这张卡和右侧的操作区——
+  /// 不再像 v1.0.18 那样把被滑卡提到一堆卡片的最前面（用户说突兀）。
+  /// 让出量 = 卡高 − 被滑卡与下一张卡在当前布局下的间距（轮播态是
+  /// peekHeight，展开态折叠卡之间是 edgeHeight，展开卡本身与下一张
+  /// 间距已大于卡高、让出量为 0）；按露出量插值，松手回弹或完成时
+  /// 下方卡片跟随复位。只改位置，不改卡片顺序。
+  double _swipeRevealOffset(String id) {
+    final reveal = _swipeReveal;
+    if (reveal <= 0) return 0;
+    final swipedIndex =
+        _displayDocs.indexWhere((d) => d.id == _swipeDocId);
+    final index = _displayDocs.indexWhere((d) => d.id == id);
+    if (swipedIndex < 0 || index <= swipedIndex) return 0;
+    if (swipedIndex + 1 >= _displayDocs.length) return 0;
+    final swipedTop = _layoutTop(_swipeDocId!);
+    final nextTop = _layoutTop(_displayDocs[swipedIndex + 1].id);
+    final amount =
+        (widget.cardHeight - (nextTop - swipedTop)).clamp(0.0, widget.cardHeight);
+    return reveal * amount;
+  }
+
+  /// 某张卡在当前状态下的目标 top（不含位移补偿，含左滑让位）。
+  double _computeTop(String id) => _layoutTop(id) + _swipeRevealOffset(id);
+
   /// 某张卡的屏上 top（含位移补偿）。
   double _visualTop(String id) =>
       _computeTop(id) + _topOffsetController(id).value;
@@ -473,13 +516,17 @@ class _WalletStackState extends State<WalletStack>
 
   /// 上滑前进的当前进度（0 = 还在展开态，1 = 已完全折叠 + 前进一格）：
   /// 手指上滑的距离按轮播单位（peekHeight）换算，再除以本次行程
-  /// （目标偏移 − 起始偏移，一般为一格）。
+  /// （目标偏移 − 起始偏移，一般为一格），最后乘拖动幅度系数
+  /// （第 5 条 v1.0.19：0.5，拖动时卡堆跟手变慢一半；松手判定与
+  /// 落点不变）。最后一张卡只折叠不前进时，行程就是折叠本身
+  /// （进度只按拖动距离算）。
   double get _advanceProgress {
-    final target = _advanceTarget;
-    if (target == null) return 0;
-    final travel = target - _advanceStartOffset;
+    final travel = _advanceTarget != null
+        ? _advanceTarget! - _advanceStartOffset
+        : (_advanceCollapseOnly ? 1.0 : 0.0);
     if (travel <= 0.01) return 0;
-    return ((-_dragDy / widget.peekHeight) / travel).clamp(0.0, 1.0);
+    return (((-_dragDy / widget.peekHeight) / travel) * kAdvanceDragScale)
+        .clamp(0.0, 1.0);
   }
 
   // ---------- 轮播拖动 / 下滑收起（整叠纵向手势） ----------
@@ -492,17 +539,24 @@ class _WalletStackState extends State<WalletStack>
       _downController.value = 0;
       _dragDy = 0;
       // 第 6 条：记下本次拖动是否从下方折叠区开始，以及前进目标
-      // （展开卡的下一张到顶部；已是最后一张则不可前进）。
+      // （展开卡的下一张到顶部；已是最后一张则只折叠不前进，
+      // 第 6 条 v1.0.19：上滑也要回全览，只是停在原地不再滚动）。
       _upSwipeFromCollapsed =
           details.localPosition.dy >= _collapsedAreaTop;
       final index =
           _displayDocs.indexWhere((d) => d.id == widget.expandedDocId);
-      _advanceTarget =
-          (_upSwipeFromCollapsed &&
-                  index >= 0 &&
-                  index < _displayDocs.length - 1)
-              ? (index + 1).toDouble()
-              : null;
+      if (_upSwipeFromCollapsed &&
+          index >= 0 &&
+          index < _displayDocs.length - 1) {
+        _advanceTarget = (index + 1).toDouble();
+        _advanceCollapseOnly = false;
+      } else if (_upSwipeFromCollapsed && index == _displayDocs.length - 1) {
+        _advanceTarget = null;
+        _advanceCollapseOnly = true;
+      } else {
+        _advanceTarget = null;
+        _advanceCollapseOnly = false;
+      }
       _advanceStartOffset = _offsetController.value;
       _advanceStartExpand = _expandController.value;
       return;
@@ -517,15 +571,20 @@ class _WalletStackState extends State<WalletStack>
     if (_reorderDocId != null) return;
     _dragDy += details.delta.dy;
     if (_expanded) {
-      if (_dragDy <= 0 && _advanceTarget != null) {
+      if (_dragDy <= 0 &&
+          (_advanceTarget != null || _advanceCollapseOnly)) {
         // 第 6 条：上滑前进——拖动实时驱动进度（跟手）：展开进度
         // 从起点向 0 走、轮播偏移从起点向目标走，两者都按手指位置
         // 直接给控制器赋值，AnimatedBuilder 每帧重建，60fps 不跳变。
+        // 最后一张卡只折叠不前进（第 6 条 v1.0.19）：只驱动展开进度，
+        // 轮播偏移不动、收起后停在全览原地。
         final p = _advanceProgress;
         _expandController.value = _advanceStartExpand * (1 - p);
-        _offsetController.value =
-            _advanceStartOffset +
-            p * (_advanceTarget! - _advanceStartOffset);
+        if (_advanceTarget != null) {
+          _offsetController.value =
+              _advanceStartOffset +
+              p * (_advanceTarget! - _advanceStartOffset);
+        }
         _downController.value = 0;
         return;
       }
@@ -558,7 +617,9 @@ class _WalletStackState extends State<WalletStack>
       // 拖过一半（进度 ≥ 0.5）或向上甩得够快 → 顺势完成：展开进度与
       // 轮播偏移从当前跟手位置弹簧到终点、同时收起，不跳变；
       // 没过判定 → 两者一起弹簧回展开态起点。
-      if (target != null && _dragDy < 0) {
+      // 最后一张卡只折叠不前进（第 6 条 v1.0.19）：只判定展开进度，
+      // 轮播偏移不动、收起后停在全览原地。
+      if ((target != null || _advanceCollapseOnly) && _dragDy < 0) {
         final p = _advanceProgress;
         final velocity = details.velocity.pixelsPerSecond.dy;
         if (p >= kAdvanceProgressThreshold ||
@@ -570,15 +631,17 @@ class _WalletStackState extends State<WalletStack>
             response: 0.35,
             instant: reduceMotion(context),
           );
-          final velocityUnits =
-              -details.velocity.pixelsPerSecond.dy / widget.peekHeight;
-          _offsetController.springTo(
-            target,
-            dampingRatio: 0.8,
-            response: 0.35,
-            velocity: velocityUnits,
-            instant: reduceMotion(context),
-          );
+          if (target != null) {
+            final velocityUnits =
+                -details.velocity.pixelsPerSecond.dy / widget.peekHeight;
+            _offsetController.springTo(
+              target,
+              dampingRatio: 0.8,
+              response: 0.35,
+              velocity: velocityUnits,
+              instant: reduceMotion(context),
+            );
+          }
           widget.onCollapse();
         } else {
           _expandController.springTo(
@@ -587,14 +650,17 @@ class _WalletStackState extends State<WalletStack>
             response: 0.35,
             instant: reduceMotion(context),
           );
-          _offsetController.springTo(
-            _advanceStartOffset,
-            dampingRatio: 0.8,
-            response: 0.35,
-            instant: reduceMotion(context),
-          );
+          if (target != null) {
+            _offsetController.springTo(
+              _advanceStartOffset,
+              dampingRatio: 0.8,
+              response: 0.35,
+              instant: reduceMotion(context),
+            );
+          }
         }
         _advanceTarget = null;
+        _advanceCollapseOnly = false;
         return;
       }
       final dy = _downController.value;
@@ -646,21 +712,26 @@ class _WalletStackState extends State<WalletStack>
   void _onVerticalDragCancel() {
     _carouselDragging = false;
     if (_expanded) {
-      // 第 6 条：上滑前进被打断时弹回展开态。
-      if (_advanceTarget != null && _dragDy < 0) {
+      // 第 6 条：上滑前进被打断时弹回展开态（最后一张卡只折叠时
+      // 也一样：轮播偏移没动过，只弹回展开进度）。
+      if ((_advanceTarget != null || _advanceCollapseOnly) &&
+          _dragDy < 0) {
         _expandController.springTo(
           1,
           dampingRatio: 1.0,
           response: 0.35,
           instant: reduceMotion(context),
         );
-        _offsetController.springTo(
-          _advanceStartOffset,
-          dampingRatio: 0.8,
-          response: 0.35,
-          instant: reduceMotion(context),
-        );
+        if (_advanceTarget != null) {
+          _offsetController.springTo(
+            _advanceStartOffset,
+            dampingRatio: 0.8,
+            response: 0.35,
+            instant: reduceMotion(context),
+          );
+        }
         _advanceTarget = null;
+        _advanceCollapseOnly = false;
       }
       _downController.springTo(
         0,
@@ -696,9 +767,11 @@ class _WalletStackState extends State<WalletStack>
   }
 
   void _onHorizontalDragStart(DragStartDetails details, DocumentRecord doc) {
-    // 第 5 条：视觉展开态都禁左滑——不只看父组件的 expandedDocId，
-    // 收起动画进行中它已是 null、卡片视觉上仍展开，左滑会趁虚而入。
-    if (_visuallyExpanded || _reorderDocId != null) return;
+    // 第 3 条 v1.0.19：展开态也不禁左滑——点开卡片后左滑隐藏/删除
+    // 必须仍有效（v1.0.18 第 5 条的禁用已删掉）。横向与纵向手势
+    // 的冲突交给手势竞技场：横向拖动归左滑、纵向归展开/收起，
+    // 不再一禁了之。长按拖动排序进行中仍不开始左滑。
+    if (_reorderDocId != null) return;
     // 在别的卡上开始左滑：已打开的操作区直接收起（不弹动画）。
     if (_swipeDocId != null && _swipeDocId != doc.id) {
       _swipeDocId = null;
@@ -997,18 +1070,11 @@ class _WalletStackState extends State<WalletStack>
                 drawOrder.add(dragged);
               }
             }
-            // 第 2 条：左滑的卡（拖动中或操作区打开时）置顶——它的操作区
-            // （隐藏/删除按钮）才不会被下一张叠着的卡盖住；卡片在卡堆里
-            // 的顺序本身不变，只是绘制层级临时提到最上。
-            if (_swipeDocId != null) {
-              final swiped = drawOrder
-                  .where((d) => d.id == _swipeDocId)
-                  .firstOrNull;
-              if (swiped != null) {
-                drawOrder.remove(swiped);
-                drawOrder.add(swiped);
-              }
-            }
+            // 第 2 条 v1.0.19：左滑的卡不再置顶——被滑卡留在原位、
+            // 下方卡片往下让位（见 _swipeRevealOffset），操作区随
+            // 着让位自然露出来；v1.0.18 把被滑卡提到最前面的做法
+            // 用户说突兀，已删掉。绘制顺序只按 top 升序，
+            // 被滑卡仍被下一张卡按重叠关系正常遮挡。
             final e = _expandController.value;
             final static = staticChild as _WalletStackStatic;
             // 内层 Stack 不裁剪（Clip.none）：卡片上滑时可以越过堆叠顶边、
@@ -1105,14 +1171,26 @@ class _WalletStackState extends State<WalletStack>
       onLongPressEnd: (d) => _onLongPressEnd(d, doc),
       onLongPressCancel: () => _onLongPressCancel(doc),
       child: PressScale(
-        child: WalletCard(
-          doc: doc,
-          typeName: widget.typeName(doc.typeId),
-          typeIcon: widget.typeIcon(doc.typeId),
-          // 第 9 条：折叠露出态只显示大字证件名，副标题在展开后才显示。
-          showSubtitle: doc.id == widget.expandedDocId,
-          heroTag: 'card-${doc.id}',
-          onTap: () => _onCardTap(doc),
+        // 第 1 条 v1.0.19（根因）：按压缩放的 Transform 必须在
+        // RepaintBoundary 之外。PressScale 的 scale 动画在手指按下
+        // 后跑约 600ms（按下 0.18s + 松手回弹 0.35s），正好盖住整个
+        // 展开/收起弹簧；原来 scale 藏在卡片 RepaintBoundary 内部，
+        // 每帧 scale 一变就把整张卡（含两层渐变）的缓存光栅作废、重录
+        // 重光栅——探针逐帧比对 PictureLayer id 证实：被点的那张卡
+        // 每帧都在换新 picture，别的卡全程缓存。把它包进 PressScale
+        // 内部的 RepaintBoundary 后，scale 只变换已缓存的光栅、
+        // 不再重录；按压手感（0.97 缩放）完全保留。
+        child: RepaintBoundary(
+          child: WalletCard(
+            doc: doc,
+            typeName: widget.typeName(doc.typeId),
+            typeIcon: widget.typeIcon(doc.typeId),
+            // 第 4 条 v1.0.19：折叠露出态也显示副标题（用来分辨不同的卡），
+            // 不再按展开态开关。
+            showSubtitle: true,
+            heroTag: 'card-${doc.id}',
+            onTap: () => _onCardTap(doc),
+          ),
         ),
       ),
     );
@@ -1301,7 +1379,10 @@ class _ExpandedInfoState extends State<_ExpandedInfo> {
   }
 
   /// 条带里的一张照片（第 2 条：每页两张的其中一张；点进全屏放大预览）。
+  /// 按显示宽度解码（第 1 条 v1.0.19）：条带宽 × 屏幕像素比取整。
   Widget _photoItem(DocumentPhoto photo, int index, double width) {
+    final cacheWidth =
+        (width * MediaQuery.of(context).devicePixelRatio).ceil();
     return SizedBox(
       width: width,
       child: GestureDetector(
@@ -1312,7 +1393,11 @@ class _ExpandedInfoState extends State<_ExpandedInfo> {
             child: Stack(
               fit: StackFit.expand,
               children: [
-                PhotoImage(path: photo.path, fit: BoxFit.cover),
+                PhotoImage(
+                  path: photo.path,
+                  fit: BoxFit.cover,
+                  cacheWidth: cacheWidth,
+                ),
                 Positioned(
                   left: 0,
                   right: 0,
@@ -1480,6 +1565,9 @@ class _ExpandedInfoState extends State<_ExpandedInfo> {
         ? null
         : ocrRows.where((r) => r.key == nameKey).firstOrNull;
     final restRows = ocrRows.where((r) => r.key != nameKey).toList();
+    // 面板内容（静态子树）：字段列表 + 照片条带 + 操作按钮，
+    // 只在外层 build / 照片加载时建一次；动画帧里由 AnimatedBuilder
+    // 复用（第 3 条 v1.0.18 的 child 复用规则）。
     return GlassContainer(
       borderRadius: 20,
       blurSigma: 16,

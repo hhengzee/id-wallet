@@ -11,10 +11,17 @@ class PhotoImage extends StatelessWidget {
     super.key,
     required this.path,
     this.fit = BoxFit.cover,
+    this.cacheWidth,
   });
 
   final String path;
   final BoxFit fit;
+
+  /// 按显示宽度解码（第 1 条 v1.0.19，flutter-performance 规则 6）：
+  /// 大图按显示槽位解码，不把原图全分辨率解进小条带（条带里一张
+  /// 照片只显示约 170pt 宽，1600px 原图全解是浪费）；全屏查看器
+  /// 不传（要支持双指放大看细节）。
+  final int? cacheWidth;
 
   @override
   Widget build(BuildContext context) {
@@ -44,6 +51,6 @@ class PhotoImage extends StatelessWidget {
         ),
       );
     }
-    return Image.file(file, fit: fit);
+    return Image.file(file, fit: fit, cacheWidth: cacheWidth);
   }
 }

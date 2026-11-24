@@ -34,8 +34,9 @@ IconData iconForType(String iconKey) {
 /// - 其他证件显示有效期（起止都有时 “2020.09-2023.06”，只有截止时 “2028-09-08”）；
 /// - 号码和日期都没有时返回 null（不占位置）。
 ///
-/// 副标题只在展开态显示（第 9 条 v1.0.18）：由调用方按展开态传
-/// [WalletCard.showSubtitle]，折叠露出态只显示大字证件名。
+/// 副标题只在展开态显示（第 9 条 v1.0.18）→ 第 4 条 v1.0.19 改为全览
+/// 和展开都显示：用户靠它分辨不同的卡，折叠露出态不再只显示大字。
+/// 由调用方传 [WalletCard.showSubtitle]，首页现在恒传 true。
 String? cardSubtitleFor(DocumentRecord doc) {
   final number = doc.number.trim();
   final start = validityStartOf(
@@ -71,8 +72,8 @@ String _yearMonth(DateTime d) =>
 ///
 /// 正面排版（参考随身卡夹）：左上角大字类型名加粗、紧跟其后的小字副标题
 /// 在同一行（第 9 条 v1.0.18：基线对齐，副标题过长时截断，不挤占右上角
-/// 图标；折叠露出态只显示大字证件名，副标题在展开后才显示），右上角只留
-/// 小图标；所有卡片一样大。
+/// 图标；第 4 条 v1.0.19：折叠露出态也显示副标题，用来分辨不同的卡），
+/// 右上角只留小图标；所有卡片一样大。
 class WalletCard extends StatelessWidget {
   const WalletCard({
     super.key,
@@ -92,8 +93,9 @@ class WalletCard extends StatelessWidget {
   /// true 显示完整号码，false 打码显示。
   final bool showNumber;
 
-  /// true 显示副标题（详情页、展开态），false 只显示大字证件名
-  /// （首页折叠露出态，第 9 条）。
+  /// true 显示副标题（详情页、展开态、首页全览都显示，
+  /// 第 4 条 v1.0.19：折叠态也显示，用来分辨不同的卡），
+  /// false 只显示大字证件名。
   final bool showSubtitle;
   final VoidCallback? onTap;
   final String? heroTag;
