@@ -25,9 +25,11 @@ IconData iconForType(String iconKey) {
   }
 }
 
-/// 卡片副标题（参考随身卡夹排版）：银行卡显示“尾号XXXX”；
-/// 其他证件显示有效期（起止都有时 “2020.09-2023.06”，只有截止时 “2028-09-08”）；
-/// 号码和日期都没有时返回 null（不占位置）。
+/// 卡片副标题（参考随身卡夹排版）：
+/// - 银行卡：识别到银行名时显示银行名（第 3 条修订：证件名称字段已去掉，
+///   银行名只作副标题展示）；没有银行名时显示“尾号XXXX”兜底；
+/// - 其他证件显示有效期（起止都有时 “2020.09-2023.06”，只有截止时 “2028-09-08”）；
+/// - 号码和日期都没有时返回 null（不占位置）。
 String? cardSubtitleFor(DocumentRecord doc) {
   final number = doc.number.trim();
   final start = validityStartOf(
@@ -35,8 +37,13 @@ String? cardSubtitleFor(DocumentRecord doc) {
     periodText: doc.fields['valid_period'],
   );
   final end = doc.expiryDate;
-  if (doc.typeId == 'bank_card' && number.length >= 4) {
-    return '尾号${number.substring(number.length - 4)}';
+  if (doc.typeId == 'bank_card') {
+    final bankName = (doc.fields['bank_name'] ?? '').trim();
+    if (bankName.isNotEmpty) return bankName;
+    if (number.length >= 4) {
+      return '尾号${number.substring(number.length - 4)}';
+    }
+    return null;
   }
   if (start != null && end != null) {
     return formatDateText('${_yearMonth(start)}-${_yearMonth(end)}');
@@ -54,15 +61,15 @@ String _yearMonth(DateTime d) =>
 
 /// 钱包风格的证件卡片：圆角、渐变配色、柔和阴影，样式参考 Apple Wallet。
 ///
-/// 正面排版（参考随身卡夹）：左上角证件名加粗、下一行小字副标题
-/// （尾号/有效期），右上角证件类型小字 + 小图标；所有卡片一样大。
+/// 正面排版（参考随身卡夹）：左上角类型名加粗（第 3 条修订：证件名称字段
+/// 已去掉，卡片标题恒为类型名）、下一行小字副标题（银行名/尾号/有效期），
+/// 右上角只留小图标；所有卡片一样大。
 class WalletCard extends StatelessWidget {
   const WalletCard({
     super.key,
     required this.doc,
     required this.typeName,
     required this.typeIcon,
-    this.title,
     this.showNumber = false,
     this.onTap,
     this.heroTag,
@@ -71,9 +78,6 @@ class WalletCard extends StatelessWidget {
   final DocumentRecord doc;
   final String typeName;
   final String typeIcon;
-
-  /// 卡片左上角证件名；不传时显示证件类型名。
-  final String? title;
 
   /// true 显示完整号码，false 打码显示。
   final bool showNumber;
@@ -138,7 +142,7 @@ class WalletCard extends StatelessWidget {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            title ?? typeName,
+                            typeName,
                             style: const TextStyle(
                               color: Colors.white,
                               fontSize: 20,
@@ -167,15 +171,6 @@ class WalletCard extends StatelessWidget {
                     Column(
                       crossAxisAlignment: CrossAxisAlignment.end,
                       children: [
-                        Text(
-                          typeName,
-                          style: TextStyle(
-                            color: Colors.white.withValues(alpha: 0.9),
-                            fontSize: 14,
-                            fontWeight: FontWeight.w500,
-                          ),
-                        ),
-                        const SizedBox(height: 6),
                         Icon(
                           iconForType(typeIcon),
                           color: Colors.white.withValues(alpha: 0.9),

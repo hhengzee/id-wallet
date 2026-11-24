@@ -96,8 +96,9 @@ void main() {
   testWidgets('默认显示全部成员的卡片', (tester) async {
     await pumpHome(tester);
 
-    expect(find.text('我的身份证'), findsOneWidget);
-    expect(find.text('宝宝的银行卡'), findsOneWidget);
+    // 卡片标题恒为类型名（第 3 条修订），不再显示证件名称。
+    expect(find.text('身份证'), findsOneWidget);
+    expect(find.text('银行卡'), findsOneWidget);
   });
 
   testWidgets('成员弹层选“宝宝”后只显示他的卡', (tester) async {
@@ -110,8 +111,8 @@ void main() {
     await tester.tap(find.widgetWithText(ListTile, '宝宝'));
     await tester.pumpAndSettle();
 
-    expect(find.text('宝宝的银行卡'), findsOneWidget);
-    expect(find.text('我的身份证'), findsNothing);
+    expect(find.text('银行卡'), findsOneWidget);
+    expect(find.text('身份证'), findsNothing);
   });
 
   testWidgets('顶部三个按钮各自独立悬浮：左成员、右设置、挨着设置的全部', (tester) async {
@@ -190,7 +191,7 @@ void main() {
     );
 
     // 上滑途中（手指不松）：第一张卡顶滑进按钮区（< 64）。
-    final center = tester.getCenter(find.text('我的身份证').first);
+    final center = tester.getCenter(find.text('身份证').first);
     final gesture = await tester.startGesture(center);
     for (var i = 0; i < 5; i++) {
       await gesture.moveBy(const Offset(0, -20));
@@ -212,7 +213,9 @@ void main() {
     await tester.tap(find.widgetWithText(ListTile, '身份证'));
     await tester.pumpAndSettle();
 
-    expect(find.text('我的身份证'), findsOneWidget);
-    expect(find.text('宝宝的银行卡'), findsNothing);
+    // 选了“身份证”后：类型胶囊与卡片标题各显示一次“身份证”，
+    // 银行卡的卡不再出现。
+    expect(find.text('身份证'), findsNWidgets(2));
+    expect(find.text('银行卡'), findsNothing);
   });
 }

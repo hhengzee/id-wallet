@@ -1,6 +1,8 @@
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter/services.dart';
+import 'package:image/image.dart' as img;
 import 'package:image_picker/image_picker.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
@@ -241,6 +243,32 @@ class PhotoService {
   Future<DocumentPhoto?> pickFromGallery(
       String documentId, String label) async {
     return pickFromGalleryToSandbox(documentId, label);
+  }
+
+  /// 把 [path] 处的图片按 [rect]（显示坐标下的像素矩形）裁剪后写回原文件，
+  /// 返回裁剪后的尺寸。纯 Dart 实现（`image` 包，无原生代码），全离线。
+  /// 解码前先 [img.bakeOrientation]：Flutter 显示图片时会按 EXIF 方向
+  /// 呈现，裁剪框的坐标是显示坐标；先把像素烘焙到与显示一致的方向，
+  /// 裁剪才不会错位。裁剪后的文件不再带方向 EXIF（像素已是正向）。
+  /// rect 超出图片范围时夹到图片内；解码失败时抛 [PhotoAddFailure]。
+  Future<({int width, int height})> cropImageFile(
+    String path,
+    math.Rectangle<int> rect,
+  ) async {
+    final bytes = await File(path).readAsBytes();
+    final decoded = img.decodeImage(bytes);
+    if (decoded == null) {
+      throw const PhotoAddFailure(
+          PhotoAddFailureKind.unknown, '这张照片无法读取，请换一张照片试试。');
+    }
+    final oriented = img.bakeOrientation(decoded);
+    final x = rect.left.clamp(0, oriented.width - 1).toInt();
+    final y = rect.top.clamp(0, oriented.height - 1).toInt();
+    final w = rect.width.clamp(1, oriented.width - x).toInt();
+    final h = rect.height.clamp(1, oriented.height - y).toInt();
+    final cropped = img.copyCrop(oriented, x: x, y: y, width: w, height: h);
+    await File(path).writeAsBytes(img.encodeJpg(cropped, quality: 90));
+    return (width: cropped.width, height: cropped.height);
   }
 
   /// 删除沙盒中的照片文件（忽略不存在的情况）。

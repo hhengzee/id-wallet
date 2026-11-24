@@ -103,12 +103,19 @@ class _IdWalletAppState extends State<IdWalletApp> {
           ? const Scaffold(
               body: Center(child: CircularProgressIndicator()),
             )
-          : (!_locked && !_needsSetup)
-              ? const HomeScreen()
-              : LockScreen(
-                  isSetup: _needsSetup,
-                  onUnlocked: _unlock,
-                ),
+          : Stack(
+              children: [
+                // 首页常驻在锁屏之下：锁屏是半透明覆盖层，透出后面
+                // 首页卡片堆叠的模糊轮廓（毛玻璃透视），而不是整页替换；
+                // 解锁后锁屏移走，首页已在原地、无需重建。
+                const HomeScreen(),
+                if (_locked || _needsSetup)
+                  LockScreen(
+                    isSetup: _needsSetup,
+                    onUnlocked: _unlock,
+                  ),
+              ],
+            ),
     );
   }
 }

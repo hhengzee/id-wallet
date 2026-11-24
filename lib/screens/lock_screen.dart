@@ -251,8 +251,13 @@ class _LockScreenState extends State<LockScreen> with WidgetsBindingObserver {
     final theme = Theme.of(context);
     if (_checkingBio) {
       return const Scaffold(
-        body: GlassBackground(
-          child: Center(child: CircularProgressIndicator()),
+        backgroundColor: Colors.transparent,
+        body: Stack(
+          fit: StackFit.expand,
+          children: [
+            _LockBackdrop(),
+            Center(child: CircularProgressIndicator()),
+          ],
         ),
       );
     }
@@ -261,32 +266,39 @@ class _LockScreenState extends State<LockScreen> with WidgetsBindingObserver {
     return _buildPinUnlock(context, theme);
   }
 
-  /// 锁屏内容统一包在居中的玻璃面板里：
+  /// 锁屏内容统一包在居中的玻璃面板里（面板本身仍是磨砂玻璃），
+  /// 页面背景是下方首页的真实模糊透视（见 [_LockBackdrop]），
+  /// 不再用不透明的 [GlassBackground] 盖住首页：
   /// - 显式 Center + CrossAxisAlignment.center + 各文本 textAlign.center，
   ///   居中不依赖 Column 的默认对齐；
   /// - 面板宽度不超过 420，避免大屏上内容拉得过宽。
   Widget _lockPanel(BuildContext context, List<Widget> children) {
     return Scaffold(
-      body: GlassBackground(
-        child: SafeArea(
-          child: Center(
-            child: SingleChildScrollView(
-              padding:
-                  const EdgeInsets.symmetric(horizontal: 32, vertical: 24),
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 420),
-                child: GlassContainer(
-                  padding: const EdgeInsets.fromLTRB(24, 32, 24, 28),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.center,
-                    children: children,
+      backgroundColor: Colors.transparent,
+      body: Stack(
+        fit: StackFit.expand,
+        children: [
+          const _LockBackdrop(),
+          SafeArea(
+            child: Center(
+              child: SingleChildScrollView(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 32, vertical: 24),
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 420),
+                  child: GlassContainer(
+                    padding: const EdgeInsets.fromLTRB(24, 32, 24, 28),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.center,
+                      children: children,
+                    ),
                   ),
                 ),
               ),
             ),
           ),
-        ),
+        ],
       ),
     );
   }
@@ -334,16 +346,19 @@ class _LockScreenState extends State<LockScreen> with WidgetsBindingObserver {
     );
   }
 
-  /// 面容识别页（简洁）：模糊的卡片堆叠背景、锁 + 应用名 + 一句说明、
-  /// 下方验证状态。顶部不放装饰（黑色圆角方块已按用户要求去掉）；
+  /// 面容识别页（简洁）：背景是下方首页的真实模糊透视
+  /// （[_LockBackdrop] 强模糊 + 蒙白，透出首页卡片堆叠的轮廓、
+  /// 看不清号码与文字）、锁 + 应用名 + 一句说明、下方验证状态。
+  /// 顶部不放装饰（黑色圆角方块已按用户要求去掉）；
   /// 常驻按钮一个不要；失败后才出现“再试一次”，
   /// 多次失败自动切 PIN（逻辑不变）。
   Widget _buildBiometric(BuildContext context, ThemeData theme) {
     return Scaffold(
+      backgroundColor: Colors.transparent,
       body: Stack(
         fit: StackFit.expand,
         children: [
-          const _LockBlurredBackdrop(),
+          const _LockBackdrop(),
           SafeArea(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.center,
@@ -590,77 +605,25 @@ class _FaceIdGlyphPainter extends CustomPainter {
       old.color != color || old.strokeWidth != strokeWidth;
 }
 
-/// 锁屏背景：模拟首页卡片堆叠的高斯模糊——几张错开的彩色卡片色块
-/// 叠在浅色底上，再整体强模糊 + 蒙白（参考随身卡夹锁屏的毛玻璃背景）。
-class _LockBlurredBackdrop extends StatelessWidget {
-  const _LockBlurredBackdrop();
-
-  Widget _card({
-    required Color top,
-    required Color bottom,
-    required double topOffset,
-    required double left,
-    required double right,
-  }) {
-    return Positioned(
-      top: topOffset,
-      left: left,
-      right: right,
-      height: 200,
-      child: Container(
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(20),
-          gradient: LinearGradient(
-            begin: Alignment.topLeft,
-            end: Alignment.bottomRight,
-            colors: [top, bottom],
-          ),
-        ),
-      ),
-    );
-  }
+/// 锁屏透视背景：对下方已绘制内容（锁屏之下的首页）做强高斯模糊 +
+/// 蒙白，透出首页卡片堆叠的轮廓、但看不清号码与文字。
+///
+/// 必须是透明覆盖层的一部分：只含 [BackdropFilter] + 半透明蒙层，
+/// 自身不画任何不透明底色、也不画假卡片色块——以前的
+/// `_LockBlurredBackdrop` 画的是静态彩色卡片色块，首页根本不在下层，
+/// 所以看着不像“透视到首页”，已删掉。
+/// 模糊只对下方内容生效：单独测锁屏时下方是空白，看到的是蒙白；
+/// 只有首页挂在下层时（见 main.dart 的 Stack）才能透出卡片轮廓。
+class _LockBackdrop extends StatelessWidget {
+  const _LockBackdrop();
 
   @override
   Widget build(BuildContext context) {
-    return Stack(
-      fit: StackFit.expand,
-      children: [
-        Container(color: const Color(0xFFE9EDF2)),
-        _card(
-          top: const Color(0xFF2563EB),
-          bottom: const Color(0xFF1E3A8A),
-          topOffset: 96,
-          left: 20,
-          right: 20,
-        ),
-        _card(
-          top: const Color(0xFF7C3AED),
-          bottom: const Color(0xFF4C1D95),
-          topOffset: 280,
-          left: 44,
-          right: 8,
-        ),
-        _card(
-          top: const Color(0xFF0D9488),
-          bottom: const Color(0xFF134E4A),
-          topOffset: 464,
-          left: 8,
-          right: 44,
-        ),
-        _card(
-          top: const Color(0xFF1F2937),
-          bottom: const Color(0xFF111827),
-          topOffset: 648,
-          left: 20,
-          right: 20,
-        ),
-        BackdropFilter(
-          filter: ImageFilter.blur(sigmaX: 28, sigmaY: 28),
-          child: Container(
-            color: Colors.white.withValues(alpha: 0.28),
-          ),
-        ),
-      ],
+    return BackdropFilter(
+      filter: ImageFilter.blur(sigmaX: 28, sigmaY: 28),
+      child: Container(
+        color: Colors.white.withValues(alpha: 0.28),
+      ),
     );
   }
 }

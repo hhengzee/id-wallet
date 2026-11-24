@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -19,6 +20,8 @@ import '../services/photo_service.dart';
 import '../utils/format.dart';
 import '../widgets/apple_design.dart';
 import '../widgets/glass.dart';
+import 'photo_crop_screen.dart';
+import 'photo_viewer.dart';
 
 /// 添加 / 编辑证件。照片在保存时才入库；取消时删除已暂存的新照片文件。
 /// 拍照或选图后自动做本机 OCR 识别，结构化字段预填到表单中。
@@ -38,10 +41,8 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
   final _formKey = GlobalKey<FormState>();
   final _uuid = const Uuid();
 
-  final _labelController = TextEditingController();
   final _numberController = TextEditingController();
   final _notesController = TextEditingController();
-  final _labelFocus = FocusNode();
   final _numberFocus = FocusNode();
   final _notesFocus = FocusNode();
 
@@ -76,6 +77,10 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
   /// 结构化字段的输入框与焦点。
   final Map<String, TextEditingController> _fieldControllers = {};
   final Map<String, FocusNode> _fieldFocusNodes = {};
+
+  /// 用户手动改过的结构化字段键：裁剪后重认时，这些字段以置信度 1.0
+  /// 参与合并，不会被新识别结果覆盖（第 4 条）；其余识别字段用新结果刷新。
+  final Set<String> _manuallyEditedKeys = {};
 
   /// 各结构化字段的校验问题（键 -> 错误说明），保存时重算。
   Map<String, String?> _fieldIssues = {};
@@ -112,7 +117,6 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
     List<DocumentPhoto> photos = [];
     if (doc != null) {
       photos = await _repo.getPhotos(doc.id);
-      _labelController.text = doc.label;
       _numberController.text = doc.number;
       _notesController.text = doc.notes;
       _issueDate = doc.issueDate;
@@ -140,10 +144,8 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
 
   @override
   void dispose() {
-    _labelController.dispose();
     _numberController.dispose();
     _notesController.dispose();
-    _labelFocus.dispose();
     _numberFocus.dispose();
     _notesFocus.dispose();
     for (final c in _fieldControllers.values) {
@@ -177,9 +179,10 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
 
   /// 结构化字段（去掉核心输入框已覆盖的，以及与核心号码重复的号码类字段，
   /// 如通用“号码”与“证件号码”输入框值相同就不重复展示）。
+  /// 顺序：主姓名字段最前（第 7 条补充：姓名、号码在前），其余按 schema 顺序。
   List<FieldDef> get _structuredFields {
     final numberNorm = normalizeFieldValue(_numberController.text);
-    return _schema.where((d) {
+    final list = _schema.where((d) {
       if (_coveredKeys.contains(d.key)) return false;
       if (numberNorm.isNotEmpty && numberFieldKeys.contains(d.key)) {
         final current = _fieldControllers[d.key]?.text ??
@@ -189,6 +192,14 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
       }
       return true;
     }).toList();
+    final nameKey = primaryNameFieldByType[_typeId ?? ''];
+    if (nameKey == null) return list;
+    return [
+      for (final d in list)
+        if (d.key == nameKey) d,
+      for (final d in list)
+        if (d.key != nameKey) d,
+    ];
   }
 
   /// 按当前类型重建结构化字段输入框（保留已有的值）。
@@ -245,6 +256,10 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
         _photos = [..._photos, photo];
         _stagedPhotoIds.add(photo.id);
       });
+      // 上传时裁剪（第 4 条）：选图后、识别前可裁剪；取消即跳过，
+      // 直接用原图识别。
+      await _cropPhotoFile(photo, willReRecognize: false);
+      if (!mounted) return;
       await _recognizePhoto(photo);
       return;
     }
@@ -264,6 +279,11 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
         _stagedPhotoIds.add(photo.id);
       }
     });
+    // 上传时裁剪（第 4 条）：逐张可裁剪，每张取消即跳过该张。
+    for (final photo in added) {
+      await _cropPhotoFile(photo, willReRecognize: false);
+      if (!mounted) return;
+    }
     await _recognizePhotos(added);
   }
 
@@ -288,7 +308,7 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
           );
         }
       }
-      _applyParsed(result.parsed);
+      await _applyParsed(result.parsed);
       return;
     }
     final typeKey = _typeId;
@@ -299,7 +319,7 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
       photoPaths: paths,
     );
     if (parsed == null || !mounted) return;
-    _applyParsed(parsed);
+    await _applyParsed(parsed);
   }
 
   /// 对一张照片做 OCR 识别并合并到表单。
@@ -323,7 +343,7 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
           );
         }
       }
-      _applyParsed(result.parsed);
+      await _applyParsed(result.parsed);
       return;
     }
     final typeKey = _typeId;
@@ -334,11 +354,14 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
       photoPath: photo.path,
     );
     if (parsed == null || !mounted) return;
-    _applyParsed(parsed);
+    await _applyParsed(parsed);
   }
 
   /// 把解析结果合并进当前表单（正反面多次识别时按置信度取优）。
-  void _applyParsed(ParsedDocument parsed) {
+  /// - 用户手动改过的字段以置信度 1.0 参与合并，不会被新识别结果覆盖
+  ///   （第 4 条：裁剪后重认时保留手动修改；号码/日期/备注本来就只填空）。
+  /// - 证件名称（label）已去掉，不再从识别结果里填（第 3 条修订）。
+  Future<void> _applyParsed(ParsedDocument parsed) async {
     // 当前已填字段转成解析结果，与新结果合并。
     final current = ParsedDocument(
       typeKey: parsed.typeKey,
@@ -347,19 +370,20 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
                 key: e.key,
                 label: _labelFor(e.key),
                 value: e.value,
-                confidence: _fieldConfidence[e.key] ?? 1.0,
+                confidence: _manuallyEditedKeys.contains(e.key)
+                    ? 1.0
+                    : (_fieldConfidence[e.key] ?? 1.0),
               ))
           .toList(),
       rawText: _ocrRawText ?? '',
       segments: const [],
     );
     final merged = mergeParsed(current, parsed);
-    // 用草稿记录把解析字段映射到核心字段（号码/签发日期/有效期至/
-    // 显示名字：名称为空时识别到的姓名直接作为默认证件名称）。
+    // 用草稿记录把解析字段映射到核心字段（号码/签发日期/有效期至）。
     final draft = DocumentRecord(
       id: widget.doc?.id ?? 'draft',
       typeId: parsed.typeKey,
-      label: _labelController.text,
+      label: widget.doc?.label ?? '',
       number: _numberController.text.trim(),
       issueDate: _issueDate,
       expiryDate: _expiryDate,
@@ -373,16 +397,33 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
       updatedAt: DateTime.now(),
     );
     final applied = applyParsedToRecord(draft, merged);
+    if (!mounted) return;
     setState(() {
       _fields = Map<String, String>.from(applied.fields);
       _fieldConfidence = Map<String, double>.from(applied.fieldConfidence);
-      _labelController.text = applied.label;
       _numberController.text = applied.number;
       _issueDate = applied.issueDate;
       _expiryDate = applied.expiryDate;
       _ocrRawText = applied.ocrText;
     });
     _rebuildFieldControllers();
+    // 第 6 条：银行卡持卡人姓名为空时，默认填主用户的真实姓名；
+    // 取不到真实姓名时留空，绝不填“我”。
+    if (parsed.typeKey == 'bank_card') {
+      final holder = (_fields['holder_name'] ?? '').trim();
+      if (holder.isEmpty) {
+        final realName = await _repo.primaryMemberRealName();
+        if (realName != null && mounted) {
+          setState(() {
+            _fields['holder_name'] = realName;
+            // 只是默认值（推测）：置信度给 0.5，之后真正识别到持卡人
+            // 姓名时能覆盖它；用户手动改过后按 1.0 保护，不再被覆盖。
+            _fieldConfidence['holder_name'] = 0.5;
+          });
+          _rebuildFieldControllers();
+        }
+      }
+    }
     // 识别后重新校验一次，让有问题的字段立刻标橙色。
     _validateStructured(showErrors: true);
   }
@@ -476,6 +517,84 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
     });
   }
 
+  /// 点缩略图进全屏放大预览（第 4 条）：查看器里可横滑、双指缩放；
+  /// 改标注 / 删除 / 裁剪都在查看器里完成，改动后刷新本页照片区。
+  Future<void> _openPhotoViewer(int index) async {
+    await Navigator.of(context).push(
+      ApplePageRoute<void>(
+        builder: (context) => PhotoViewer(
+          photos: _photos,
+          initialIndex: index,
+          onPhotosChanged: () {
+            if (mounted) setState(() {});
+          },
+          onRenamePhoto: (photo, newLabel) async {
+            setState(() {
+              _photos = _photos
+                  .map((p) => p.id == photo.id
+                      ? DocumentPhoto(
+                          id: p.id,
+                          documentId: p.documentId,
+                          path: p.path,
+                          label: newLabel,
+                          createdAt: p.createdAt,
+                        )
+                      : p)
+                  .toList();
+            });
+          },
+          onDeletePhoto: (photo) async {
+            _removePhoto(photo);
+          },
+          onCropPhoto: _cropPhoto,
+        ),
+      ),
+    );
+  }
+
+  /// 打开裁剪页并执行裁剪（文件就地改写）；取消返回 false。
+  /// 不做重认，由调用方决定随后是否识别。
+  /// [willReRecognize] 只控制裁剪页底部的提示文案：上传时裁剪是
+  /// 识别前裁剪（确认后按裁剪后的照片识别），上传后裁剪是重新识别。
+  Future<bool> _cropPhotoFile(
+    DocumentPhoto photo, {
+    required bool willReRecognize,
+  }) async {
+    final rect = await Navigator.of(context).push<math.Rectangle<int>>(
+      ApplePageRoute<math.Rectangle<int>>(
+        builder: (_) => PhotoCropScreen(
+          imagePath: photo.path,
+          willReRecognize: willReRecognize,
+        ),
+      ),
+    );
+    if (rect == null || !mounted) return false;
+    final ok = await PhotoAddFlow.pickWithProgress<bool>(
+      context,
+      progressLabel: '正在裁剪照片…',
+      failureTitle: '裁剪失败',
+      pick: () async {
+        await _photoService.cropImageFile(photo.path, rect);
+        return true;
+      },
+    );
+    if (ok != true || !mounted) return false;
+    // 文件已改写：旧识别缓存与方向试认失效；清掉图片缓存再刷新缩略图。
+    OcrService.instance.invalidateRecognition(photo.path);
+    await FileImage(File(photo.path)).evict();
+    if (mounted) setState(() {});
+    return true;
+  }
+
+  /// 上传后裁剪（查看器 / 缩略图入口）：裁剪后重新识别；
+  /// 用户手动改过的字段保留，其余识别字段用新结果刷新（见 _applyParsed）。
+  Future<bool> _cropPhoto(DocumentPhoto photo) async {
+    final cropped = await _cropPhotoFile(photo, willReRecognize: true);
+    if (!cropped || !mounted) return false;
+    await _recognizePhoto(photo);
+    return true;
+  }
+
   Future<void> _pickDate({required bool isIssue}) async {
     final initial = isIssue ? _issueDate : _expiryDate;
     final picked = await showDatePicker(
@@ -532,6 +651,11 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
       _typeManuallySelected = true;
     });
     _rebuildFieldControllers();
+  }
+
+  String _typeNameOf(String typeId) {
+    final t = _types.where((t) => t.id == typeId);
+    return t.isEmpty ? '证件' : t.first.name;
   }
 
   Future<void> _save() async {
@@ -593,7 +717,9 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
       if (_isNew) {
         doc = await _repo.create(
           typeId: _typeId!,
-          label: _labelController.text,
+          // 第 3 条修订：证件名称字段已去掉，新证件的 label 直接存类型名
+          // （卡片标题用类型名；存量 label 原样保留）。
+          label: _typeNameOf(_typeId!),
           number: _numberController.text,
           issueDate: _issueDate,
           expiryDate: _expiryDate,
@@ -606,7 +732,7 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
       } else {
         doc = await _repo.update(widget.doc!.copyWith(
           typeId: _typeId,
-          label: _labelController.text.trim(),
+          label: widget.doc!.label,
           number: _numberController.text.trim(),
           issueDate: _issueDate,
           expiryDate: _expiryDate,
@@ -661,15 +787,8 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    // 方向调试信息（Fix 4）：每张照片的 autoOrient 决策，供用户反馈时
-    // 把方向判断结果一并发出；只在有记录的照片上显示。
-    // 注：编辑页此前没有“识别原文”展示区（原文只保存不展示），
-    // 调试信息改放在照片区下方，仍明确标为调试信息。
-    final orientationDebugLines = <String>[];
-    for (final photo in _photos) {
-      final debug = OcrService.instance.orientationDebug(photo.path);
-      if (debug != null) orientationDebugLines.add('${photo.label}：$debug');
-    }
+    // 第 1 条：方向调试信息不再在界面上显示（服务侧的记录与 debugPrint
+    // 保留，排障时仍可从日志里看）。
     return Scaffold(
       appBar: AppBar(
         backgroundColor: Colors.transparent,
@@ -767,89 +886,101 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
                               itemCount: _photos.length,
                               itemBuilder: (context, index) {
                                 final photo = _photos[index];
-                                return Stack(
-                                  fit: StackFit.expand,
-                                  children: [
-                                    ClipRRect(
-                                      borderRadius:
-                                          BorderRadius.circular(10),
-                                      child: Image.file(
-                                        File(photo.path),
-                                        fit: BoxFit.cover,
-                                      ),
-                                    ),
-                                    Positioned(
-                                      left: 0,
-                                      right: 0,
-                                      bottom: 0,
-                                      child: Container(
-                                        padding: const EdgeInsets.symmetric(
-                                            horizontal: 6, vertical: 3),
-                                        color: Colors.black54,
-                                        child: Text(
-                                          photo.label,
-                                          style: const TextStyle(
-                                              color: Colors.white,
-                                              fontSize: 12),
-                                          maxLines: 1,
-                                          overflow:
-                                              TextOverflow.ellipsis,
+                                // 点缩略图进全屏放大预览（第 4 条）；右上角删除、
+                                // 左下角重新识别、左上角裁剪互不干扰。
+                                return GestureDetector(
+                                  onTap: () => _openPhotoViewer(index),
+                                  child: Stack(
+                                    fit: StackFit.expand,
+                                    children: [
+                                      ClipRRect(
+                                        borderRadius:
+                                            BorderRadius.circular(10),
+                                        child: Image.file(
+                                          File(photo.path),
+                                          fit: BoxFit.cover,
                                         ),
                                       ),
-                                    ),
-                                    Positioned(
-                                      top: 2,
-                                      right: 2,
-                                      child: InkWell(
-                                        onTap: () => _removePhoto(photo),
+                                      Positioned(
+                                        left: 0,
+                                        right: 0,
+                                        bottom: 0,
                                         child: Container(
-                                          padding: const EdgeInsets.all(4),
-                                          decoration: const BoxDecoration(
-                                            color: Colors.black54,
-                                            shape: BoxShape.circle,
+                                          padding: const EdgeInsets.symmetric(
+                                              horizontal: 6, vertical: 3),
+                                          color: Colors.black54,
+                                          child: Text(
+                                            photo.label,
+                                            style: const TextStyle(
+                                                color: Colors.white,
+                                                fontSize: 12),
+                                            maxLines: 1,
+                                            overflow:
+                                                TextOverflow.ellipsis,
                                           ),
-                                          child: const Icon(Icons.close,
-                                              size: 16,
-                                              color: Colors.white),
                                         ),
                                       ),
-                                    ),
-                                    Positioned(
-                                      left: 2,
-                                      bottom: 24,
-                                      child: InkWell(
-                                        onTap: () =>
-                                            _recognizePhoto(photo),
-                                        child: Container(
-                                          padding:
-                                              const EdgeInsets.all(5),
-                                          decoration: const BoxDecoration(
-                                            color: Colors.black54,
-                                            shape: BoxShape.circle,
+                                      Positioned(
+                                        top: 2,
+                                        left: 2,
+                                        child: InkWell(
+                                          onTap: () => _cropPhoto(photo),
+                                          child: Container(
+                                            padding:
+                                                const EdgeInsets.all(4),
+                                            decoration: const BoxDecoration(
+                                              color: Colors.black54,
+                                              shape: BoxShape.circle,
+                                            ),
+                                            child: const Icon(
+                                                Icons.crop_outlined,
+                                                size: 16,
+                                                color: Colors.white),
                                           ),
-                                          child: const Icon(
-                                              Icons
-                                                  .document_scanner_outlined,
-                                              size: 16,
-                                              color: Colors.white),
                                         ),
                                       ),
-                                    ),
-                                  ],
+                                      Positioned(
+                                        top: 2,
+                                        right: 2,
+                                        child: InkWell(
+                                          onTap: () => _removePhoto(photo),
+                                          child: Container(
+                                            padding: const EdgeInsets.all(4),
+                                            decoration: const BoxDecoration(
+                                              color: Colors.black54,
+                                              shape: BoxShape.circle,
+                                            ),
+                                            child: const Icon(Icons.close,
+                                                size: 16,
+                                                color: Colors.white),
+                                          ),
+                                        ),
+                                      ),
+                                      Positioned(
+                                        left: 2,
+                                        bottom: 24,
+                                        child: InkWell(
+                                          onTap: () =>
+                                              _recognizePhoto(photo),
+                                          child: Container(
+                                            padding:
+                                                const EdgeInsets.all(5),
+                                            decoration: const BoxDecoration(
+                                              color: Colors.black54,
+                                              shape: BoxShape.circle,
+                                            ),
+                                            child: const Icon(
+                                                Icons
+                                                    .document_scanner_outlined,
+                                                size: 16,
+                                                color: Colors.white),
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
                                 );
                               },
-                            ),
-                          // 方向调试信息（Fix 4）：只在有记录时显示，
-                          // 明确标为调试信息，不影响正常界面。
-                          if (orientationDebugLines.isNotEmpty)
-                            Padding(
-                              padding: const EdgeInsets.only(top: 8),
-                              child: Text(
-                                '调试信息（方向判断）：\n${orientationDebugLines.join('\n')}',
-                                style: theme.textTheme.bodySmall?.copyWith(
-                                  color: theme.colorScheme.onSurfaceVariant,
-                                ),
-                              ),
                             ),
                         ],
                       ),
@@ -905,18 +1036,6 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
                       },
                     ),
                     const SizedBox(height: 20),
-                    _sectionTitle(context, '证件名称'),
-                    TextFormField(
-                      controller: _labelController,
-                      focusNode: _labelFocus,
-                      decoration: const InputDecoration(
-                        border: OutlineInputBorder(),
-                        hintText: '如：我的身份证、招商银行储蓄卡',
-                      ),
-                      validator: (v) =>
-                          (v == null || v.trim().isEmpty) ? '请填写证件名称' : null,
-                    ),
-                    const SizedBox(height: 20),
                     _sectionTitle(context, '证件号码'),
                     TextFormField(
                       controller: _numberController,
@@ -941,6 +1060,9 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
                         ),
                       ),
                       keyboardType: TextInputType.visiblePassword,
+                      // 第 5a 条：号码改动时立刻按当前值重校验，通过 Luhn 的
+                      // 号码不再被旧的校验报错误标。
+                      onChanged: (_) => _validateStructured(),
                     ),
                     const SizedBox(height: 20),
                     // 有效期限是一个字段：两个日期框中间一个横杠，
@@ -957,6 +1079,21 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
                           ),
                         ),
                       ),
+                    // ---- OCR 结构化字段（第 7 条）：不再单独分“识别信息”区，
+                    // 与核心字段同属一段表单；姓名字段已排最前（见 _structuredFields）。
+                    if (_structuredFields.isNotEmpty) ...[
+                      const SizedBox(height: 20),
+                      Text(
+                        '由本机识别自动填写，可手动修改；橙色为校验出的问题，请核对',
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: theme.colorScheme.onSurfaceVariant,
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      for (final def in _structuredFields)
+                        _structuredField(context, def),
+                    ],
+                    // 备注最后（第 7 条补充）。
                     const SizedBox(height: 20),
                     _sectionTitle(context, '备注'),
                     TextFormField(
@@ -968,20 +1105,6 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
                         hintText: '如：放在家里抽屉第二格',
                       ),
                     ),
-                    // ---- OCR 结构化字段 ----
-                    if (_structuredFields.isNotEmpty) ...[
-                      const SizedBox(height: 24),
-                      _sectionTitle(context, '识别信息'),
-                      Text(
-                        '由本机识别自动填写，可手动修改；橙色为校验出的问题，请核对',
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          color: theme.colorScheme.onSurfaceVariant,
-                        ),
-                      ),
-                      const SizedBox(height: 12),
-                      for (final def in _structuredFields)
-                        _structuredField(context, def),
-                    ],
                   ],
                 ),
               ),
@@ -1046,6 +1169,8 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
                 ? null
                 : const TextStyle(color: Colors.orange),
             onChanged: (_) {
+              // 用户手动改过：裁剪后重认时保留这个值（见 _applyParsed）。
+              _manuallyEditedKeys.add(def.key);
               _fields[def.key] = _fieldControllers[def.key]!.text.trim();
               if (_showFieldErrors) _validateStructured(showErrors: true);
             },

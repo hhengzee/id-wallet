@@ -40,7 +40,10 @@ class OcrFlow {
         final parsed = await _parseWithUpsideDownRetry(
           photoPath,
           result,
-          (lines) => parseOcr(typeKey, lines),
+          (lines, extraAttempts) => parseOcr(typeKey, lines,
+              extraAttempts: extraAttempts),
+          extraAttempts:
+              OcrService.instance.orientationTrialLines(photoPath),
         );
         if (parsed.fields.isEmpty) {
           // 认到了文字但一个结构化字段都没提取出来：保留全文即可。
@@ -104,19 +107,26 @@ class OcrFlow {
     switch (result.status) {
       case OcrStatus.ok:
         // 类型按识别行判断；180° 重认后行变了，重新判断一次。
+        // 多路试认行一并传给解析（银行卡汇总选号用，第 5b 条）。
+        final trialLines =
+            OcrService.instance.orientationTrialLines(photoPath);
         var typeKey = fallbackTypeKey;
-        ParsedDocument parse(List<OcrLine> lines) {
+        ParsedDocument parse(
+          List<OcrLine> lines,
+          List<List<OcrLine>> extraAttempts,
+        ) {
           final detected = detectDocumentType(
             lines.map((l) => l.text).toList(),
           );
           if (detected != null) typeKey = detected;
-          return parseOcr(typeKey, lines);
+          return parseOcr(typeKey, lines, extraAttempts: extraAttempts);
         }
 
         final parsed = await _parseWithUpsideDownRetry(
           photoPath,
           result,
           parse,
+          extraAttempts: trialLines,
         );
         if (parsed.fields.isEmpty) {
           // 认到了文字但一个结构化字段都没提取出来：保留全文即可。
@@ -159,7 +169,8 @@ class OcrFlow {
   }) async {
     if (photoPaths.isEmpty) return null;
     final merged = await _recognizeAndMerge(context, photoPaths,
-        (lines) => parseOcr(typeKey, lines));
+        (lines, {extraAttempts = const []}) =>
+            parseOcr(typeKey, lines, extraAttempts: extraAttempts));
     if (merged == null || !context.mounted) return null;
     if (merged.fields.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -184,14 +195,16 @@ class OcrFlow {
   }) async {
     if (photoPaths.isEmpty) return null;
     String? detectedType;
-    final merged = await _recognizeAndMerge(context, photoPaths, (lines) {
+    final merged = await _recognizeAndMerge(
+        context, photoPaths, (lines, {extraAttempts = const []}) {
       // 每张照片都按自己的识别行判断类型（180° 重认后行变了，
       // 也要重新判断）；判断不出时沿用之前的结果。
       final detected = detectDocumentType(
         lines.map((l) => l.text).toList(),
       );
       if (detected != null) detectedType = detected;
-      return parseOcr(detectedType ?? fallbackTypeKey, lines);
+      return parseOcr(detectedType ?? fallbackTypeKey, lines,
+          extraAttempts: extraAttempts);
     });
     if (merged == null || !context.mounted) return null;
     final typeKey = detectedType ?? fallbackTypeKey;
@@ -238,6 +251,9 @@ class OcrFlow {
   /// - 新结果的关键号码通过校验 → 采用新结果（照片已是正向）；
   /// - 否则把图片转回原样、保留原结果（字段照常标橙，请用户核对）。
   ///
+  /// [extraAttempts]：同一张照片其他方向试认的识别行（银行卡多路
+  /// 汇总选号用）；重认时把首认行也追加进去，供新结果的选号参考。
+  ///
   /// 背景：倒置文字在几何上与正向完全相同（包围盒照样横向），
   /// autoOrient 的几何判断拦不住；Vision 读倒置数字又很强，
   /// 分数过线就直接返回 0，从不尝试 180°。倒置读数 6/9 互换
@@ -246,9 +262,13 @@ class OcrFlow {
   static Future<ParsedDocument> _parseWithUpsideDownRetry(
     String photoPath,
     OcrResult firstResult,
-    ParsedDocument Function(List<OcrLine> lines) parse,
-  ) async {
-    final parsed = parse(firstResult.lines);
+    ParsedDocument Function(
+      List<OcrLine> lines,
+      List<List<OcrLine>> extraAttempts,
+    ) parse, {
+    List<List<OcrLine>> extraAttempts = const [],
+  }) async {
+    final parsed = parse(firstResult.lines, extraAttempts);
     if (!_keyNumberFailed(parsed)) return parsed;
     debugPrint(
       '[ocr] 关键号码校验失败（${parsed.typeKey}），疑似照片上下颠倒，'
@@ -263,7 +283,10 @@ class OcrFlow {
       await OcrService.instance.rotateImageBy(photoPath, 180);
       return parsed;
     }
-    final retryParsed = parse(retryResult.lines);
+    final retryParsed = parse(
+      retryResult.lines,
+      [...extraAttempts, firstResult.lines],
+    );
     if (_keyNumberClean(retryParsed)) {
       debugPrint('[ocr] 180° 重认后关键号码通过校验，采用新结果');
       return retryParsed;
@@ -278,7 +301,10 @@ class OcrFlow {
   static Future<ParsedDocument?> _recognizeAndMerge(
     BuildContext context,
     List<String> photoPaths,
-    ParsedDocument Function(List<OcrLine> lines) parse,
+    ParsedDocument Function(
+      List<OcrLine> lines, {
+      List<List<OcrLine>> extraAttempts,
+    }) parse,
   ) async {
     showDialog<void>(
       context: context,
@@ -302,8 +328,14 @@ class OcrFlow {
       switch (result.status) {
         case OcrStatus.ok:
           sawText = true;
-          final parsed =
-              await _parseWithUpsideDownRetry(path, result, parse);
+          final parsed = await _parseWithUpsideDownRetry(
+            path,
+            result,
+            (lines, extraAttempts) =>
+                parse(lines, extraAttempts: extraAttempts),
+            extraAttempts:
+                OcrService.instance.orientationTrialLines(path),
+          );
           merged = merged == null ? parsed : mergeParsed(merged, parsed);
         case OcrStatus.empty:
           break;

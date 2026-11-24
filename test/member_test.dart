@@ -109,4 +109,31 @@ void main() {
     );
     expect(doc.memberId, other.id);
   });
+
+  group('primaryMemberRealName（第 6 条）', () {
+    test('主成员名字是“我”时，取其已存身份证上的姓名', () async {
+      final primary = await repo.ensurePrimaryMember();
+      await repo.create(
+        typeId: 'id_card',
+        label: '身份证',
+        fields: const {'name': '张三'},
+        memberId: primary.id,
+      );
+      expect(await repo.primaryMemberRealName(), '张三');
+    });
+
+    test('主成员名字是“我”且没有身份证时返回 null（不填“我”）', () async {
+      await repo.ensurePrimaryMember();
+      expect(await repo.primaryMemberRealName(), isNull);
+    });
+
+    test('主成员已有真实名字时直接用它', () async {
+      await repo.createMember('李四');
+      expect(await repo.primaryMemberRealName(), '李四');
+    });
+
+    test('没有成员时返回 null', () async {
+      expect(await repo.primaryMemberRealName(), isNull);
+    });
+  });
 }

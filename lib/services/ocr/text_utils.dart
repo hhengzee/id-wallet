@@ -186,17 +186,71 @@ double _crossLineConfidence(List<OcrLine> lines, String matched) {
   return (value: found.value.toUpperCase(), confidence: found.confidence);
 }
 
-/// 查找银行卡号：13~19 位连续数字（卡面常以 4 位一组分隔）。
+/// 查找银行卡号：16 / 18 / 19 位连续数字（卡面常以 4 位一组分隔）。
+/// 只接受用户确认的三种长度；17 位等其他长度的数字串不算卡号
+/// （避免把日期、流水号等杂散数字拼进来）。
 ({String value, double confidence})? findBankCardNumber(List<OcrLine> lines) {
   for (final line in lines) {
     final text = normalizeLine(line.text);
     final compact = text.replaceAll(RegExp(r'[\s\-]'), '');
-    final m = RegExp(r'\d{13,19}').firstMatch(compact);
-    if (m != null) {
-      return (value: m.group(0)!, confidence: line.confidence);
-    }
+    final m = RegExp(r'\d{16,19}').firstMatch(compact);
+    if (m == null) continue;
+    final digits = m.group(0)!;
+    if (!validBankCardLengths.contains(digits.length)) continue;
+    return (value: digits, confidence: line.confidence);
   }
   return null;
+}
+
+/// 从多路识别结果（方向试认 0°/90°/180°/270° + 旋转后重认等）
+/// 里汇总银行卡号候选串，挑最好的一个：
+///
+/// - 只收 16 / 18 / 19 位的数字串；
+/// - 优先同时满足“已知卡组织 BIN 前缀 + Luhn 通过”的候选
+///   （如银联 62 开头且 Luhn 通过）；
+/// - 其次 Luhn 通过的候选；再次 BIN 已知的候选；
+/// - 同档内取识别置信度最高的；都没有时返回 null（不编造）。
+///
+/// 背景（用户实测）：浮雕数字对比度很高，单路识别仍会读错个别数字；
+/// 各路试认读出的候选串不一样，只取分数最高的一路会把错的留下。
+/// 多路汇总 + BIN + Luhn 双重筛选，让正确的候选胜出。
+///
+/// [attempts] 按“可信程度”排序不作要求；每路是一次识别的全部行。
+/// 只接受 OCR 实际输出的候选串，不做单字纠错、不“猜”号码。
+({String value, double confidence})? pickBestBankCardNumber(
+  List<List<OcrLine>> attempts,
+) {
+  final seen = <String>{};
+  final candidates = <({String value, double confidence})>[];
+  for (final lines in attempts) {
+    for (final line in lines) {
+      final text = normalizeLine(line.text);
+      final compact = text.replaceAll(RegExp(r'[\s\-]'), '');
+      for (final m in RegExp(r'\d{16,19}').allMatches(compact)) {
+        final digits = m.group(0)!;
+        if (!validBankCardLengths.contains(digits.length)) continue;
+        if (!seen.add(digits)) continue;
+        candidates.add((value: digits, confidence: line.confidence));
+      }
+    }
+  }
+  if (candidates.isEmpty) return null;
+  int rank(({String value, double confidence}) c) {
+    final bin = hasKnownCardBin(c.value);
+    final luhn = luhnCheck(c.value);
+    if (bin && luhn) return 0;
+    if (luhn) return 1;
+    if (bin) return 2;
+    return 3;
+  }
+
+  candidates.sort((a, b) {
+    final ra = rank(a);
+    final rb = rank(b);
+    if (ra != rb) return ra.compareTo(rb);
+    return b.confidence.compareTo(a.confidence);
+  });
+  return candidates.first;
 }
 
 /// 查找护照号码：1~2 位字母 + 7~8 位数字。

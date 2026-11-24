@@ -111,8 +111,11 @@ const Map<String, String> expiryFieldByType = {
   'social_security': 'valid_period',
 };
 
-/// 各类型用于显示姓名的字段键：识别到的姓名默认作为证件的显示名字。
-const Map<String, String> nameFieldByType = {
+/// 各类型用于排序的“主姓名”字段键：合并后的字段列表按重要程度排，
+/// 姓名放最前面（第 7 条补充）。身份证/护照/驾驶证/社保卡是 `name`，
+/// 银行卡是 `holder_name`（持卡人姓名），户口本是 `holder_name`
+/// （户主姓名）。
+const Map<String, String> primaryNameFieldByType = {
   'id_card': 'name',
   'passport': 'name',
   'driver_license': 'name',

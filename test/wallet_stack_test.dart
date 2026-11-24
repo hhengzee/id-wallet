@@ -14,10 +14,11 @@ import 'package:id_wallet/widgets/wallet_stack.dart';
 /// 本轮（卡片一样大）：后方卡不再缩小/压暗，所有卡片始终同样大小；
 /// 滑动切换时卡片之间间距拉开（最大 +15%），距离感只用间距表达。
 
-DocumentRecord fakeDoc(String id, String label) => DocumentRecord(
+// 卡片标题恒为类型名（第 3 条修订）：三张测试卡用不同类型区分定位。
+DocumentRecord fakeDoc(String id, String typeId) => DocumentRecord(
   id: id,
-  typeId: 'id_card',
-  label: label,
+  typeId: typeId,
+  label: '测试证件',
   createdAt: DateTime(2026, 1, 1),
   updatedAt: DateTime(2026, 1, 1),
 );
@@ -60,9 +61,12 @@ class _HarnessState extends State<_Harness> {
             gap: 12,
             topOffset: widget.topOffset,
             expandedDocId: expandedId,
-            typeName: (_) => '身份证',
+            typeName: (typeId) => switch (typeId) {
+                  'bank_card' => '银行卡',
+                  'passport' => '护照',
+                  _ => '身份证',
+                },
             typeIcon: (_) => 'id_card',
-            cardTitle: (doc) => doc.label,
             onTapCard: (doc) => setState(
               () => expandedId = expandedId == doc.id ? null : doc.id,
             ),
@@ -152,9 +156,9 @@ void main() {
 
   group('WalletStack 手势', () {
     final docs = [
-      fakeDoc('a', '证件一'),
-      fakeDoc('b', '证件二'),
-      fakeDoc('c', '证件三'),
+      fakeDoc('a', 'id_card'),
+      fakeDoc('b', 'bank_card'),
+      fakeDoc('c', 'passport'),
     ];
 
     Future<void> pumpStack(
@@ -180,8 +184,8 @@ void main() {
 
     testWidgets('初始：第一张在最上', (tester) async {
       await pumpStack(tester);
-      expect(topOf(tester, '证件一'), lessThan(topOf(tester, '证件二')));
-      expect(topOf(tester, '证件二'), lessThan(topOf(tester, '证件三')));
+      expect(topOf(tester, '身份证'), lessThan(topOf(tester, '银行卡')));
+      expect(topOf(tester, '银行卡'), lessThan(topOf(tester, '护照')));
     });
 
     testWidgets('静止态：后一张卡盖在前一张之上（重叠处点到后一张）', (tester) async {
@@ -191,32 +195,32 @@ void main() {
       await tester.tapAt(const Offset(200, 195));
       await tester.pumpAndSettle();
       expect(find.text('复制全部'), findsOneWidget);
-      expect(topOf(tester, '证件二'), closeTo(18, 2));
+      expect(topOf(tester, '银行卡'), closeTo(18, 2));
     });
 
     testWidgets('上滑 200px：第二张顶上来并吸附到位', (tester) async {
       await pumpStack(tester);
       await tester.timedDrag(
-        find.text('证件一').first,
+        find.text('身份证').first,
         const Offset(0, -200),
         const Duration(milliseconds: 300),
       );
       await tester.pumpAndSettle();
       // 第二张卡吸附到顶（标题行在卡片内 18px 处），第一张滑到屏幕上方。
-      expect(topOf(tester, '证件二'), closeTo(18, 2));
-      expect(topOf(tester, '证件一'), lessThan(0));
+      expect(topOf(tester, '银行卡'), closeTo(18, 2));
+      expect(topOf(tester, '身份证'), lessThan(0));
     });
 
     testWidgets('topOffset=72：静止与展开时卡顶都在 72', (tester) async {
       await pumpStack(tester, topOffset: 72);
       // 标题行在卡片内 18px 处。
-      expect(topOf(tester, '证件一'), closeTo(72 + 18, 2));
-      expect(topOf(tester, '证件二'), closeTo(72 + 190 + 18, 2));
-      await tester.tap(find.text('证件一').first);
+      expect(topOf(tester, '身份证'), closeTo(72 + 18, 2));
+      expect(topOf(tester, '银行卡'), closeTo(72 + 190 + 18, 2));
+      await tester.tap(find.text('身份证').first);
       await tester.pumpAndSettle();
       expect(find.text('复制全部'), findsOneWidget);
       // 展开的卡顶在 72 不动，面板接在它下方。
-      expect(topOf(tester, '证件一'), closeTo(72 + 18, 2));
+      expect(topOf(tester, '身份证'), closeTo(72 + 18, 2));
     });
 
     testWidgets('上滑途中卡片越过 topOffset 进入按钮区、内层 Stack 不裁剪', (tester) async {
@@ -232,7 +236,7 @@ void main() {
         ),
         findsOneWidget,
       );
-      final center = tester.getCenter(find.text('证件一').first);
+      final center = tester.getCenter(find.text('身份证').first);
       final gesture = await tester.startGesture(center);
       // 小步递增移动（模拟手指滑动），每次 pump。第一步被触摸
       // slop 吃掉、位移从第二步起算，5 步后 s≈0.42、卡顶已进按钮区。
@@ -242,7 +246,7 @@ void main() {
       }
       // 切换途中：第一张卡顶已滑进按钮区（< 64），甚至滑出堆叠顶边
       // （< 0）也不被裁掉。
-      expect(topOf(tester, '证件一'), lessThan(64));
+      expect(topOf(tester, '身份证'), lessThan(64));
       // 再滑 5 步（共约 -180px 有效位移）：s 过 0.5，松手吸附到下一张。
       for (var i = 0; i < 5; i++) {
         await gesture.moveBy(const Offset(0, -20));
@@ -251,39 +255,39 @@ void main() {
       await gesture.up();
       await tester.pumpAndSettle();
       // 吸附到位后第二张卡顶到 72。
-      expect(topOf(tester, '证件二'), closeTo(72 + 18, 2));
+      expect(topOf(tester, '银行卡'), closeTo(72 + 18, 2));
     });
 
     testWidgets('顶部下滑：橡皮筋回弹，仍是第一张在最上', (tester) async {
       await pumpStack(tester);
       await tester.timedDrag(
-        find.text('证件一').first,
+        find.text('身份证').first,
         const Offset(0, 100),
         const Duration(milliseconds: 300),
       );
       await tester.pumpAndSettle();
-      expect(topOf(tester, '证件一'), lessThan(topOf(tester, '证件二')));
-      expect(topOf(tester, '证件一'), closeTo(18, 2));
+      expect(topOf(tester, '身份证'), lessThan(topOf(tester, '银行卡')));
+      expect(topOf(tester, '身份证'), closeTo(18, 2));
     });
 
     testWidgets('点第二张卡：展开，出现信息面板', (tester) async {
       await pumpStack(tester);
-      await tester.tap(find.text('证件二').first);
+      await tester.tap(find.text('银行卡').first);
       await tester.pumpAndSettle();
       expect(find.text('复制全部'), findsOneWidget);
-      expect(topOf(tester, '证件二'), closeTo(18, 2));
+      expect(topOf(tester, '银行卡'), closeTo(18, 2));
       // 其余卡收到底部（测试视口 600 高，面板被压矮到约 264，底卡约 507/555）。
-      expect(topOf(tester, '证件一'), greaterThan(450));
-      expect(topOf(tester, '证件三'), greaterThan(450));
+      expect(topOf(tester, '身份证'), greaterThan(450));
+      expect(topOf(tester, '护照'), greaterThan(450));
     });
 
     testWidgets('展开后下滑卡片：收起', (tester) async {
       await pumpStack(tester);
-      await tester.tap(find.text('证件一').first);
+      await tester.tap(find.text('身份证').first);
       await tester.pumpAndSettle();
       expect(find.text('复制全部'), findsOneWidget);
       await tester.timedDrag(
-        find.text('证件一').first,
+        find.text('身份证').first,
         const Offset(0, 150),
         const Duration(milliseconds: 300),
       );
@@ -316,7 +320,7 @@ void main() {
 
     testWidgets('滑动途中卡片间距拉开、卡片仍一样大', (tester) async {
       await pumpStack(tester);
-      final center = tester.getCenter(find.text('证件一').first);
+      final center = tester.getCenter(find.text('身份证').first);
       final gesture = await tester.startGesture(center);
       // 小步递增移动（模拟手指滑动），每次 pump。
       for (var i = 0; i < 5; i++) {
@@ -324,7 +328,7 @@ void main() {
         await tester.pump(const Duration(milliseconds: 50));
       }
       // 切换途中（s≈0.53）：间距从 190 拉开到约 218，卡片尺寸不变。
-      final gap = topOf(tester, '证件二') - topOf(tester, '证件一');
+      final gap = topOf(tester, '银行卡') - topOf(tester, '身份证');
       expect(gap, greaterThan(200));
       expect(
         tester.getSize(find.byType(WalletCard).at(0)),
@@ -333,7 +337,7 @@ void main() {
       await gesture.up();
       await tester.pumpAndSettle();
       // 吸附到位后间距回到 190。
-      final settledGap = topOf(tester, '证件二') - topOf(tester, '证件一');
+      final settledGap = topOf(tester, '银行卡') - topOf(tester, '身份证');
       expect(settledGap, closeTo(190, 2));
     });
 
@@ -341,23 +345,23 @@ void main() {
       DocumentRecord? deleted;
       await pumpStack(tester, onDelete: (d) => deleted = d);
       await tester.timedDrag(
-        find.text('证件一').first,
+        find.text('身份证').first,
         const Offset(220, 0),
         const Duration(milliseconds: 300),
       );
       await tester.pumpAndSettle();
-      expect(find.text('删除「证件一」？'), findsOneWidget);
+      expect(find.text('删除「身份证」？'), findsOneWidget);
       await tester.tap(find.text('取消'));
       await tester.pumpAndSettle();
-      expect(find.text('删除「证件一」？'), findsNothing);
+      expect(find.text('删除「身份证」？'), findsNothing);
       expect(deleted, isNull);
-      expect(find.text('证件一'), findsWidgets);
+      expect(find.text('身份证'), findsWidgets);
     });
 
     testWidgets('右滑没过阈值：弹回，不出确认框', (tester) async {
       await pumpStack(tester);
       await tester.timedDrag(
-        find.text('证件一').first,
+        find.text('身份证').first,
         const Offset(50, 0),
         const Duration(milliseconds: 300),
       );
@@ -368,7 +372,7 @@ void main() {
     testWidgets('长按第一张往下拖过一张：换位并回调新顺序', (tester) async {
       List<String>? reordered;
       await pumpStack(tester, onReorder: (ids) => reordered = ids);
-      final center = tester.getCenter(find.text('证件一').first);
+      final center = tester.getCenter(find.text('身份证').first);
       final gesture = await tester.startGesture(center);
       await tester.pump(const Duration(milliseconds: 600));
       await gesture.moveBy(const Offset(0, 220));
@@ -376,7 +380,7 @@ void main() {
       await gesture.up();
       await tester.pumpAndSettle();
       expect(reordered, ['b', 'a', 'c']);
-      expect(topOf(tester, '证件二'), lessThan(topOf(tester, '证件一')));
+      expect(topOf(tester, '银行卡'), lessThan(topOf(tester, '身份证')));
     });
   });
 }

@@ -52,8 +52,35 @@ class OcrService {
   /// 看起来一模一样（Fix 4 / Fix 5）。
   final Map<String, String> _orientationDebug = {};
 
+  /// 最近一次 autoOrient 各方向试认的结果（照片路径 -> 角度 -> 结果）：
+  /// 首认（0°，原始像素视图）与 90°/180°/270° 试认。银行卡多路
+  /// 汇总选号时用（第 5b 条）：各路试认的数字候选串不一样，只取
+  /// 分数最高的一路会把错的留下，汇总后按 BIN + Luhn 排序取最优。
+  /// 文件被裁剪替换后由 [invalidateRecognition] 清除（旧试认失效）。
+  final Map<String, Map<int, OcrResult>> _orientationTrials = {};
+
   /// 取某张照片的方向决策调试文字；没有记录时返回 null。
   String? orientationDebug(String imagePath) => _orientationDebug[imagePath];
+
+  /// 取某张照片各方向试认的识别行（按 0°/90°/180°/270° 顺序）：
+  /// 没有记录时返回空列表。只读，不消耗缓存。
+  List<List<OcrLine>> orientationTrialLines(String imagePath) {
+    final trials = _orientationTrials[imagePath];
+    if (trials == null) return const [];
+    return [
+      for (final angle in [0, 90, 180, 270])
+        if (trials[angle] != null) trials[angle]!.lines,
+    ];
+  }
+
+  /// 文件内容被替换（如裁剪）后调用：清除该路径的识别缓存、方向调试
+  /// 与方向试认，下次识别重新跑。旋转（rotateImageBy）不调它——
+  /// 试认是同一张卡不同方向的识别结果，旋转后仍可作候选来源。
+  void invalidateRecognition(String imagePath) {
+    _recognizedCache.remove(imagePath);
+    _orientationDebug.remove(imagePath);
+    _orientationTrials.remove(imagePath);
+  }
 
   void _cacheResult(String path, OcrResult result) {
     _recognizedCache[path] = result;
@@ -259,6 +286,12 @@ class OcrService {
           'horizontal=${linesLookHorizontal(trial)}',
         );
       }
+      // 试认结果留给银行卡多路汇总选号（第 5b 条）：首认 + 三路试认
+      // 都是同一张卡的识别，只是方向不同，数字候选串可互相印证。
+      _orientationTrials[imagePath] = {
+        0: first,
+        for (final e in trials.entries) e.key: e.value,
+      };
       final bestAngle = decideRotation(
         current: first,
         trials: trials,

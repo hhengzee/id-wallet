@@ -43,19 +43,47 @@ const Map<String, String> _bankBins = {
   '622172': '北京银行',
 };
 
-const List<String> _bankNames = [
-  '工商银行',
-  '农业银行',
-  '建设银行',
+/// 卡面短名 → 完整银行名。不要用 `'中国$name'` 拼：
+/// 招商银行拼出来会变成错误的“中国招商银行”，中国银行会变成
+/// “中国中国银行”。卡面已含全称时直接取全称。
+const Map<String, String> _bankFullNames = {
+  '工商银行': '中国工商银行',
+  '农业银行': '中国农业银行',
+  '建设银行': '中国建设银行',
+  '中国银行': '中国银行',
+  '招商银行': '招商银行',
+  '邮政储蓄': '中国邮政储蓄银行',
+  '交通银行': '交通银行',
+  '兴业银行': '兴业银行',
+  '华夏银行': '华夏银行',
+  '光大银行': '中国光大银行',
+  '广发银行': '广发银行',
+  '民生银行': '中国民生银行',
+  '平安银行': '平安银行',
+  '中信银行': '中信银行',
+  '浦发银行': '浦发银行',
+  '上海银行': '上海银行',
+  '北京银行': '北京银行',
+  '浙商银行': '浙商银行',
+  '渤海银行': '渤海银行',
+  '南京银行': '南京银行',
+};
+
+/// 卡面常见全称（按长度降序，优先匹配最长的，避免“中国银行”被
+/// “银行”之类的短词截断）。
+const List<String> _bankFullNameList = [
+  '中国邮政储蓄银行',
+  '中国工商银行',
+  '中国农业银行',
+  '中国建设银行',
+  '中国民生银行',
+  '中国光大银行',
   '中国银行',
   '招商银行',
-  '邮政储蓄',
   '交通银行',
   '兴业银行',
   '华夏银行',
-  '光大银行',
   '广发银行',
-  '民生银行',
   '平安银行',
   '中信银行',
   '浦发银行',
@@ -65,6 +93,34 @@ const List<String> _bankNames = [
   '渤海银行',
   '南京银行',
 ];
+
+/// 银行英文缩写（卡面 logo 文字，如 ICBC）：不是持卡人姓名，
+/// 不能当成持卡人拼音。持卡人拼音一定是带空格的姓名（如 ZHANG SAN）。
+const Set<String> _bankAbbreviations = {
+  'ICBC',
+  'ABC',
+  'CCB',
+  'BOC',
+  'CMB',
+  'PSBC',
+  'BCM',
+  'CIB',
+  'HXB',
+  'CEB',
+  'GDB',
+  'CMBC',
+  'PAB',
+  'SPDB',
+  'CITIC',
+  'BOB',
+  'BOS',
+  'CZB',
+  'NBCB',
+  'BOH',
+  'UNIONPAY',
+  'DEBIT',
+  'CREDIT',
+};
 
 /// 从卡号 BIN 识别发卡银行；对不上返回 null。
 String? bankNameFromBin(String cardNumber) {
@@ -76,22 +132,36 @@ String? bankNameFromBin(String cardNumber) {
 
 /// 银行卡解析：发卡银行（卡面文字或 BIN 识别）、卡号（Luhn 校验）、
 /// 持卡人姓名、有效期（月/年）。
+///
+/// 卡号取多路试认汇总的最优候选（见 [pickBestBankCardNumber]）：
+/// [extraAttempts] 是同一张照片其他方向试认的识别行（方向判断时
+/// 已有，不额外识别）；不传时只用本次识别行。
 class BankCardParser extends DocumentParser {
   @override
-  ParsedDocument parse(List<OcrLine> lines) {
+  ParsedDocument parse(
+    List<OcrLine> lines, {
+    List<List<OcrLine>> extraAttempts = const [],
+  }) {
     const typeKey = 'bank_card';
-    final cardHit = findBankCardNumber(lines);
+    // 多路汇总选号：各角度试认的数字候选串按 BIN + Luhn 排序取最优；
+    // 没有候选时退回单路查找（结果相同，都是 null）。
+    final cardHit = pickBestBankCardNumber([lines, ...extraAttempts]) ??
+        findBankCardNumber(lines);
 
-    // 银行名：先找卡面文字，再用 BIN 识别。
+    // 银行名：先找卡面全称文字，再找短名映射，最后用 BIN 识别。
     ({String value, double confidence})? bankHit;
     for (final line in lines) {
       final text = normalizeLine(line.text);
-      for (final name in _bankNames) {
+      for (final name in _bankFullNameList) {
         if (text.contains(name)) {
-          bankHit = (
-            value: name == '邮政储蓄' ? '中国邮政储蓄银行' : '中国$name',
-            confidence: line.confidence,
-          );
+          bankHit = (value: name, confidence: line.confidence);
+          break;
+        }
+      }
+      if (bankHit != null) break;
+      for (final entry in _bankFullNames.entries) {
+        if (text.contains(entry.key)) {
+          bankHit = (value: entry.value, confidence: line.confidence);
           break;
         }
       }
@@ -122,6 +192,9 @@ class BankCardParser extends DocumentParser {
     }
 
     // 持卡人姓名：卡面上全大写拼音行（如 ZHANG SAN），或“持卡人”标签后。
+    // 拼音姓名一定是带空格的两个词以上；银行 logo 缩写（如 ICBC）没有
+    // 空格、且在银行缩写表里，不能当成持卡人姓名（以前 ICBC 会被当成
+    // 持卡人，进而成为证件名称）。
     ({String value, double confidence})? holderHit;
     final holderLabel = valueAfterLabel(lines, ['持卡人']);
     if (holderLabel != null) {
@@ -129,7 +202,10 @@ class BankCardParser extends DocumentParser {
     } else {
       for (final line in lines) {
         final text = normalizeLine(line.text);
-        if (RegExp(r'^[A-Z][A-Z\s]{3,}$').hasMatch(text)) {
+        if (_bankAbbreviations.contains(text.replaceAll(' ', ''))) {
+          continue;
+        }
+        if (RegExp(r'^[A-Z]+ [A-Z\s]{2,}$').hasMatch(text)) {
           holderHit = (value: text, confidence: line.confidence);
           break;
         }

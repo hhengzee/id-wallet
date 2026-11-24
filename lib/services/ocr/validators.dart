@@ -104,6 +104,37 @@ String? validateEthnicity(String value) {
   return null;
 }
 
+/// 银行卡号合法长度：16 / 18 / 19 位（用户确认的三种长度）。
+const Set<int> validBankCardLengths = {16, 18, 19};
+
+/// 已知卡组织 BIN 前缀（用于多路试认候选排序：银联 62、Visa 4、
+/// 万事达 5 / 2221–2720、JCB 35、运通 34/37、Discover 6011/65、
+/// 大来 36/38/30）。只做“是否已知”的粗筛，不做发卡行识别。
+bool hasKnownCardBin(String digits) {
+  if (digits.isEmpty || !RegExp(r'^\d+$').hasMatch(digits)) return false;
+  if (digits.startsWith('62') ||
+      digits.startsWith('4') ||
+      digits.startsWith('35') ||
+      digits.startsWith('34') ||
+      digits.startsWith('37') ||
+      digits.startsWith('6011') ||
+      digits.startsWith('65') ||
+      digits.startsWith('36') ||
+      digits.startsWith('38') ||
+      digits.startsWith('30')) {
+    return true;
+  }
+  if (digits.startsWith('5') && digits.length >= 2) {
+    final second = digits.codeUnitAt(1) - 0x30;
+    if (second >= 1 && second <= 5) return true;
+  }
+  if (digits.startsWith('2') && digits.length >= 4) {
+    final first4 = int.tryParse(digits.substring(0, 4));
+    if (first4 != null && first4 >= 2221 && first4 <= 2720) return true;
+  }
+  return false;
+}
+
 /// Luhn 校验（银行卡号）。
 bool luhnCheck(String digits) {
   if (digits.isEmpty || !_isDigits(digits)) return false;
@@ -121,13 +152,17 @@ bool luhnCheck(String digits) {
   return sum % 10 == 0;
 }
 
-/// 校验银行卡号：13~19 位数字 + Luhn 校验。
+/// 校验银行卡号：16 / 18 / 19 位数字 + Luhn 校验。
+/// 校验只针对最终展示的号码（调用方须在号码定稿后再调，不要拿
+/// 中间候选串的结果往界面上贴——见第 5 条误报修复）。
 String? validateBankCardNumber(String raw) {
   final value = cleanNumber(raw);
   if (value.isEmpty) return '卡号为空';
   if (value.contains('�')) return '含有乱码，请核对';
   if (!_isDigits(value)) return '卡号应为数字';
-  if (value.length < 13 || value.length > 19) return '卡号应为 13~19 位';
+  if (!validBankCardLengths.contains(value.length)) {
+    return '卡号应为 16、18 或 19 位';
+  }
   if (!luhnCheck(value)) return '卡号校验未通过（Luhn）';
   return null;
 }

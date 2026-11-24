@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../models/document.dart';
+import '../screens/photo_viewer.dart';
 import '../services/document_repository.dart';
 import '../services/ocr/field_dedup.dart';
 import '../services/ocr/schemas.dart';
@@ -83,12 +84,12 @@ class WalletStack extends StatefulWidget {
     required this.expandedDocId,
     required this.typeName,
     required this.typeIcon,
-    required this.cardTitle,
     required this.onTapCard,
     required this.onCollapse,
     required this.onOpenDetail,
     required this.onDelete,
     required this.onReorder,
+    this.onPhotosChanged,
     this.photosLoader,
     this.topOffset = 0,
   });
@@ -115,7 +116,10 @@ class WalletStack extends StatefulWidget {
 
   final String Function(String) typeName;
   final String Function(String) typeIcon;
-  final String Function(DocumentRecord) cardTitle;
+
+  /// 展开面板里的照片被改标注/删除/裁剪后通知父级（首页重算照片数量，
+  /// 照片删光时信息面板不再预留照片区高度）。
+  final VoidCallback? onPhotosChanged;
 
   /// 点一张卡：展开它；已展开时点它：收起；展开时点别的卡：换到那张。
   final ValueChanged<DocumentRecord> onTapCard;
@@ -506,7 +510,7 @@ class _WalletStackState extends State<WalletStack>
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
-        title: Text('删除「${doc.label}」？'),
+        title: Text('删除「${widget.typeName(doc.typeId)}」？'),
         content: const Text('删除后证件信息和照片都会移除，此操作无法撤销。'),
         actions: [
           TextButton(
@@ -716,6 +720,7 @@ class _WalletStackState extends State<WalletStack>
                             doc: expandedDoc,
                             typeName: widget.typeName(expandedDoc.typeId),
                             photosLoader: widget.photosLoader,
+                            onPhotosChanged: widget.onPhotosChanged,
                             onOpenDetail: () =>
                                 widget.onOpenDetail(expandedDoc),
                             onCollapse: widget.onCollapse,
@@ -745,7 +750,6 @@ class _WalletStackState extends State<WalletStack>
         doc: doc,
         typeName: widget.typeName(doc.typeId),
         typeIcon: widget.typeIcon(doc.typeId),
-        title: widget.cardTitle(doc),
         heroTag: 'card-${doc.id}',
         onTap: () => widget.onTapCard(doc),
       ),
@@ -815,6 +819,7 @@ class _ExpandedInfo extends StatefulWidget {
     required this.typeName,
     required this.onOpenDetail,
     required this.onCollapse,
+    this.onPhotosChanged,
     this.photosLoader,
   });
 
@@ -822,6 +827,7 @@ class _ExpandedInfo extends StatefulWidget {
   final String typeName;
   final VoidCallback onOpenDetail;
   final VoidCallback onCollapse;
+  final VoidCallback? onPhotosChanged;
   final Future<List<DocumentPhoto>> Function(String docId)? photosLoader;
 
   @override
@@ -868,6 +874,23 @@ class _ExpandedInfoState extends State<_ExpandedInfo> {
     setState(() => _photos = photos);
   }
 
+  /// 点照片进全屏放大预览（第 4、8 条）：查看器里可横滑、双指缩放，
+  /// 改标注/删除后重载本面板照片并通知首页重算照片数量。
+  Future<void> _openPhotoViewer(int index) async {
+    await Navigator.of(context).push(
+      ApplePageRoute<void>(
+        builder: (context) => PhotoViewer(
+          photos: _photos,
+          initialIndex: index,
+          onPhotosChanged: () {
+            _loadPhotos();
+            widget.onPhotosChanged?.call();
+          },
+        ),
+      ),
+    );
+  }
+
   Future<void> _copy(String value) async {
     if (value.isEmpty) return;
     await Clipboard.setData(ClipboardData(text: value));
@@ -909,17 +932,23 @@ class _ExpandedInfoState extends State<_ExpandedInfo> {
 
   Future<void> _copyAll() async {
     final doc = widget.doc;
+    // 复制内容与字段列表一致（第 3 条修订 + 10:16 补充）：不含证件名称、
+    // 不含证件类型（卡片上已有），姓名最前、备注最后。
     final lines = <String>[
-      '证件类型：${widget.typeName}',
-      '证件名称：${doc.label}',
       if (doc.number.isNotEmpty) '证件号码：${doc.number}',
       if (doc.issueDate != null || doc.expiryDate != null)
         '有效期限：${formatPeriodRange(validityStartOf(issueDate: doc.issueDate, periodText: doc.fields['valid_period']), doc.expiryDate)}',
-      if (doc.notes.isNotEmpty) '备注：${doc.notes}',
     ];
-    for (final row in _dedupedRows()) {
+    final rows = _dedupedRows();
+    final nameKey = primaryNameFieldByType[doc.typeId];
+    final nameRow =
+        nameKey == null ? null : rows.where((r) => r.key == nameKey).firstOrNull;
+    if (nameRow != null) lines.add('${nameRow.label}：${nameRow.value}');
+    for (final row in rows) {
+      if (row.key == nameKey) continue;
       lines.add('${row.label}：${row.value}');
     }
+    if (doc.notes.isNotEmpty) lines.add('备注：${doc.notes}');
     await _copy(lines.join('\n'));
   }
 
@@ -927,6 +956,14 @@ class _ExpandedInfoState extends State<_ExpandedInfo> {
   Widget build(BuildContext context) {
     final doc = widget.doc;
     final theme = Theme.of(context);
+    // 合并后的字段顺序（第 7 条 + 10:13/10:16 补充）：姓名最前，其次
+    // 证件号码、有效期限，其余识别字段按 schema 顺序，备注最后。
+    final ocrRows = _dedupedRows();
+    final nameKey = primaryNameFieldByType[doc.typeId];
+    final nameRow = nameKey == null
+        ? null
+        : ocrRows.where((r) => r.key == nameKey).firstOrNull;
+    final restRows = ocrRows.where((r) => r.key != nameKey).toList();
     return GlassContainer(
       borderRadius: 20,
       blurSigma: 16,
@@ -938,7 +975,7 @@ class _ExpandedInfoState extends State<_ExpandedInfo> {
             children: [
               Expanded(
                 child: Text(
-                  doc.label,
+                  widget.typeName,
                   style: theme.textTheme.titleMedium?.copyWith(
                     fontWeight: FontWeight.w700,
                   ),
@@ -953,11 +990,14 @@ class _ExpandedInfoState extends State<_ExpandedInfo> {
               ),
             ],
           ),
-          // 照片横滑区：卡片封面下方叠放排布，向左滑动查看各张照片。
+          // 照片横滑区（第 8 条）：高度 128 → 76，只作缩略条——
+          // 点照片进全屏放大预览，横滑仍可切换正反面；省下的高度
+          // 让字段列表多露出一行。高度常量须与首页的 _photoStripHeight
+          // 保持一致（条带 76 + 圆点行与间距约 34 = 110）。
           if (_photos.isNotEmpty) ...[
             const SizedBox(height: 8),
             SizedBox(
-              height: 128,
+              height: 76,
               child: PageView.builder(
                 controller: _photoController,
                 itemCount: _photos.length,
@@ -969,7 +1009,7 @@ class _ExpandedInfoState extends State<_ExpandedInfo> {
                       right: i == _photos.length - 1 ? 0 : 10,
                     ),
                     child: GestureDetector(
-                      onTap: widget.onOpenDetail,
+                      onTap: () => _openPhotoViewer(i),
                       child: PressScale(
                         child: ClipRRect(
                           borderRadius: BorderRadius.circular(12),
@@ -1037,16 +1077,13 @@ class _ExpandedInfoState extends State<_ExpandedInfo> {
             child: ListView(
               padding: EdgeInsets.zero,
               children: [
-                FieldRow(
-                  label: '证件类型',
-                  value: widget.typeName,
-                  onCopy: () => _copy(widget.typeName),
-                ),
-                FieldRow(
-                  label: '证件名称',
-                  value: doc.label,
-                  onCopy: () => _copy(doc.label),
-                ),
+                // 姓名最前（没有姓名字段的证件类型直接从号码开始）。
+                if (nameRow != null)
+                  FieldRow(
+                    label: nameRow.label,
+                    value: nameRow.value,
+                    onCopy: () => _copy(nameRow.value),
+                  ),
                 FieldRow(
                   label: '证件号码',
                   value: doc.number.isEmpty
@@ -1086,17 +1123,18 @@ class _ExpandedInfoState extends State<_ExpandedInfo> {
                           ),
                         ),
                 ),
+                for (final row in restRows)
+                  FieldRow(
+                    label: row.label,
+                    value: row.value,
+                    onCopy: () => _copy(row.value),
+                  ),
+                // 备注最后。
                 if (doc.notes.isNotEmpty)
                   FieldRow(
                     label: '备注',
                     value: doc.notes,
                     onCopy: () => _copy(doc.notes),
-                  ),
-                for (final row in _dedupedRows())
-                  FieldRow(
-                    label: row.label,
-                    value: row.value,
-                    onCopy: () => _copy(row.value),
                   ),
               ],
             ),

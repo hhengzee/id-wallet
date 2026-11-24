@@ -49,6 +49,8 @@ dependencies:
     sdk: flutter
   share_plus: ^13.3.1
   gal: ^3.0.1
+  # 照片裁剪（纯 Dart、无原生代码）：上传时/上传后裁剪用。
+  image: ^4.3.0
 dev_dependencies:
   flutter_test:
     sdk: flutter

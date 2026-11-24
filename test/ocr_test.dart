@@ -3,6 +3,7 @@ import 'package:id_wallet/models/document.dart';
 import 'package:id_wallet/services/ocr/ocr_models.dart';
 import 'package:id_wallet/services/ocr/parser_registry.dart';
 import 'package:id_wallet/services/ocr/parsers/bank_card_parser.dart';
+import 'package:id_wallet/services/ocr/text_utils.dart';
 import 'package:id_wallet/services/ocr/type_detector.dart';
 import 'package:id_wallet/services/ocr/validators.dart';
 
@@ -57,8 +58,14 @@ void main() {
       expect(validateBankCardNumber('6222021234567890'), '卡号校验未通过（Luhn）');
     });
 
-    test('长度与字符', () {
-      expect(validateBankCardNumber('123456789012'), '卡号应为 13~19 位');
+    test('长度：只接受 16、18、19 位（第 5c 条）', () {
+      // 以下均为按 Luhn 算出的通用假卡号，与任何真实卡号无关。
+      expect(validateBankCardNumber('6225880123456783'), isNull);
+      expect(validateBankCardNumber('622588012345678904'), isNull);
+      expect(validateBankCardNumber('6225880123456789017'), isNull);
+      expect(validateBankCardNumber('62258801234567890'),
+          '卡号应为 16、18 或 19 位');
+      expect(validateBankCardNumber('123456789012'), '卡号应为 16、18 或 19 位');
       expect(validateBankCardNumber('6222 0212 3456 7894'), isNull);
     });
 
@@ -437,7 +444,7 @@ void main() {
       expect(applied.expiryDate, DateTime(2028, 9, 30));
     });
 
-    test('applyParsedToRecord 名称为空时识别到的姓名作为默认显示名字', () {
+    test('applyParsedToRecord 不再往 label 里填姓名（第 3 条修订）', () {
       final now = DateTime.now();
       final doc = DocumentRecord(
         id: '1',
@@ -451,7 +458,9 @@ void main() {
         lines(['姓名张三', '公民身份号码110101199001011237']),
       );
       final applied = applyParsedToRecord(doc, parsed);
-      expect(applied.label, '张三');
+      // label 原样透传（空就是空），姓名只进 fields，不再当证件名称。
+      expect(applied.label, '');
+      expect(applied.fields['name'], '张三');
     });
 
     test('applyParsedToRecord 已有名称时不被识别姓名覆盖', () {
@@ -482,12 +491,12 @@ void main() {
         lines(['姓名王小明', '签发日期2018年4月1日', '有效期至2028年3月31日']),
       );
       final applied = applyParsedToRecord(doc, parsed);
-      expect(applied.label, '王小明');
+      expect(applied.label, '');
       expect(applied.issueDate, DateTime(2018, 4, 1));
       expect(applied.expiryDate, DateTime(2028, 3, 31));
     });
 
-    test('applyParsedToRecord 银行卡用持卡人姓名作默认显示名字', () {
+    test('applyParsedToRecord 银行卡持卡人姓名只进 fields，不当 label', () {
       final now = DateTime.now();
       final doc = DocumentRecord(
         id: '1',
@@ -501,10 +510,11 @@ void main() {
         lines(['中国工商银行', '6222 0212 3456 7894', 'ZHANG SAN']),
       );
       final applied = applyParsedToRecord(doc, parsed);
-      expect(applied.label, 'ZHANG SAN');
+      expect(applied.label, '');
+      expect(applied.fields['holder_name'], 'ZHANG SAN');
     });
 
-    test('applyParsedToRecord 带校验问题的姓名不当默认显示名字', () {
+    test('applyParsedToRecord label 原样透传，不受解析字段影响', () {
       final now = DateTime.now();
       final doc = DocumentRecord(
         id: '1',
@@ -513,8 +523,8 @@ void main() {
         createdAt: now,
         updatedAt: now,
       );
-      // 绕过解析器 guard，直接构造带 issue 的 holder_name 字段，
-      // 验证映射层第二道防线。
+      // 直接构造带 issue 的 holder_name 字段：label 仍原样透传，
+      // 字段本身照常进 fields（校验问题由界面标橙，用户核对）。
       const parsed = ParsedDocument(
         typeKey: 'bank_card',
         fields: [
@@ -530,6 +540,7 @@ void main() {
       );
       final applied = applyParsedToRecord(doc, parsed);
       expect(applied.label, '');
+      expect(applied.fields['holder_name'], '1');
     });
   });
 
@@ -848,6 +859,121 @@ void main() {
         ]),
       );
       expect(parsed.valueOf('address'), '北京市东城区东华门大街1号');
+    });
+  });
+
+  group('银行卡多路汇总选号（第 5b 条）', () {
+    // 以下均为按 Luhn 算出的通用假卡号，与任何真实卡号无关。
+    // 19 位 BIN+Luhn 双过：6225880123456789017
+    // 19 位仅 Luhn 通过（61 开头，BIN 未知）：6111111111111111118
+    // 19 位 BIN 已知但 Luhn 不通过：622588012345678902
+    test('BIN+Luhn 双过者胜过仅 Luhn 通过的候选', () {
+      final best = pickBestBankCardNumber([
+        lines(['6111111111111111118'], confidence: 0.9),
+        lines(['6225880123456789017'], confidence: 0.6),
+      ]);
+      expect(best?.value, '6225880123456789017');
+    });
+
+    test('仅 Luhn 通过胜过 BIN 已知但 Luhn 不过的候选', () {
+      final best = pickBestBankCardNumber([
+        lines(['622588012345678902'], confidence: 0.9),
+        lines(['6111111111111111118'], confidence: 0.6),
+      ]);
+      expect(best?.value, '6111111111111111118');
+    });
+
+    test('17 位等非 16/18/19 位数字串不算卡号', () {
+      final best = pickBestBankCardNumber([
+        lines(['62258801234567890'], confidence: 0.9),
+      ]);
+      expect(best, isNull);
+    });
+
+    test('解析时汇总各路试认行选号，不只取最好的一路', () {
+      final parsed = parseOcr(
+        'bank_card',
+        lines(['中国工商银行', '6111111111111111118']),
+        extraAttempts: [
+          lines(['6225880123456789017'], confidence: 0.6),
+        ],
+      );
+      expect(parsed.valueOf('card_number'), '6225880123456789017');
+      expect(parsed.field('card_number')?.issue, isNull);
+    });
+  });
+
+  group('银行卡名与持卡人（第 3 条修订前置修复）', () {
+    test('招商银行不加“中国”前缀', () {
+      final parsed = parseOcr(
+        'bank_card',
+        lines(['招商银行', '6225880123456783', 'ZHANG SAN']),
+      );
+      expect(parsed.valueOf('bank_name'), '招商银行');
+    });
+
+    test('中国银行不拼成“中国中国银行”', () {
+      final parsed = parseOcr(
+        'bank_card',
+        lines(['中国银行', '6216600123456789', 'ZHANG SAN']),
+      );
+      expect(parsed.valueOf('bank_name'), '中国银行');
+    });
+
+    test('银行英文缩写不当持卡人姓名', () {
+      final parsed = parseOcr(
+        'bank_card',
+        lines(['中国工商银行', '6222021234567894', 'ICBC']),
+      );
+      expect(parsed.valueOf('holder_name'), isNull);
+      expect(parsed.valueOf('bank_name'), '中国工商银行');
+    });
+  });
+
+  group('合并后按最终值重算校验（第 5a 条）', () {
+    test('旧候选串的 Luhn issue 不带到合并后的正确号码上', () {
+      final stale = parseOcr(
+        'bank_card',
+        lines(['6222021234567890']),
+      );
+      expect(stale.field('card_number')?.issue, '卡号校验未通过（Luhn）');
+      final fixed = parseOcr(
+        'bank_card',
+        lines(['6222021234567894'], confidence: 0.95),
+      );
+      final merged = mergeParsed(stale, fixed);
+      expect(merged.valueOf('card_number'), '6222021234567894');
+      expect(merged.field('card_number')?.issue, isNull);
+    });
+
+    test('合并后仍不通过的号码保留 issue', () {
+      final a = parseOcr(
+        'bank_card',
+        lines(['6222021234567890']),
+      );
+      final b = parseOcr(
+        'bank_card',
+        lines(['6222021234567890']),
+      );
+      final merged = mergeParsed(a, b);
+      expect(merged.field('card_number')?.issue, '卡号校验未通过（Luhn）');
+    });
+  });
+
+  group('证件类型自动识别：银行卡弱信号（第 2 条）', () {
+    test('银行名 + 长数字串（Luhn 不过）+ VALID THRU 即判银行卡', () {
+      expect(
+        detectDocumentType([
+          '中国工商银行',
+          '622588012345678902',
+          'VALID THRU 09/28',
+        ]),
+        'bank_card',
+      );
+    });
+
+    test('只有银行名不够判银行卡', () {
+      expect(detectDocumentType(['中国工商银行']), isNull);
     });
   });
 }

@@ -19,6 +19,7 @@ class PhotoAddFlow {
     BuildContext context, {
     required Future<T?> Function() pick,
     required String progressLabel,
+    String failureTitle = '照片添加失败',
   }) async {
     var dialogShown = false;
     PhotoAddFailure? failure;
@@ -57,7 +58,7 @@ class PhotoAddFlow {
       await showDialog<void>(
         context: context,
         builder: (context) => AlertDialog(
-          title: const Text('照片添加失败'),
+          title: Text(failureTitle),
           content: Text(message),
           actions: [
             FilledButton(

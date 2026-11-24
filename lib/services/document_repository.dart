@@ -67,6 +67,27 @@ class DocumentRepository {
     return createMember(Member.seedPrimaryName);
   }
 
+  /// 主用户的真实姓名（第 6 条：银行卡持卡人姓名的默认值）：
+  /// - 主成员名字本身不是“我”时直接用它；
+  /// - 名字是自动建的“我”时，取该成员已存身份证件上的姓名；
+  /// - 都取不到返回 null（调用方留空，绝不把字面“我”填进持卡人姓名）。
+  Future<String?> primaryMemberRealName() async {
+    final primary = await getPrimaryMember();
+    if (primary == null) return null;
+    final memberName = primary.name.trim();
+    if (memberName.isNotEmpty && memberName != Member.seedPrimaryName) {
+      return memberName;
+    }
+    final docs = await _db.getAllDocuments();
+    for (final doc in docs) {
+      if (doc.memberId == primary.id && doc.typeId == 'id_card') {
+        final name = (doc.fields['name'] ?? '').trim();
+        if (name.isNotEmpty) return name;
+      }
+    }
+    return null;
+  }
+
   /// 创建成员：当前没有任何成员时，新成员自动成为主成员。
   Future<Member> createMember(String name) async {
     final members = await _db.getAllMembers();

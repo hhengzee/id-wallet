@@ -54,7 +54,7 @@ class _HomeScreenState extends State<HomeScreen> {
   static const double _infoHeight = 340;
 
   /// 展开面板有照片时额外加高的高度（照片横滑区 128 + 指示行与间距）。
-  static const double _photoStripHeight = 160;
+  static const double _photoStripHeight = 110;
   static const double _stackGap = 12;
 
   final _repo = DocumentRepository.instance;
@@ -368,9 +368,6 @@ class _HomeScreenState extends State<HomeScreen> {
     return t.isEmpty ? 'custom' : t.first.icon;
   }
 
-  /// 卡片左上角证件名（就是证件的显示名字；类型名在卡片右上角单独显示）。
-  String _cardTitle(DocumentRecord doc) => doc.label;
-
   void _toggleExpand(DocumentRecord doc) {
     setState(() {
       _expandedDocId = _expandedDocId == doc.id ? null : doc.id;
@@ -444,7 +441,7 @@ class _HomeScreenState extends State<HomeScreen> {
                               child: CupertinoSearchTextField(
                                 controller: _searchController,
                                 focusNode: _searchFocusNode,
-                                placeholder: '搜索证件名称或号码',
+                                placeholder: '搜索证件或号码',
                                 onChanged: (value) {
                                   setState(() => _query = value);
                                   _load();
@@ -579,7 +576,7 @@ class _HomeScreenState extends State<HomeScreen> {
                                 expandedDocId: _expandedDocId,
                                 typeName: _typeName,
                                 typeIcon: _typeIcon,
-                                cardTitle: _cardTitle,
+                                onPhotosChanged: _load,
                                 onTapCard: _toggleExpand,
                                 onCollapse: _collapse,
                                 onOpenDetail: _openDetail,

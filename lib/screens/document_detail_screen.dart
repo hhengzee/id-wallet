@@ -19,6 +19,7 @@ import '../widgets/document_card.dart';
 import '../widgets/field_row.dart';
 import '../widgets/glass.dart';
 import 'document_edit_screen.dart';
+import 'photo_viewer.dart';
 
 /// 证件详情：上半部分像卡片的正面（渐变卡 + 信息），下半部分是证件照片。
 class DocumentDetailScreen extends StatefulWidget {
@@ -172,7 +173,7 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
   Future<void> _openViewer(int index) async {
     await Navigator.of(context).push(
       ApplePageRoute(
-        builder: (_) => _PhotoViewer(
+        builder: (_) => PhotoViewer(
           photos: _photos,
           initialIndex: index,
           onPhotosChanged: _load,
@@ -200,19 +201,25 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
     );
   }
 
-  /// 复制全部信息：核心字段 + 去重后的识别字段，一行一条“标签：值”。
+  /// 复制全部信息：合并后的字段列表，一行一条“标签：值”
+  /// （姓名最前、备注最后；不含证件类型与证件名称，与界面列表一致）。
   Future<void> _copyAll() async {
-    final lines = <String>[
-      '证件类型：$_typeName',
-      '证件名称：${_doc.label}',
-      if (_doc.number.isNotEmpty) '证件号码：${_doc.number}',
-      if (_doc.issueDate != null || _doc.expiryDate != null)
-        '有效期限：${formatPeriodRange(validityStartOf(issueDate: _doc.issueDate, periodText: _doc.fields['valid_period']), _doc.expiryDate)}',
-      if (_doc.notes.isNotEmpty) '备注：${_doc.notes}',
-    ];
-    for (final row in _dedupedOcrRows()) {
+    final lines = <String>[];
+    final ocrRows = _dedupedOcrRows();
+    final nameKey = primaryNameFieldByType[_doc.typeId];
+    final nameRow = nameKey == null
+        ? null
+        : ocrRows.where((r) => r.key == nameKey).firstOrNull;
+    if (nameRow != null) lines.add('${nameRow.label}：${nameRow.value}');
+    if (_doc.number.isNotEmpty) lines.add('证件号码：${_doc.number}');
+    if (_doc.issueDate != null || _doc.expiryDate != null)
+      lines.add(
+          '有效期限：${formatPeriodRange(validityStartOf(issueDate: _doc.issueDate, periodText: _doc.fields['valid_period']), _doc.expiryDate)}');
+    for (final row in ocrRows) {
+      if (row.key == nameKey) continue;
       lines.add('${row.label}：${row.value}');
     }
+    if (_doc.notes.isNotEmpty) lines.add('备注：${_doc.notes}');
     await _copyText(lines.join('\n'));
   }
 
@@ -252,7 +259,7 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
       context: context,
       builder: (context) => AlertDialog(
         title: const Text('删除这张证件？'),
-        content: Text('将同时删除「${_doc.label}」的全部照片，此操作无法恢复。'),
+        content: Text('将同时删除「$_typeName」的全部照片，此操作无法恢复。'),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(context).pop(false),
@@ -277,12 +284,20 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    // 合并后的字段顺序（第 7 条 + 10:13/10:16 补充）：姓名最前，其次
+    // 证件号码、有效期限，其余识别字段按 schema 顺序，备注最后。
+    final ocrRows = _dedupedOcrRows();
+    final nameKey = primaryNameFieldByType[_doc.typeId];
+    final nameRow = nameKey == null
+        ? null
+        : ocrRows.where((r) => r.key == nameKey).firstOrNull;
+    final restRows = ocrRows.where((r) => r.key != nameKey).toList();
     return Scaffold(
       appBar: AppBar(
         backgroundColor: Colors.transparent,
         surfaceTintColor: Colors.transparent,
         flexibleSpace: frostedBarBackground(context),
-        title: Text(_doc.label, style: AppText.title(context)),
+        title: Text(_typeName, style: AppText.title(context)),
         actions: [
           Builder(
             builder: (buttonContext) => IconButton(
@@ -293,7 +308,7 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
                   : () => PhotoShare.sharePhotos(
                         buttonContext,
                         _photos.map((p) => p.path).toList(),
-                        subject: _doc.label,
+                        subject: _typeName,
                       ),
             ),
           ),
@@ -319,23 +334,16 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
                   doc: _doc,
                   typeName: _typeName,
                   typeIcon: _typeIcon,
-                  title: _doc.label,
                   showNumber: _showNumber,
                   heroTag: 'card-${_doc.id}',
                 ),
                 const SizedBox(height: 20),
-                // 信息列表（iOS 分组列表风格）。
+                // 信息列表（iOS 分组列表风格；第 7 条）：核心字段与识别字段
+                // 合并成一段连续列表，不再分“识别信息”区；姓名最前，其次
+                // 证件号码、有效期限，其余识别字段按 schema 顺序，备注最后；
+                // 证件类型不显示（卡片上已有），证件名称字段已去掉。
                 _infoCard(context, [
-                  FieldRow(
-                    label: '证件类型',
-                    value: _typeName,
-                    onCopy: () => _copyText(_typeName),
-                  ),
-                  FieldRow(
-                    label: '证件名称',
-                    value: _doc.label,
-                    onCopy: () => _copyText(_doc.label),
-                  ),
+                  if (nameRow != null) _ocrFieldRowWidget(nameRow),
                   FieldRow(
                     label: '证件号码',
                     value: _showNumber
@@ -382,6 +390,7 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
                         ? null
                         : expiryText(_doc.expiryDate),
                   ),
+                  for (final row in restRows) _ocrFieldRowWidget(row),
                   if (_doc.notes.isNotEmpty)
                     FieldRow(
                       label: '备注',
@@ -389,18 +398,6 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
                       onCopy: () => _copyText(_doc.notes),
                     ),
                 ]),
-                // OCR 结构化识别字段（有问题的字段橙色报错）。
-                if (_doc.fields.isNotEmpty) ...[
-                  const SizedBox(height: 24),
-                  Text(
-                    '识别信息',
-                    style: AppText.headline(context),
-                  ),
-                  const SizedBox(height: 12),
-                  _infoCard(context, [
-                    for (final entry in _ocrFieldRows()) entry,
-                  ]),
-                ],
                 const SizedBox(height: 20),
                 // 信息列表最下方的“复制全部 / 修改”按钮。
                 Row(
@@ -508,25 +505,21 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
     );
   }
 
-  /// OCR 识别字段行（按类型字段顺序，已去重）：值有问题时整行橙色
+  /// 一行 OCR 识别字段（按类型字段顺序，已去重）：值有问题时整行橙色
   /// （数据校验，不是识别区分；识别结果直接填入，不标“待确认”）。
-  List<Widget> _ocrFieldRows() {
+  Widget _ocrFieldRowWidget(DisplayFieldRow row) {
     final schema =
         documentFieldSchemas[_doc.typeId] ?? genericFieldSchema;
-    final rows = <Widget>[];
-    for (final row in _dedupedOcrRows()) {
-      final def = schema.where((d) => d.key == row.key).firstOrNull;
-      final issue = def == null
-          ? null
-          : validateParsedValue(_doc.typeId, def, row.value);
-      rows.add(FieldRow(
-        label: row.label,
-        value: row.value,
-        issue: issue,
-        onCopy: () => _copyText(row.value),
-      ));
-    }
-    return rows;
+    final def = schema.where((d) => d.key == row.key).firstOrNull;
+    final issue = def == null
+        ? null
+        : validateParsedValue(_doc.typeId, def, row.value);
+    return FieldRow(
+      label: row.label,
+      value: row.value,
+      issue: issue,
+      onCopy: () => _copyText(row.value),
+    );
   }
 
   Widget _infoCard(BuildContext context, List<Widget> rows) {
@@ -534,193 +527,6 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
       borderRadius: 14,
       blurSigma: 14,
       child: Column(children: rows),
-    );
-  }
-}
-
-/// 照片全屏查看：左右滑动切换，双指缩放，支持改标注与删除。
-class _PhotoViewer extends StatefulWidget {
-  const _PhotoViewer({
-    required this.photos,
-    required this.initialIndex,
-    required this.onPhotosChanged,
-  });
-
-  final List<DocumentPhoto> photos;
-  final int initialIndex;
-  final VoidCallback onPhotosChanged;
-
-  @override
-  State<_PhotoViewer> createState() => _PhotoViewerState();
-}
-
-class _PhotoViewerState extends State<_PhotoViewer> {
-  final _repo = DocumentRepository.instance;
-  late final PageController _controller;
-  late int _index;
-
-  @override
-  void initState() {
-    super.initState();
-    _index = widget.initialIndex;
-    _controller = PageController(initialPage: widget.initialIndex);
-  }
-
-  @override
-  void dispose() {
-    _controller.dispose();
-    super.dispose();
-  }
-
-  List<DocumentPhoto> get _photos => widget.photos;
-
-  Future<void> _rename() async {
-    final photo = _photos[_index];
-    final controller = TextEditingController(text: photo.label);
-    final label = await showDialog<String>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('照片标注'),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          maxLength: 10,
-          decoration: const InputDecoration(hintText: '如：正面、反面'),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () =>
-                Navigator.of(context).pop(controller.text.trim()),
-            child: const Text('保存'),
-          ),
-        ],
-      ),
-    );
-    controller.dispose();
-    if (label == null || label.isEmpty) return;
-    await _repo.renamePhoto(photo, label);
-    widget.onPhotosChanged();
-    if (mounted) Navigator.of(context).pop();
-  }
-
-  Future<void> _delete() async {
-    final photo = _photos[_index];
-    final confirm = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('删除这张照片？'),
-        content: const Text('照片文件将从本机删除，无法恢复。'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            style: FilledButton.styleFrom(
-              backgroundColor: Theme.of(context).colorScheme.error,
-            ),
-            onPressed: () => Navigator.of(context).pop(true),
-            child: const Text('删除'),
-          ),
-        ],
-      ),
-    );
-    if (confirm != true) return;
-    await _repo.deletePhoto(photo);
-    widget.onPhotosChanged();
-    if (mounted) Navigator.of(context).pop();
-  }
-
-  Future<void> _shareCurrent(BuildContext buttonContext) async {
-    final photo = _photos[_index];
-    await PhotoShare.sharePhotos(buttonContext, [photo.path]);
-  }
-
-  Future<void> _saveCurrent() async {
-    final photo = _photos[_index];
-    try {
-      final saved = await PhotoShare.saveToAlbum(photo.path);
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(saved
-              ? '已保存到相册'
-              : '没有相册写入权限，请在系统设置里允许后重试'),
-        ),
-      );
-    } catch (_) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('保存失败，请重试')),
-      );
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: Colors.black,
-      appBar: AppBar(
-        backgroundColor: Colors.black,
-        foregroundColor: Colors.white,
-        title: Text('${_index + 1} / ${_photos.length}'),
-        actions: [
-          Builder(
-            builder: (buttonContext) => IconButton(
-              tooltip: '分享',
-              icon: const Icon(Icons.share_outlined),
-              onPressed: () => _shareCurrent(buttonContext),
-            ),
-          ),
-          IconButton(
-            tooltip: '保存到相册',
-            icon: const Icon(Icons.download_outlined),
-            onPressed: _saveCurrent,
-          ),
-          IconButton(
-            tooltip: '改标注',
-            icon: const Icon(Icons.edit_outlined),
-            onPressed: _rename,
-          ),
-          IconButton(
-            tooltip: '删除',
-            icon: const Icon(Icons.delete_outlined),
-            onPressed: _delete,
-          ),
-        ],
-      ),
-      body: PageView.builder(
-        controller: _controller,
-        itemCount: _photos.length,
-        onPageChanged: (i) => setState(() => _index = i),
-        itemBuilder: (context, i) {
-          final photo = _photos[i];
-          return Column(
-            children: [
-              Expanded(
-                child: InteractiveViewer(
-                  minScale: 1,
-                  maxScale: 4,
-                  child: Center(
-                    child: Image.file(File(photo.path)),
-                  ),
-                ),
-              ),
-              Padding(
-                padding: const EdgeInsets.only(bottom: 32, top: 8),
-                child: Text(
-                  photo.label,
-                  style: const TextStyle(color: Colors.white70, fontSize: 15),
-                ),
-              ),
-            ],
-          );
-        },
-      ),
     );
   }
 }
