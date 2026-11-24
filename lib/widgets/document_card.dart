@@ -19,6 +19,8 @@ IconData iconForType(String iconKey) {
       return Icons.health_and_safety_outlined;
     case 'household':
       return Icons.home_outlined;
+    case 'insurance':
+      return Icons.shield_outlined;
     case 'custom':
     default:
       return Icons.folder_outlined;

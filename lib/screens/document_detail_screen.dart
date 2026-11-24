@@ -1,5 +1,3 @@
-import 'dart:io';
-
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -18,6 +16,7 @@ import '../widgets/apple_design.dart';
 import '../widgets/document_card.dart';
 import '../widgets/field_row.dart';
 import '../widgets/glass.dart';
+import '../widgets/photo_image.dart';
 import 'document_edit_screen.dart';
 import 'photo_viewer.dart';
 
@@ -38,7 +37,25 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
   List<DocumentPhoto> _photos = [];
   List<DocumentType> _types = [];
   bool _showNumber = false;
+
+  /// 安全码默认打码（第 2 条）：与证件号码同款眼睛切换。
+  bool _showSecurityCode = false;
   bool _loading = true;
+
+  /// 期限区段标题与期限字段文本（第 7 条）：有期限字段的类型用该字段
+  /// 的标签（保险“保险期”，其余“有效期限”）；没有期限字段的类型
+  /// 仍显示“有效期限”、取数为空（只按 issueDate/expiryDate 展示）。
+  String get _periodLabel {
+    final key = periodFieldKey(_doc.typeId);
+    if (key == null) return '有效期限';
+    return defOf(_doc.typeId, key).label;
+  }
+
+  String? get _periodText {
+    final key = periodFieldKey(_doc.typeId);
+    if (key == null) return null;
+    return _doc.fields[key];
+  }
 
   @override
   void initState() {
@@ -214,7 +231,7 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
     if (_doc.number.isNotEmpty) lines.add('证件号码：${_doc.number}');
     if (_doc.issueDate != null || _doc.expiryDate != null)
       lines.add(
-          '有效期限：${formatPeriodRange(validityStartOf(issueDate: _doc.issueDate, periodText: _doc.fields['valid_period']), _doc.expiryDate)}');
+          '$_periodLabel：${formatPeriodRange(validityStartOf(issueDate: _doc.issueDate, periodText: _periodText), _doc.expiryDate)}');
     for (final row in ocrRows) {
       if (row.key == nameKey) continue;
       lines.add('${row.label}：${row.value}');
@@ -363,13 +380,15 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
                                 () => _showNumber = !_showNumber),
                           ),
                   ),
-                  // 有效期限是一个字段：[开始日期] — [结束日期]。
+                  // 期限是一个字段：[开始日期] — [结束日期]。
+                  // 标题与取数按类型走 periodFieldKey：保险叫“保险期”
+                  // （insurance_period），其余叫“有效期限”。
                   FieldRow(
-                    label: '有效期限',
+                    label: _periodLabel,
                     value: formatPeriodRange(
                       validityStartOf(
                         issueDate: _doc.issueDate,
-                        periodText: _doc.fields['valid_period'],
+                        periodText: _periodText,
                       ),
                       _doc.expiryDate,
                     ),
@@ -379,7 +398,7 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
                         : () => _copyText(formatPeriodRange(
                               validityStartOf(
                                 issueDate: _doc.issueDate,
-                                periodText: _doc.fields['valid_period'],
+                                periodText: _periodText,
                               ),
                               _doc.expiryDate,
                             )),
@@ -473,8 +492,8 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
                           children: [
                             ClipRRect(
                               borderRadius: BorderRadius.circular(10),
-                              child: Image.file(
-                                File(photo.path),
+                              child: PhotoImage(
+                                path: photo.path,
                                 fit: BoxFit.cover,
                               ),
                             ),
@@ -507,6 +526,7 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
 
   /// 一行 OCR 识别字段（按类型字段顺序，已去重）：值有问题时整行橙色
   /// （数据校验，不是识别区分；识别结果直接填入，不标“待确认”）。
+  /// 安全码（第 2 条）默认打码，点眼睛才显示明文，复制仍复制原值。
   Widget _ocrFieldRowWidget(DisplayFieldRow row) {
     final schema =
         documentFieldSchemas[_doc.typeId] ?? genericFieldSchema;
@@ -514,6 +534,22 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
     final issue = def == null
         ? null
         : validateParsedValue(_doc.typeId, def, row.value);
+    if (row.key == 'security_code') {
+      return FieldRow(
+        label: row.label,
+        value: _showSecurityCode ? row.value : '•' * row.value.length,
+        issue: issue,
+        onCopy: () => _copyText(row.value),
+        trailing: FieldRow.compactIconButton(
+          tooltip: _showSecurityCode ? '隐藏安全码' : '显示安全码',
+          icon: _showSecurityCode
+              ? Icons.visibility_off_outlined
+              : Icons.visibility_outlined,
+          onPressed: () =>
+              setState(() => _showSecurityCode = !_showSecurityCode),
+        ),
+      );
+    }
     return FieldRow(
       label: row.label,
       value: row.value,

@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import '../models/document.dart';
 import '../services/document_repository.dart';
 import '../services/photo_share.dart';
+import '../widgets/photo_image.dart';
 
 /// 全屏照片查看器（第 4 条）：横滑切换多张照片，双指缩放查看
 /// （[InteractiveViewer]，1–4 倍），底部显示当前照片标注。
@@ -149,11 +150,27 @@ class _PhotoViewerState extends State<PhotoViewer> {
 
   Future<void> _shareCurrent(BuildContext buttonContext) async {
     final photo = _photos[_index];
+    // 第 8 条：文件已丢失时不调分享（XFile 指向不存在的文件会报错），
+    // 提示用户删除后重新上传。
+    if (!File(photo.path).existsSync()) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('照片文件已丢失，无法分享，可删除后重新上传')),
+      );
+      return;
+    }
     await PhotoShare.sharePhotos(buttonContext, [photo.path]);
   }
 
   Future<void> _saveCurrent() async {
     final photo = _photos[_index];
+    if (!File(photo.path).existsSync()) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('照片文件已丢失，无法保存，可删除后重新上传')),
+      );
+      return;
+    }
     try {
       final saved = await PhotoShare.saveToAlbum(photo.path);
       if (!mounted) return;
@@ -224,7 +241,7 @@ class _PhotoViewerState extends State<PhotoViewer> {
                   minScale: 1,
                   maxScale: 4,
                   child: Center(
-                    child: Image.file(File(photo.path)),
+                    child: PhotoImage(path: photo.path),
                   ),
                 ),
               ),

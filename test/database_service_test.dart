@@ -163,6 +163,75 @@ void main() {
     await db.close();
   }
 
+  /// 建一个 v4 结构的库：v3 结构 + members 表与 member_id 列，
+  /// 但没有“保险”类型（v5 才补）。
+  Future<void> createV4Database(List<Map<String, Object?>> docs) async {
+    final db = await databaseFactory.openDatabase(
+      dbPath,
+      options: OpenDatabaseOptions(
+        version: 4,
+        onCreate: (db, version) async {
+          await db.execute('''
+            CREATE TABLE document_types (
+              id TEXT PRIMARY KEY,
+              name TEXT NOT NULL,
+              icon TEXT NOT NULL,
+              is_builtin INTEGER NOT NULL DEFAULT 0,
+              sort_order INTEGER NOT NULL DEFAULT 0
+            )
+          ''');
+          await db.execute('''
+            CREATE TABLE members (
+              id TEXT PRIMARY KEY,
+              name TEXT NOT NULL,
+              is_primary INTEGER NOT NULL DEFAULT 0,
+              created_at INTEGER NOT NULL
+            )
+          ''');
+          await db.execute('''
+            CREATE TABLE documents (
+              id TEXT PRIMARY KEY,
+              type_id TEXT NOT NULL,
+              label TEXT NOT NULL,
+              number TEXT NOT NULL DEFAULT '',
+              issue_date INTEGER,
+              expiry_date INTEGER,
+              notes TEXT NOT NULL DEFAULT '',
+              fields_json TEXT NOT NULL DEFAULT '{}',
+              ocr_text TEXT,
+              created_at INTEGER NOT NULL,
+              updated_at INTEGER NOT NULL,
+              sort_order INTEGER NOT NULL DEFAULT 0,
+              member_id TEXT,
+              FOREIGN KEY (type_id) REFERENCES document_types (id)
+            )
+          ''');
+          await db.execute('''
+            CREATE TABLE photos (
+              id TEXT PRIMARY KEY,
+              document_id TEXT NOT NULL,
+              path TEXT NOT NULL,
+              label TEXT NOT NULL DEFAULT '',
+              created_at INTEGER NOT NULL,
+              FOREIGN KEY (document_id) REFERENCES documents (id) ON DELETE CASCADE
+            )
+          ''');
+        },
+      ),
+    );
+    await db.insert('document_types', {
+      'id': 'id_card',
+      'name': '身份证',
+      'icon': 'id',
+      'is_builtin': 1,
+      'sort_order': 1,
+    });
+    for (final doc in docs) {
+      await db.insert('documents', doc);
+    }
+    await db.close();
+  }
+
   test('v3 升级到 v4：有证件时建一位主成员“我”，老证件全归他', () async {
     await createV3Database([
       docRow('A', 3000),
@@ -187,6 +256,29 @@ void main() {
 
     final service = DatabaseService.instance;
     expect(await service.getAllMembers(), isEmpty);
+  });
+
+  test('v4 升级到 v5：补插内置类型“保险”，老证件不受影响', () async {
+    await createV4Database([docRow('A', 3000)]);
+
+    final service = DatabaseService.instance;
+    final types = await service.getAllTypes();
+    final insurance =
+        types.where((t) => t.id == 'insurance').toList();
+    expect(insurance, hasLength(1));
+    expect(insurance.first.name, '保险');
+    expect(insurance.first.icon, 'insurance');
+    expect(insurance.first.isBuiltin, isTrue);
+    expect(insurance.first.sortOrder, 7);
+    // 老证件还在。
+    expect((await service.getAllDocuments()).map((d) => d.id), ['A']);
+
+    // 模拟重启再打开一次：补插幂等，不重复建。
+    final db = await service.database;
+    await db.close();
+    service.debugReset();
+    final typesAgain = await service.getAllTypes();
+    expect(typesAgain.where((t) => t.id == 'insurance'), hasLength(1));
   });
 
   test('reorderDocuments 改顺序后，重新打开仍是新顺序', () async {

@@ -3,6 +3,7 @@ import 'package:id_wallet/models/document.dart';
 import 'package:id_wallet/services/ocr/ocr_models.dart';
 import 'package:id_wallet/services/ocr/parser_registry.dart';
 import 'package:id_wallet/services/ocr/parsers/bank_card_parser.dart';
+import 'package:id_wallet/services/ocr/schemas.dart';
 import 'package:id_wallet/services/ocr/text_utils.dart';
 import 'package:id_wallet/services/ocr/type_detector.dart';
 import 'package:id_wallet/services/ocr/validators.dart';
@@ -305,6 +306,151 @@ void main() {
         lines(['中国工商银行', '6222 0212 3456 7894', '持卡人 ZHANG SAN']),
       );
       expect(parsed.valueOf('holder_name'), 'ZHANG SAN');
+    });
+  });
+
+  group('卡组织识别（第 1 条）', () {
+    test('BIN 前缀识别各卡组织', () {
+      expect(
+          parseOcr('bank_card', lines(['6200000000000005']))
+              .valueOf('card_scheme'),
+          '银联');
+      expect(
+          parseOcr('bank_card', lines(['4111111111111111']))
+              .valueOf('card_scheme'),
+          'Visa');
+      expect(
+          parseOcr('bank_card', lines(['5100000000000008']))
+              .valueOf('card_scheme'),
+          '万事达');
+      expect(
+          parseOcr('bank_card', lines(['2221000000000009']))
+              .valueOf('card_scheme'),
+          '万事达');
+      expect(
+          parseOcr('bank_card', lines(['3530111333300000']))
+              .valueOf('card_scheme'),
+          'JCB');
+      expect(
+          parseOcr('bank_card', lines(['3400000000000000']))
+              .valueOf('card_scheme'),
+          '美国运通');
+      expect(
+          parseOcr('bank_card', lines(['6011000000000004']))
+              .valueOf('card_scheme'),
+          'Discover');
+    });
+
+    test('BIN 对不上时用卡面标志文字', () {
+      final visa = parseOcr(
+        'bank_card',
+        lines(['9999 9999 9999 9999', 'VISA']),
+      );
+      expect(visa.valueOf('card_scheme'), 'Visa');
+      final unionpay = parseOcr(
+        'bank_card',
+        lines(['9999 9999 9999 9999', 'UnionPay']),
+      );
+      expect(unionpay.valueOf('card_scheme'), '银联');
+    });
+
+    test('两路不一致时以 BIN 为准', () {
+      final parsed = parseOcr(
+        'bank_card',
+        lines(['4111111111111111', 'Mastercard']),
+      );
+      expect(parsed.valueOf('card_scheme'), 'Visa');
+    });
+
+    test('两路都认不到留空，不猜', () {
+      final parsed = parseOcr(
+        'bank_card',
+        lines(['9999 9999 9999 9999']),
+      );
+      expect(parsed.valueOf('card_scheme'), isNull);
+    });
+
+    test('卡组织校验：只能是已知可选项', () {
+      expect(validateCardScheme('银联'), isNull);
+      expect(validateCardScheme('Visa'), isNull);
+      expect(validateCardScheme('银联卡'), isNotNull);
+    });
+  });
+
+  group('卡类识别（第 3 条）', () {
+    test('借记/DEBIT/储蓄卡 → 储蓄卡；贷记/信用卡/CREDIT → 信用卡', () {
+      expect(
+          parseOcr('bank_card', lines(['借记卡', '6222 0212 3456 7894']))
+              .valueOf('card_type'),
+          '储蓄卡');
+      expect(
+          parseOcr('bank_card', lines(['DEBIT', '6222 0212 3456 7894']))
+              .valueOf('card_type'),
+          '储蓄卡');
+      expect(
+          parseOcr('bank_card', lines(['贷记卡', '6222 0212 3456 7894']))
+              .valueOf('card_type'),
+          '信用卡');
+      expect(
+          parseOcr('bank_card', lines(['CREDIT', '6222 0212 3456 7894']))
+              .valueOf('card_type'),
+          '信用卡');
+    });
+
+    test('认不到留空，不用 BIN 猜', () {
+      final parsed = parseOcr(
+        'bank_card',
+        lines(['6222 0212 3456 7894']),
+      );
+      expect(parsed.valueOf('card_type'), isNull);
+    });
+
+    test('卡类校验：只能是储蓄卡 / 信用卡', () {
+      expect(validateCardType('储蓄卡'), isNull);
+      expect(validateCardType('信用卡'), isNull);
+      expect(validateCardType('借记卡'), isNotNull);
+    });
+  });
+
+  group('安全码识别（第 2 条）', () {
+    test('CVV 同行数字', () {
+      final parsed = parseOcr(
+        'bank_card',
+        lines(['6222 0212 3456 7894', 'CVV 123']),
+      );
+      expect(parsed.valueOf('security_code'), '123');
+    });
+
+    test('CVV 标签在上一行、数字在下一行', () {
+      final parsed = parseOcr(
+        'bank_card',
+        lines(['6222 0212 3456 7894', 'CVV', '456']),
+      );
+      expect(parsed.valueOf('security_code'), '456');
+    });
+
+    test('签名条“1234 567”取最后一段 3 位数', () {
+      final parsed = parseOcr(
+        'bank_card',
+        lines(['6222 0212 3456 7894', 'CVV 1234 567']),
+      );
+      expect(parsed.valueOf('security_code'), '567');
+    });
+
+    test('没有 CVV 标签留空', () {
+      final parsed = parseOcr(
+        'bank_card',
+        lines(['6222 0212 3456 7894']),
+      );
+      expect(parsed.valueOf('security_code'), isNull);
+    });
+
+    test('安全码校验：3 或 4 位数字', () {
+      expect(validateSecurityCode('123'), isNull);
+      expect(validateSecurityCode('1234'), isNull);
+      expect(validateSecurityCode('12'), isNotNull);
+      expect(validateSecurityCode('12345'), isNotNull);
+      expect(validateSecurityCode('12a'), isNotNull);
     });
   });
 
@@ -974,6 +1120,158 @@ void main() {
 
     test('只有银行名不够判银行卡', () {
       expect(detectDocumentType(['中国工商银行']), isNull);
+    });
+  });
+
+  group('保险解析（第 7 条）', () {
+    // 通用假数据：示例公司名、张三、测试车牌，不含任何真实信息。
+    List<OcrLine> carPolicyLines() => lines([
+          '保单名称机动车交通事故责任强制保险',
+          '保险单号PD202600000001',
+          '保险人示例财产保险股份有限公司',
+          '被保险人张三',
+          '公民身份号码110101199001011237',
+          '车牌号京A12345',
+          '保险期间2026年01月01日零时起 至 2027年01月01日二十四时止',
+          '保险费1234.56元',
+        ]);
+
+    test('车险：保单名称/保险方/被保险方/保险期/保险费/车牌都认出', () {
+      final parsed = parseOcr('insurance', carPolicyLines());
+      expect(parsed.valueOf('policy_name'), '机动车交通事故责任强制保险');
+      expect(parsed.valueOf('insurer'), '示例财产保险股份有限公司');
+      expect(parsed.valueOf('insured'), '张三');
+      expect(parsed.valueOf('insurance_period'),
+          '2026年01月01日 — 2027年01月01日');
+      expect(parsed.valueOf('premium'), '1234.56元');
+      expect(parsed.valueOf('plate_number'), '京A12345');
+      expect(parsed.field('insurance_period')?.issue, isNull);
+      expect(parsed.field('plate_number')?.issue, isNull);
+    });
+
+    test('保险方不取成被保险人：公司名正则兜底', () {
+      final parsed = parseOcr(
+        'insurance',
+        lines([
+          '示例财产保险股份有限公司',
+          '被保险人张三',
+          '保险期间2026年1月1日 至 2027年1月1日',
+        ]),
+      );
+      expect(parsed.valueOf('insurer'), '示例财产保险股份有限公司');
+      expect(parsed.valueOf('insured'), '张三');
+    });
+
+    test('非车险不产出车牌字段', () {
+      final parsed = parseOcr(
+        'insurance',
+        lines([
+          '保单名称示例健康保险',
+          '保险人示例人寿保险股份有限公司',
+          '被保险人张三',
+          '保险期间2026年1月1日 至 2027年1月1日',
+          '保险费500.00元',
+        ]),
+      );
+      expect(parsed.valueOf('policy_name'), '示例健康保险');
+      expect(parsed.valueOf('premium'), '500.00元');
+      expect(parsed.field('plate_number'), isNull);
+    });
+
+    test('保险期拆行：“自起始日起 / 至截止日止”跨行拼回', () {
+      final parsed = parseOcr(
+        'insurance',
+        lines([
+          '保单名称机动车交通事故责任强制保险',
+          '保险期间自2026年1月1日起',
+          '至2027年1月1日止',
+          '车牌号京A12345',
+        ]),
+      );
+      expect(parsed.valueOf('insurance_period'),
+          '2026年01月01日 — 2027年01月01日');
+    });
+
+    test('保险金额是保额、不当保费', () {
+      final parsed = parseOcr(
+        'insurance',
+        lines([
+          '保单名称示例健康保险',
+          '保险金额100000.00元',
+          '保险费500.00元',
+        ]),
+      );
+      expect(parsed.valueOf('premium'), '500.00元');
+    });
+
+    test('保险期截止日接进到期提醒（expiryDate/issueDate）', () {
+      final now = DateTime.now();
+      final doc = DocumentRecord(
+        id: '1',
+        typeId: 'insurance',
+        label: '保险',
+        createdAt: now,
+        updatedAt: now,
+      );
+      final parsed = parseOcr('insurance', carPolicyLines());
+      final applied = applyParsedToRecord(doc, parsed);
+      expect(applied.expiryDate, DateTime(2027, 1, 1));
+      expect(applied.issueDate, DateTime(2026, 1, 1));
+      expect(applied.fields['policy_name'], '机动车交通事故责任强制保险');
+      // 保险没有固定号码字段，number 不填。
+      expect(applied.number, isEmpty);
+    });
+
+    test('periodFieldKey：保险是 insurance_period，其余沿用 valid_period', () {
+      expect(periodFieldKey('insurance'), 'insurance_period');
+      expect(periodFieldKey('id_card'), 'valid_period');
+      expect(periodFieldKey('bank_card'), isNull);
+      expect(periodFieldKey('household'), isNull);
+    });
+  });
+
+  group('车牌校验（第 7 条，宽松）', () {
+    test('普通车牌与新能源车牌通过', () {
+      expect(validatePlateNumber('京A12345'), isNull);
+      expect(validatePlateNumber('沪D123456'), isNull);
+    });
+
+    test('格式不对只标请核对（不卡保存）', () {
+      expect(validatePlateNumber('京A1234'), '车牌格式可能不正确，请核对');
+      expect(validatePlateNumber('ABC123'), '车牌格式可能不正确，请核对');
+    });
+  });
+
+  group('证件类型自动识别：保险（第 7 条）', () {
+    test('保单（含被保险人身份证号）判保险，不判身份证', () {
+      expect(
+        detectDocumentType([
+          '机动车交通事故责任强制保险',
+          '保单号PD202600000001',
+          '示例财产保险股份有限公司',
+          '被保险人张三',
+          '110101199001011237',
+          '保险期间2026年1月1日 至 2027年1月1日',
+          '保险费1234.56元',
+        ]),
+        'insurance',
+      );
+    });
+
+    test('社保卡的“社会保险”不判成保单', () {
+      expect(
+        detectDocumentType([
+          '中华人民共和国社会保障卡',
+          '社会保障号码110101199001011237',
+          '社会保险',
+          '发卡机构示例市社会保障局',
+        ]),
+        'social_security',
+      );
+    });
+
+    test('“保单”是强信号，单字即判保险', () {
+      expect(detectDocumentType(['保单']), 'insurance');
     });
   });
 }

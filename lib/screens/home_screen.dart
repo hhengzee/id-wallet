@@ -53,8 +53,10 @@ class _HomeScreenState extends State<HomeScreen> {
   /// 展开信息面板的高度（内容多时内部滚动；超出可用空间时堆叠会压矮它）。
   static const double _infoHeight = 340;
 
-  /// 展开面板有照片时额外加高的高度（照片横滑区 128 + 指示行与间距）。
-  static const double _photoStripHeight = 110;
+  /// 展开面板有照片时额外加高的高度（照片横滑区约 100 + 指示行与间距
+  /// 约 34 = 134，以 390px 宽屏幕计；条带高按卡片比例随屏宽变，
+  /// 面板内容多时内部滚动，差几像素不影响）。
+  static const double _photoStripHeight = 134;
   static const double _stackGap = 12;
 
   final _repo = DocumentRepository.instance;
@@ -127,44 +129,38 @@ class _HomeScreenState extends State<HomeScreen> {
   void _showMemberSheet() {
     showModalBottomSheet<void>(
       context: context,
-      builder: (context) => SafeArea(
-        child: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const SizedBox(height: 8),
-              _sheetOption(
-                label: '证件夹夹',
-                subtitle: '全部成员',
-                selected: _selectedMemberId == null,
-                onTap: () {
-                  Navigator.of(context).pop();
-                  setState(() => _selectedMemberId = null);
-                },
-              ),
-              for (final m in _members)
-                _sheetOption(
-                  label: m.name,
-                  badge: m.isPrimary ? '主成员' : null,
-                  selected: _selectedMemberId == m.id,
-                  onTap: () {
-                    Navigator.of(context).pop();
-                    setState(() => _selectedMemberId = m.id);
-                  },
-                ),
-              const Divider(height: 1),
-              ListTile(
-                leading: const Icon(Icons.add),
-                title: const Text('添加成员'),
-                onTap: () {
-                  Navigator.of(context).pop();
-                  _addMember();
-                },
-              ),
-              const SizedBox(height: 8),
-            ],
+      backgroundColor: Colors.transparent,
+      builder: (context) => _glassSheet(
+        children: [
+          _sheetOption(
+            label: '证件夹夹',
+            subtitle: '全部成员',
+            selected: _selectedMemberId == null,
+            onTap: () {
+              Navigator.of(context).pop();
+              setState(() => _selectedMemberId = null);
+            },
           ),
-        ),
+          for (final m in _members)
+            _sheetOption(
+              label: m.name,
+              badge: m.isPrimary ? '主成员' : null,
+              selected: _selectedMemberId == m.id,
+              onTap: () {
+                Navigator.of(context).pop();
+                setState(() => _selectedMemberId = m.id);
+              },
+            ),
+          const Divider(height: 1),
+          ListTile(
+            leading: const Icon(Icons.add),
+            title: const Text('添加成员'),
+            onTap: () {
+              Navigator.of(context).pop();
+              _addMember();
+            },
+          ),
+        ],
       ),
     );
   }
@@ -173,37 +169,67 @@ class _HomeScreenState extends State<HomeScreen> {
   void _showTypeSheet() {
     showModalBottomSheet<void>(
       context: context,
-      builder: (context) => SafeArea(
+      backgroundColor: Colors.transparent,
+      builder: (context) => _glassSheet(
+        children: [
+          _sheetOption(
+            label: '全部',
+            subtitle: '${_docs.length} 张',
+            selected: _selectedTypeId == null,
+            onTap: () {
+              Navigator.of(context).pop();
+              setState(() {
+                _selectedTypeId = null;
+                _expiringOnly = false;
+              });
+            },
+          ),
+          for (final t in _types)
+            _sheetOption(
+              label: t.name,
+              subtitle: '${_docs.where((d) => d.typeId == t.id).length} 张',
+              selected: _selectedTypeId == t.id,
+              onTap: () {
+                Navigator.of(context).pop();
+                setState(() {
+                  _selectedTypeId = t.id;
+                  _expiringOnly = false;
+                });
+              },
+            ),
+        ],
+      ),
+    );
+  }
+
+  /// 底部弹层统一用顶部悬浮按键同一套玻璃质感（第 6 条）：
+  /// GlassContainer（blur 16、半透明白、1px 高光边，与 _TopFloatingPill
+  /// 相同参数）+ 拖动手柄（mobile-ui-design §8：40×4 居中圆角，
+  /// 下滑可关闭）+ 底部安全区（§5）。不用 showModalBottomSheet
+  /// 默认的纯白不透明底。ui-ux-pro-max 玻璃拟态风格库也要求：
+  /// 模糊 10–20px、半透明白 15–30%、1px 亮边、文字对比 4.5:1。
+  Widget _glassSheet({required List<Widget> children}) {
+    return GlassContainer(
+      margin: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+      borderRadius: 28,
+      blurSigma: 16,
+      child: SafeArea(
         child: SingleChildScrollView(
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              const SizedBox(height: 8),
-              _sheetOption(
-                label: '全部',
-                subtitle: '${_docs.length} 张',
-                selected: _selectedTypeId == null,
-                onTap: () {
-                  Navigator.of(context).pop();
-                  setState(() {
-                    _selectedTypeId = null;
-                    _expiringOnly = false;
-                  });
-                },
-              ),
-              for (final t in _types)
-                _sheetOption(
-                  label: t.name,
-                  subtitle: '${_docs.where((d) => d.typeId == t.id).length} 张',
-                  selected: _selectedTypeId == t.id,
-                  onTap: () {
-                    Navigator.of(context).pop();
-                    setState(() {
-                      _selectedTypeId = t.id;
-                      _expiringOnly = false;
-                    });
-                  },
+              Padding(
+                padding: const EdgeInsets.only(top: 10, bottom: 4),
+                child: Container(
+                  width: 40,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: Colors.white.withValues(alpha: 0.5),
+                    borderRadius: BorderRadius.circular(999),
+                  ),
                 ),
+              ),
+              ...children,
               const SizedBox(height: 8),
             ],
           ),

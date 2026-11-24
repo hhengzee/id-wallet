@@ -130,6 +130,89 @@ String? bankNameFromBin(String cardNumber) {
   return _bankBins[bin6];
 }
 
+/// 卡面卡组织标志文字 → 卡组织显示名（第 1 条）。
+/// 按顺序匹配，先命中为准；卡面标志是图形、认不到文字时走 BIN。
+const List<(String, String)> _schemeTextKeywords = [
+  ('银联', '银联'),
+  ('UNIONPAY', '银联'),
+  ('VISA', 'Visa'),
+  ('MASTERCARD', '万事达'),
+  ('万事达', '万事达'),
+  ('JCB', 'JCB'),
+  ('AMERICAN EXPRESS', '美国运通'),
+  ('AMEX', '美国运通'),
+  ('美国运通', '美国运通'),
+  ('DISCOVER', 'Discover'),
+  ('DINERS', '大来'),
+  ('大来', '大来'),
+];
+
+/// 从识别文字里找卡组织标志；找不到返回 null。
+String? cardSchemeFromText(List<OcrLine> lines) {
+  for (final line in lines) {
+    final text = normalizeLine(line.text).toUpperCase();
+    for (final (keyword, scheme) in _schemeTextKeywords) {
+      if (text.contains(keyword)) return scheme;
+    }
+  }
+  return null;
+}
+
+/// 卡面借记/贷记文字 → 卡类（第 3 条）。
+/// BIN 只能分发卡组织、分不出借记贷记，不要用 BIN 猜卡类。
+String? cardTypeFromText(List<OcrLine> lines) {
+  for (final line in lines) {
+    final text = normalizeLine(line.text).toUpperCase();
+    if (text.contains('借记卡') ||
+        text.contains('DEBIT') ||
+        text.contains('储蓄卡')) {
+      return '储蓄卡';
+    }
+    if (text.contains('贷记卡') ||
+        text.contains('信用卡') ||
+        text.contains('CREDIT')) {
+      return '信用卡';
+    }
+  }
+  return null;
+}
+
+/// 一行里最后一个独立的 3~4 位数字（CVV/CVC 的候选）。
+/// \b 保证数字串恰好 3~4 位，不会把卡号、年份的一部分截出来；
+/// 签名条常写成“1234 567”这种形式，安全码是最后一段 3 位数，
+/// 取最后一个候选。
+String? _lastStandalone3or4Digits(String text) {
+  String? last;
+  for (final m in RegExp(r'\b\d{3,4}\b').allMatches(text)) {
+    last = m.group(0);
+  }
+  return last;
+}
+
+/// 找安全码（第 2 条）：卡片背面 CVV/CVC/CID 标签附近的 3~4 位数字。
+/// 先在标签同行找，找不到先看下一行、再看上一行（数字一般印在标签
+/// 下方；上一行常是卡号行，全是 4 位分组，不能先查）；找不到返回
+/// null（留空手填）。
+({String value, double confidence})? findSecurityCode(List<OcrLine> lines) {
+  for (var i = 0; i < lines.length; i++) {
+    final text = normalizeLine(lines[i].text).toUpperCase();
+    if (!text.contains('CVV') &&
+        !text.contains('CVC') &&
+        !text.contains('CID')) {
+      continue;
+    }
+    final hit = _lastStandalone3or4Digits(text);
+    if (hit != null) return (value: hit, confidence: lines[i].confidence);
+    for (final j in [i + 1, i - 1]) {
+      if (j < 0 || j >= lines.length) continue;
+      final neighbor = normalizeLine(lines[j].text);
+      final n = _lastStandalone3or4Digits(neighbor);
+      if (n != null) return (value: n, confidence: lines[j].confidence);
+    }
+  }
+  return null;
+}
+
 /// 银行卡解析：发卡银行（卡面文字或 BIN 识别）、卡号（Luhn 校验）、
 /// 持卡人姓名、有效期（月/年）。
 ///
@@ -217,11 +300,61 @@ class BankCardParser extends DocumentParser {
       holderHit = null;
     }
 
+    // 卡组织（第 1 条）：两路一致时填入；不一致时以 BIN 为准
+    // （卡面标志图形可能认不到文字）；都认不到留空手选，不猜。
+    ({String value, double confidence})? schemeHit;
+    final schemeFromBin =
+        cardHit == null ? null : cardSchemeFromBin(cardHit.value);
+    if (schemeFromBin != null) {
+      schemeHit = (value: schemeFromBin, confidence: cardHit!.confidence);
+    } else {
+      final fromText = cardSchemeFromText(lines);
+      if (fromText != null) {
+        // 文本来源行的置信度：取第一个含标志的行。
+        double conf = 0.9;
+        for (final line in lines) {
+          if (normalizeLine(line.text)
+              .toUpperCase()
+              .contains(RegExp(r'银联|UNIONPAY|VISA|MASTERCARD|万事达|JCB|AMEX|美国运通|DISCOVER|DINERS|大来'))) {
+            conf = line.confidence;
+            break;
+          }
+        }
+        schemeHit = (value: fromText, confidence: conf);
+      }
+    }
+
+    // 卡类（第 3 条）：只看卡面借记/贷记文字；认不到留空手选。
+    ({String value, double confidence})? typeHit;
+    final cardType = cardTypeFromText(lines);
+    if (cardType != null) {
+      double conf = 0.9;
+      for (final line in lines) {
+        final text = normalizeLine(line.text).toUpperCase();
+        if (text.contains('借记卡') ||
+            text.contains('DEBIT') ||
+            text.contains('储蓄卡') ||
+            text.contains('贷记卡') ||
+            text.contains('信用卡') ||
+            text.contains('CREDIT')) {
+          conf = line.confidence;
+          break;
+        }
+      }
+      typeHit = (value: cardType, confidence: conf);
+    }
+
+    // 安全码（第 2 条）：背面 CVV/CVC 下面的 3~4 位数字。
+    final securityHit = findSecurityCode(lines);
+
     final fields = <ParsedField?>[
       buildField(typeKey, defOf(typeKey, 'bank_name'), bankHit),
       buildField(typeKey, defOf(typeKey, 'card_number'), cardHit),
+      buildField(typeKey, defOf(typeKey, 'card_scheme'), schemeHit),
+      buildField(typeKey, defOf(typeKey, 'card_type'), typeHit),
       buildField(typeKey, defOf(typeKey, 'holder_name'), holderHit),
       buildField(typeKey, defOf(typeKey, 'expiry_date'), expiryHit),
+      buildField(typeKey, defOf(typeKey, 'security_code'), securityHit),
     ];
     return buildResult(typeKey, lines, fields);
   }

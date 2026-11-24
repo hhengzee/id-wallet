@@ -110,29 +110,70 @@ const Set<int> validBankCardLengths = {16, 18, 19};
 /// 已知卡组织 BIN 前缀（用于多路试认候选排序：银联 62、Visa 4、
 /// 万事达 5 / 2221–2720、JCB 35、运通 34/37、Discover 6011/65、
 /// 大来 36/38/30）。只做“是否已知”的粗筛，不做发卡行识别。
-bool hasKnownCardBin(String digits) {
-  if (digits.isEmpty || !RegExp(r'^\d+$').hasMatch(digits)) return false;
-  if (digits.startsWith('62') ||
-      digits.startsWith('4') ||
-      digits.startsWith('35') ||
-      digits.startsWith('34') ||
-      digits.startsWith('37') ||
-      digits.startsWith('6011') ||
-      digits.startsWith('65') ||
-      digits.startsWith('36') ||
+bool hasKnownCardBin(String digits) => cardSchemeFromBin(digits) != null;
+
+/// 卡组织可选项（第 1 条：卡组织字段，识别不到时用户手动选）。
+const List<String> cardSchemeOptions = [
+  '银联',
+  'Visa',
+  '万事达',
+  'JCB',
+  '美国运通',
+  'Discover',
+  '大来',
+];
+
+/// 卡类可选项（第 3 条：卡类字段，识别不到时用户手动选）。
+const List<String> cardTypeOptions = ['储蓄卡', '信用卡'];
+
+/// 由卡号 BIN 前缀识别卡组织；对不上返回 null。
+/// 显示名：银联 / Visa / 万事达 / JCB / 美国运通 / Discover / 大来。
+String? cardSchemeFromBin(String digits) {
+  if (digits.isEmpty || !RegExp(r'^\d+$').hasMatch(digits)) return null;
+  if (digits.startsWith('62')) return '银联';
+  if (digits.startsWith('4')) return 'Visa';
+  if (digits.startsWith('35')) return 'JCB';
+  if (digits.startsWith('34') || digits.startsWith('37')) return '美国运通';
+  if (digits.startsWith('6011') || digits.startsWith('65')) return 'Discover';
+  if (digits.startsWith('36') ||
       digits.startsWith('38') ||
       digits.startsWith('30')) {
-    return true;
+    return '大来';
   }
   if (digits.startsWith('5') && digits.length >= 2) {
     final second = digits.codeUnitAt(1) - 0x30;
-    if (second >= 1 && second <= 5) return true;
+    if (second >= 1 && second <= 5) return '万事达';
   }
   if (digits.startsWith('2') && digits.length >= 4) {
     final first4 = int.tryParse(digits.substring(0, 4));
-    if (first4 != null && first4 >= 2221 && first4 <= 2720) return true;
+    if (first4 != null && first4 >= 2221 && first4 <= 2720) return '万事达';
   }
-  return false;
+  return null;
+}
+
+/// 校验卡组织：只能是已知可选项之一。
+String? validateCardScheme(String value) {
+  final v = value.trim();
+  if (v.isEmpty) return '卡组织为空';
+  if (!cardSchemeOptions.contains(v)) return '卡组织应为银联、Visa 等已知卡组织';
+  return null;
+}
+
+/// 校验卡类：只能是储蓄卡 / 信用卡。
+String? validateCardType(String value) {
+  final v = value.trim();
+  if (v.isEmpty) return '卡类为空';
+  if (!cardTypeOptions.contains(v)) return '卡类应为储蓄卡或信用卡';
+  return null;
+}
+
+/// 校验安全码：卡片背面 CVV/CVC 下面的 3~4 位数字。
+String? validateSecurityCode(String value) {
+  final v = value.trim();
+  if (v.isEmpty) return '安全码为空';
+  if (!_isDigits(v)) return '安全码应为数字';
+  if (v.length != 3 && v.length != 4) return '安全码应为 3 或 4 位';
+  return null;
 }
 
 /// Luhn 校验（银行卡号）。
@@ -332,4 +373,17 @@ String? validateName(String value) {
     return '姓名格式不正确';
   }
   return null;
+}
+
+/// 校验车牌（第 7 条：保险）：只做宽松校验，不卡保存。
+/// 接受普通车牌（1 个汉字 + 1 个字母 + 5 位字母数字）与新能源车牌
+/// （1 个汉字 + 1 个字母 + 6 位字母数字）；对不上只标“请核对”，
+/// 保存时用户确认一次即可通过（不强制拦截）。
+String? validatePlateNumber(String value) {
+  final v = value.trim().replaceAll(RegExp(r'\s+'), '');
+  if (v.isEmpty) return '车牌为空';
+  if (RegExp(r'^[\u4e00-\u9fa5][A-Z][A-Z0-9]{5,6}$').hasMatch(v)) {
+    return null;
+  }
+  return '车牌格式可能不正确，请核对';
 }

@@ -131,8 +131,8 @@ void main() {
   });
 
   group('内置证件类型', () {
-    test('共 6 种内置类型', () {
-      expect(BuiltinTypes.all.length, 6);
+    test('共 7 种内置类型', () {
+      expect(BuiltinTypes.all.length, 7);
       expect(
         BuiltinTypes.all.map((t) => t.id),
         containsAll([
@@ -142,6 +142,7 @@ void main() {
           'bank_card',
           'social_security',
           'household',
+          'insurance',
         ]),
       );
     });

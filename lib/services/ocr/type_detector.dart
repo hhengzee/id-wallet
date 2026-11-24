@@ -4,7 +4,7 @@ import 'validators.dart';
 
 /// 证件类型自动识别（纯函数，可单元测试）。
 ///
-/// 对 6 种内置类型打分，分数最高者胜出；最高分低于 30 分、
+/// 对 7 种内置类型打分，分数最高者胜出；最高分低于 30 分、
 /// 或最高分与第二名打平时返回 null（无法判断，留给用户手动选）。
 ///
 /// 打分说明（以任务给出的参考分为基础，驾驶证侧做了微调）：
@@ -13,6 +13,12 @@ import 'validators.dart';
 /// “准驾车型”由 25 提到 30、“初次领证”由 15 提到 20，
 /// 并加“证号”标签 10 分（身份证用“公民身份号码”而不用“证号”），
 /// 使驾驶证样本以 80 分胜出，身份证样本仍以 95 分胜出。
+///
+/// 保险（第 7 条）：保单上常印被保险人的身份证号，会给身份证加 50 分，
+/// 故保险关键词分须压过它——“保单”是强信号，给 45 分（单字即判），
+/// 再加“保单号”10 + “保险公司”15 + “被保险人”10 + “保险期间”10
+/// + “保费”10 + “保险”10，典型保单约 100 分；只含“保单”与“保费”
+/// 的极简保单也有 55 分，仍高于单凭身份证号的 50 分。
 String? detectDocumentType(List<String> lines) {
   final ocrLines =
       lines.map((s) => OcrLine(text: s, confidence: 1.0)).toList();
@@ -161,6 +167,21 @@ String? detectDocumentType(List<String> lines) {
     household += 15;
   }
   scores['household'] = household;
+
+  // 保险：保单 / 保险单 35 分；保险公司 15 分；被保险人 10 分；
+  // 保险期间 / 保险期限 10 分；保险费 / 保费 10 分；交强险 / 商业险
+  // 15 分；保单号 10 分；“保险”二字本身只在不含“社会保险”时加 10 分
+  // （社保卡常写“社会保险”，不能因此判成保单）。
+  var insurance = 0;
+  if (contains('保单') || contains('保险单')) insurance += 45;
+  if (contains('保险公司')) insurance += 15;
+  if (contains('被保险人')) insurance += 10;
+  if (contains('保险期间') || contains('保险期限')) insurance += 10;
+  if (contains('保险费') || contains('保费')) insurance += 10;
+  if (contains('交强险') || contains('商业险')) insurance += 15;
+  if (contains('保单号')) insurance += 10;
+  if (contains('保险') && !contains('社会保险')) insurance += 10;
+  scores['insurance'] = insurance;
 
   final ranked = scores.entries.toList()
     ..sort((a, b) => b.value.compareTo(a.value));

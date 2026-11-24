@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:uuid/uuid.dart';
 
 import '../models/document.dart';
@@ -186,8 +188,29 @@ class DocumentRepository {
 
   // ---------- 照片 ----------
 
-  Future<List<DocumentPhoto>> getPhotos(String documentId) =>
-      _db.getPhotos(documentId);
+  /// 读某证件的全部照片。返回的 [DocumentPhoto.path] 始终是解析后的
+  /// 当前沙盒绝对路径（第 8 条）：
+  /// - 库里存的是相对文件名：拼上当前 photos 目录；
+  /// - 旧绝对路径记录（全能签重装前存的）：取 basename 在当前 photos
+  ///   目录下找得到就自动修正该条记录（写回相对路径），找不到文件时
+  ///   不改库、不崩溃——调用方按缺失占位展示，用户可删除该条或重传。
+  Future<List<DocumentPhoto>> getPhotos(String documentId) async {
+    final stored = await _db.getPhotos(documentId);
+    final resolved = <DocumentPhoto>[];
+    for (final photo in stored) {
+      final path = await _photos.resolvePhotoPath(photo.path);
+      if (PhotoService.needsMigration(photo.path)) {
+        if (await File(path).exists()) {
+          await _db.updatePhotoPath(
+            photo.id,
+            PhotoService.toStoredPath(photo.path),
+          );
+        }
+      }
+      resolved.add(photo.copyWith(path: path));
+    }
+    return resolved;
+  }
 
   Future<DocumentPhoto?> addPhotoFromCamera(
       String documentId, String label) async {

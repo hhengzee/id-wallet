@@ -1,4 +1,5 @@
 import 'ocr_models.dart';
+import 'validators.dart';
 
 /// 各证件类型的结构化字段定义（展示顺序 = 解析顺序）、拍摄提示，
 /// 以及解析字段到核心记录字段（号码 / 签发日期 / 有效期至）的映射。
@@ -40,8 +41,16 @@ const Map<String, List<FieldDef>> documentFieldSchemas = {
   'bank_card': [
     FieldDef(key: 'bank_name', label: '发卡银行'),
     FieldDef(key: 'card_number', label: '卡号', kind: FieldKind.number),
+    // 第 1 条：卡组织（卡面标志文字或卡号 BIN 识别；认不到留空手选）。
+    FieldDef(key: 'card_scheme', label: '卡组织', options: cardSchemeOptions),
+    // 第 3 条：卡类（只看卡面借记/贷记文字，BIN 分不出借记贷记；
+    // 认不到留空手选）。
+    FieldDef(key: 'card_type', label: '卡类', options: cardTypeOptions),
     FieldDef(key: 'holder_name', label: '持卡人姓名'),
     FieldDef(key: 'expiry_date', label: '有效期', kind: FieldKind.monthYear),
+    // 第 2 条：安全码（卡片背面 CVV/CVC 下面的 3~4 位数字）；
+    // 展示时按敏感字段打码（与证件号码同款眼睛切换）。
+    FieldDef(key: 'security_code', label: '安全码', kind: FieldKind.number),
   ],
   'social_security': [
     FieldDef(key: 'name', label: '姓名'),
@@ -60,6 +69,17 @@ const Map<String, List<FieldDef>> documentFieldSchemas = {
     FieldDef(key: 'member_name', label: '成员姓名'),
     FieldDef(key: 'member_relation', label: '与户主关系'),
   ],
+  // 第 7 条：保险。车牌只在车辆相关保险时出现（解析器按关键词判断，
+  // 非车险不产出该字段；详情/展开面板只展示有值的字段，编辑页同样
+  // 隐藏无值的车牌行，见 DocumentEditScreen._structuredFields）。
+  'insurance': [
+    FieldDef(key: 'policy_name', label: '保单名称'),
+    FieldDef(key: 'insurer', label: '保险方'),
+    FieldDef(key: 'insured', label: '被保险方'),
+    FieldDef(key: 'insurance_period', label: '保险期', kind: FieldKind.period),
+    FieldDef(key: 'premium', label: '保险费'),
+    FieldDef(key: 'plate_number', label: '车牌'),
+  ],
 };
 
 /// 自定义类型：通用字段。
@@ -77,6 +97,7 @@ const Map<String, String> shootingTips = {
   'bank_card': '请拍卡号面，保持卡号清晰',
   'social_security': '请拍社保卡正面（带照片与号码的一面）',
   'household': '请拍户口本首页或成员内页，可分开识别',
+  'insurance': '请拍保单首页或车辆信息页，也可上传 PDF 保单（每页转为图片识别）',
 };
 
 const String defaultShootingTip = '请拍证件信息面，保持文字清晰、光线充足';
@@ -109,6 +130,7 @@ const Map<String, String> expiryFieldByType = {
   'driver_license': 'valid_period',
   'bank_card': 'expiry_date',
   'social_security': 'valid_period',
+  'insurance': 'insurance_period',
 };
 
 /// 各类型用于排序的“主姓名”字段键：合并后的字段列表按重要程度排，
@@ -122,7 +144,22 @@ const Map<String, String> primaryNameFieldByType = {
   'bank_card': 'holder_name',
   'social_security': 'name',
   'household': 'holder_name',
+  'insurance': 'policy_name',
 };
+
+/// 某类型的“期限”字段键（kind == FieldKind.period 的字段），
+/// 没有期限字段的类型返回 null。
+/// 编辑页的三处 'valid_period' 硬编码（加载兜底、保存序列化、
+/// 期限区段标题）与详情/展开面板的期限行都改走它，
+/// 保险用 'insurance_period'，其余沿用 'valid_period'。
+String? periodFieldKey(String typeKey) {
+  final schema = documentFieldSchemas[typeKey];
+  if (schema == null) return null;
+  for (final d in schema) {
+    if (d.kind == FieldKind.period) return d.key;
+  }
+  return null;
+}
 
 /// 核心记录字段已覆盖的结构化字段键（详情/首页的结构化字段列表
 /// 与编辑页的结构化字段列表都不再重复展示这些键）：

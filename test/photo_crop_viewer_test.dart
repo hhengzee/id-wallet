@@ -150,5 +150,123 @@ void main() {
       expect(find.text('确认裁剪'), findsOneWidget);
       expect(find.text('取消'), findsOneWidget);
     });
+
+    testWidgets('旋转按钮顺时针转 90°、确认返回圈数；固定比例框按竖框算',
+        (tester) async {
+      final path = makePng(400, 300);
+      ({math.Rectangle<int> rect, int quarterTurns})? result;
+      late BuildContext ctx;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Builder(
+            builder: (context) {
+              ctx = context;
+              return TextButton(
+                onPressed: () async {
+                  result = await Navigator.of(context).push(
+                    MaterialPageRoute(
+                      builder: (_) => PhotoCropScreen(
+                        imagePath: path,
+                        cardAspectRatio: kId1CardAspectRatio,
+                      ),
+                    ),
+                  );
+                },
+                child: const Text('open'),
+              );
+            },
+          ),
+        ),
+      );
+      // FileImage 解析是真实异步 I/O，FakeAsync 区里等不到：
+      // 先在 runAsync 里 precache 进图片缓存，裁剪页解析时命中缓存。
+      await tester.runAsync(() async {
+        await precacheImage(FileImage(File(path)), ctx);
+      });
+      await tester.tap(find.text('open'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('点右上角旋转照片'), findsOneWidget);
+      expect(find.byIcon(Icons.rotate_right), findsOneWidget);
+      await tester.tap(find.byIcon(Icons.rotate_right));
+      // 旋转后裁剪框在布局阶段重建、再补一次重建才启用确认按钮。
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('确认裁剪'));
+      await tester.pumpAndSettle();
+      expect(result, isNotNull);
+      expect(result!.quarterTurns, 1);
+      // 转 90° 后图片是竖向（300×400），固定比例框取竖框 1/1.586。
+      final ratio = result!.rect.width / result!.rect.height;
+      expect(ratio, closeTo(1 / kId1CardAspectRatio, 0.02));
+    });
+  });
+
+  group('fitCropRectToAspect', () {
+    test('比例已合：框不动，只换锚点', () {
+      final rect = fitCropRectToAspect(
+        rect: const Rect.fromLTWH(0, 0, 200, 100),
+        aspect: 2,
+        bounds: const Rect.fromLTWH(0, 0, 400, 300),
+        fixedCorner: const Offset(200, 100),
+      );
+      expect(rect, const Rect.fromLTWH(0, 0, 200, 100));
+    });
+
+    test('高超比例：按宽算高、锚点不动', () {
+      final rect = fitCropRectToAspect(
+        rect: const Rect.fromLTWH(0, 0, 100, 100),
+        aspect: 2,
+        bounds: const Rect.fromLTWH(0, 0, 400, 300),
+        fixedCorner: const Offset(100, 100),
+      );
+      expect(rect, const Rect.fromLTWH(0, 50, 100, 50));
+    });
+
+    test('超出边界：按边界反推', () {
+      final rect = fitCropRectToAspect(
+        rect: const Rect.fromLTWH(0, 0, 300, 100),
+        aspect: 2,
+        bounds: const Rect.fromLTWH(0, 0, 400, 120),
+        fixedCorner: const Offset(300, 100),
+      );
+      expect(rect, const Rect.fromLTWH(100, 0, 200, 100));
+    });
+
+    test('左上角锚点：框向右下伸展', () {
+      final rect = fitCropRectToAspect(
+        rect: const Rect.fromLTWH(100, 100, 100, 100),
+        aspect: 2,
+        bounds: const Rect.fromLTWH(0, 0, 400, 300),
+        fixedCorner: const Offset(100, 100),
+      );
+      expect(rect, const Rect.fromLTWH(100, 100, 100, 50));
+    });
+  });
+
+  group('PhotoService.rotateImageFile', () {
+    test('顺时针转 90°：左像素到顶、右像素到底，尺寸互换', () async {
+      final image = img.Image(width: 2, height: 1);
+      image.setPixelRgb(0, 0, 255, 0, 0);
+      image.setPixelRgb(1, 0, 0, 0, 255);
+      final file = File('${tmpDir.path}/rot.png');
+      file.writeAsBytesSync(img.encodePng(image));
+      final size = await PhotoService.instance.rotateImageFile(file.path, 1);
+      expect(size.width, 1);
+      expect(size.height, 2);
+      final decoded = img.decodeImage(await file.readAsBytes())!;
+      // JPG 有损：用阈值判断颜色方向，不比精确值。
+      expect(decoded.getPixel(0, 0).r, greaterThan(200));
+      expect(decoded.getPixel(0, 0).b, lessThan(50));
+      expect(decoded.getPixel(0, 1).b, greaterThan(200));
+      expect(decoded.getPixel(0, 1).r, lessThan(50));
+    });
+
+    test('转 0 圈不改文件', () async {
+      final path = makePng(10, 5);
+      final before = await File(path).readAsBytes();
+      final size = await PhotoService.instance.rotateImageFile(path, 0);
+      expect(size.width, 10);
+      expect(size.height, 5);
+      expect(await File(path).readAsBytes(), before);
+    });
   });
 }

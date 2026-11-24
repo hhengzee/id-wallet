@@ -51,6 +51,8 @@ dependencies:
   gal: ^3.0.1
   # 照片裁剪（纯 Dart、无原生代码）：上传时/上传后裁剪用。
   image: ^4.3.0
+  pdfx: ^2.11.0
+  file_picker: ^13.4.1
 dev_dependencies:
   flutter_test:
     sdk: flutter

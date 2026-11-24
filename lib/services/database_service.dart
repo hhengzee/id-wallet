@@ -3,6 +3,7 @@ import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart';
 
 import '../models/document.dart';
+import 'photo_service.dart';
 
 /// 本地 SQLite 数据库（sqflite），全部数据只保存在本机。
 class DatabaseService {
@@ -34,7 +35,7 @@ class DatabaseService {
     final path = debugDatabasePath ?? p.join(dir, 'id_wallet.db');
     return openDatabase(
       path,
-      version: 4,
+      version: 5,
       onCreate: (db, version) async {
         await db.execute('''
           CREATE TABLE document_types (
@@ -157,6 +158,18 @@ class DatabaseService {
               where: 'member_id IS NULL',
             );
           }
+        }
+        if (oldVersion < 5) {
+          // v5：新增内置类型“保险”（第 7 条）。onCreate 已按 BuiltinTypes.all
+          // 全量写入（新装直接有）；老库在这里补插，幂等（重复升级不重复建）。
+          final insurance = BuiltinTypes.all.firstWhere(
+            (t) => t.id == 'insurance',
+          );
+          await db.insert(
+            'document_types',
+            insurance.toMap(),
+            conflictAlgorithm: ConflictAlgorithm.ignore,
+          );
         }
       },
     );
@@ -314,7 +327,19 @@ class DatabaseService {
 
   Future<void> insertPhoto(DocumentPhoto photo) async {
     final db = await database;
-    await db.insert('photos', photo.toMap());
+    // 第 8 条：库里只存相对路径（文件名），不存绝对路径——全能签重装
+    // 会换沙盒目录，绝对路径会失效。
+    final map = photo.toMap();
+    map['path'] = PhotoService.toStoredPath(photo.path);
+    await db.insert('photos', map);
+  }
+
+  /// 更新某张照片的存储路径（第 8 条迁移：旧绝对路径记录在文件于
+  /// 当前沙盒找得到时写回相对路径）。
+  Future<void> updatePhotoPath(String id, String storedPath) async {
+    final db = await database;
+    await db.update('photos', {'path': storedPath},
+        where: 'id = ?', whereArgs: [id]);
   }
 
   Future<void> deletePhoto(String id) async {

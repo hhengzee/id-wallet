@@ -1,8 +1,12 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:id_wallet/models/document.dart';
+import 'package:id_wallet/screens/photo_crop_screen.dart';
 import 'package:id_wallet/widgets/document_card.dart';
 import 'package:id_wallet/widgets/wallet_stack.dart';
+import 'package:image/image.dart' as img;
 
 /// WalletStack 测试：吸附计算（纯函数）与四种手势
 /// （上下滑动切换、点卡展开、右滑删除确认、长按拖动排序）。
@@ -29,6 +33,7 @@ class _Harness extends StatefulWidget {
     this.onDelete,
     this.onReorder,
     this.topOffset = 0,
+    this.photosLoader,
   });
 
   final List<DocumentRecord> docs;
@@ -37,6 +42,9 @@ class _Harness extends StatefulWidget {
 
   /// 堆叠顶部偏移（首页传 72，让出顶部悬浮按钮区）。
   final double topOffset;
+
+  /// 展开面板的照片加载器（默认空；照片条带测试传两张假照片）。
+  final Future<List<DocumentPhoto>> Function(String)? photosLoader;
 
   @override
   State<_Harness> createState() => _HarnessState();
@@ -74,7 +82,7 @@ class _HarnessState extends State<_Harness> {
             onOpenDetail: (_) {},
             onDelete: (doc) => widget.onDelete?.call(doc),
             onReorder: (ids) => widget.onReorder?.call(ids),
-            photosLoader: (_) async => [],
+            photosLoader: widget.photosLoader ?? (_) async => [],
           ),
         ),
       ),
@@ -381,6 +389,82 @@ void main() {
       await tester.pumpAndSettle();
       expect(reordered, ['b', 'a', 'c']);
       expect(topOf(tester, '银行卡'), lessThan(topOf(tester, '身份证')));
+    });
+  });
+
+  group('展开面板照片与安全码（第 2、5 条）', () {
+    /// 生成一张 width×height 的纯色 PNG，返回路径。
+    String makePng(Directory dir, int width, int height, String name) {
+      final image = img.Image(width: width, height: height);
+      img.fill(image, color: img.ColorRgb8(30, 60, 200));
+      final file = File('${dir.path}/$name');
+      file.writeAsBytesSync(img.encodePng(image));
+      return file.path;
+    }
+
+    testWidgets('两张照片同时显示、条带高按卡片比例', (tester) async {
+      final dir = Directory.systemTemp.createTempSync('id_wallet_strip');
+      addTearDown(() => dir.deleteSync(recursive: true));
+      final photos = [
+        DocumentPhoto(
+          id: 'p1',
+          documentId: 'b',
+          path: makePng(dir, 400, 300, 'front.png'),
+          label: '正面',
+          createdAt: DateTime(2026, 1, 1),
+        ),
+        DocumentPhoto(
+          id: 'p2',
+          documentId: 'b',
+          path: makePng(dir, 400, 300, 'back.png'),
+          label: '反面',
+          createdAt: DateTime(2026, 1, 1),
+        ),
+      ];
+      final stripDocs = [
+        fakeDoc('a', 'id_card'),
+        fakeDoc('b', 'bank_card'),
+        fakeDoc('c', 'passport'),
+      ];
+      await tester.pumpWidget(
+        _Harness(
+          docs: stripDocs,
+          photosLoader: (_) async => photos,
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('银行卡').first);
+      await tester.pumpAndSettle();
+      // 正反面标注同时可见（上一轮 76px 条带只露一张多一点）。
+      expect(find.text('正面'), findsOneWidget);
+      expect(find.text('反面'), findsOneWidget);
+      // 条带高 = 每张宽 (400 − 玻璃内边距 32 − 间距 10) / 2 ÷ 卡片比例。
+      final stripHeight = tester.getSize(find.byType(PageView)).height;
+      expect(
+        stripHeight,
+        closeTo((400 - 32 - 10) / 2 / kId1CardAspectRatio, 1.0),
+      );
+    });
+
+    testWidgets('安全码默认打码、点眼睛显示明文', (tester) async {
+      final bankDoc = DocumentRecord(
+        id: 'b',
+        typeId: 'bank_card',
+        label: '测试证件',
+        fields: const {'security_code': '123'},
+        createdAt: DateTime(2026, 1, 1),
+        updatedAt: DateTime(2026, 1, 1),
+      );
+      await tester.pumpWidget(_Harness(docs: [bankDoc]));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('银行卡').first);
+      await tester.pumpAndSettle();
+      expect(find.text('•••'), findsOneWidget);
+      expect(find.text('123'), findsNothing);
+      await tester.tap(find.byIcon(Icons.visibility_outlined));
+      await tester.pumpAndSettle();
+      expect(find.text('123'), findsOneWidget);
+      expect(find.text('•••'), findsNothing);
     });
   });
 }

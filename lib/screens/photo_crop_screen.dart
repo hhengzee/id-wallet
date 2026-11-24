@@ -35,10 +35,45 @@ math.Rectangle<int> cropRectToPixels({
   );
 }
 
+/// 把裁剪框按固定比例重算（第 4 条 a）：以 [fixedCorner] 对角为锚点，
+/// 取当前宽为基准、另一边按比例算；超出图片区时按另一边反推。
+/// 纯函数，可单测。锚点在左则框向右伸展，在右则向左伸展；
+/// 在上则框向下伸展，在下则向上伸展。
+Rect fitCropRectToAspect({
+  required Rect rect,
+  required double aspect,
+  required Rect bounds,
+  required Offset fixedCorner,
+}) {
+  final fixedLeft = fixedCorner.dx < rect.center.dx;
+  final fixedTop = fixedCorner.dy < rect.center.dy;
+  final maxW = fixedLeft
+      ? bounds.right - fixedCorner.dx
+      : fixedCorner.dx - bounds.left;
+  final maxH = fixedTop
+      ? bounds.bottom - fixedCorner.dy
+      : fixedCorner.dy - bounds.top;
+  var w = rect.width.clamp(0.0, maxW);
+  var h = w / aspect;
+  if (h > maxH) {
+    h = maxH;
+    w = h * aspect;
+  }
+  final left = fixedLeft ? fixedCorner.dx : fixedCorner.dx - w;
+  final top = fixedTop ? fixedCorner.dy : fixedCorner.dy - h;
+  return Rect.fromLTWH(left, top, w, h);
+}
+
+/// ISO/IEC 7810 ID-1 卡片尺寸比（银行卡 / 身份证 / 驾驶证 / 社保卡）：
+/// 85.6mm × 53.98mm，约 1.586:1。裁剪框固定用这个比例。
+const double kId1CardAspectRatio = 85.6 / 53.98;
+
 /// 照片裁剪页（第 4 条）：全本地。
 /// 图片按 contain 适配显示；裁剪框可拖动（框内拖动移动，拖四角缩放），
-/// 确认后返回原图像素坐标的裁剪矩形（由调用方执行裁剪并重认），
-/// 取消返回 null。
+/// 确认后返回原图像素坐标的裁剪矩形与手动旋转的圈数
+/// （由调用方先按圈数旋转文件、再裁剪，并重认），取消返回 null。
+/// [cardAspectRatio] 非空时裁剪框固定成该比例（卡片类证件用
+/// [kId1CardAspectRatio]；横拍用横框、竖拍用竖框）；为空时自由裁剪。
 /// [willReRecognize] 只控制底部提示文案：true 表示确认后将重新识别
 /// （上传后裁剪），false 表示确认后按裁剪后的照片识别（上传时裁剪）。
 class PhotoCropScreen extends StatefulWidget {
@@ -46,10 +81,14 @@ class PhotoCropScreen extends StatefulWidget {
     super.key,
     required this.imagePath,
     this.willReRecognize = true,
+    this.cardAspectRatio,
   });
 
   final String imagePath;
   final bool willReRecognize;
+
+  /// 固定裁剪比例（宽 / 高，横向）；为 null 时自由裁剪。
+  final double? cardAspectRatio;
 
   @override
   State<PhotoCropScreen> createState() => _PhotoCropScreenState();
@@ -67,6 +106,29 @@ class _PhotoCropScreenState extends State<PhotoCropScreen> {
   _DragMode? _dragMode;
   Offset? _dragStart;
   Rect? _dragStartRect;
+
+  /// 手动旋转的圈数（第 4 条 b）：每点一次右上角旋转按钮顺时针转 90°。
+  /// RotatedBox 与 image 包的 copyRotate 都是正角顺时针，方向一致。
+  int _quarterTurns = 0;
+
+  /// 旋转后显示的图片尺寸：奇数圈时宽高互换。
+  Size? get _displayedImageSize {
+    final size = _imageSize;
+    if (size == null) return null;
+    return _quarterTurns.isOdd
+        ? Size(size.height, size.width)
+        : size;
+  }
+
+  /// 当前生效的裁剪比例（第 4 条 a）：未传固定比例返回 null（自由裁剪）；
+  /// 横向显示用横框比例，竖向显示用竖框比例（取倒数）。
+  double? _effectiveAspectRatio(Size displayedSize) {
+    final ratio = widget.cardAspectRatio;
+    if (ratio == null) return null;
+    return displayedSize.width >= displayedSize.height
+        ? ratio
+        : 1 / ratio;
+  }
 
   @override
   void initState() {
@@ -115,16 +177,36 @@ class _PhotoCropScreenState extends State<PhotoCropScreen> {
   }
 
   void _initCropRect(Size size) {
-    if (_cropRect != null || _imageSize == null) return;
-    final rect = _imageRect(size, _imageSize!);
-    final w = rect.width * 0.8;
-    final h = rect.height * 0.8;
-    _cropRect = Rect.fromLTWH(
-      rect.left + (rect.width - w) / 2,
-      rect.top + (rect.height - h) / 2,
-      w,
-      h,
-    );
+    if (_cropRect != null || _displayedImageSize == null) return;
+    final imageSize = _displayedImageSize!;
+    final rect = _imageRect(size, imageSize);
+    final aspect = _effectiveAspectRatio(imageSize);
+    if (aspect == null) {
+      final w = rect.width * 0.8;
+      final h = rect.height * 0.8;
+      _cropRect = Rect.fromLTWH(
+        rect.left + (rect.width - w) / 2,
+        rect.top + (rect.height - h) / 2,
+        w,
+        h,
+      );
+    } else {
+      // 固定比例：取图片区能放下的最大比例框，再留 80% 余量。
+      final w = math.min(rect.width, rect.height * aspect) * 0.8;
+      final h = w / aspect;
+      _cropRect = Rect.fromLTWH(
+        rect.left + (rect.width - w) / 2,
+        rect.top + (rect.height - h) / 2,
+        w,
+        h,
+      );
+    }
+    // 裁剪框在布局阶段才初始化；AppBar 的确认按钮在同一帧 build 时
+    // 仍看到 _cropRect 为空而禁用——初始化后补一次重建让它生效。
+    // 旋转后图片已缓存、不会再触发重建，不补这一次按钮会一直禁用。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) setState(() {});
+    });
   }
 
   _DragMode _modeFor(Offset pos, Rect crop) {
@@ -153,8 +235,12 @@ class _PhotoCropScreenState extends State<PhotoCropScreen> {
     final mode = _dragMode;
     final start = _dragStart;
     final startRect = _dragStartRect;
-    final imageSize = _imageSize;
-    if (mode == null || start == null || startRect == null) return;
+    if (mode == null ||
+        start == null ||
+        startRect == null ||
+        _displayedImageSize == null) {
+      return;
+    }
     final delta = details.localPosition - start;
     var next = startRect;
     switch (mode) {
@@ -189,8 +275,9 @@ class _PhotoCropScreenState extends State<PhotoCropScreen> {
           startRect.bottom + delta.dy,
         );
     }
-    // 宽高不小于最小值、且不超出图片显示区域。
-    final imageRect = _imageRect(_layoutSize!, imageSize!);
+    // 宽高不小于最小值、且不超出图片显示区域（按旋转后的显示尺寸算）。
+    final displayedSize = _displayedImageSize!;
+    final imageRect = _imageRect(_layoutSize!, displayedSize);
     var left = next.left.clamp(imageRect.left, imageRect.right - _minCropSize);
     var top = next.top.clamp(imageRect.top, imageRect.bottom - _minCropSize);
     var right =
@@ -211,8 +298,27 @@ class _PhotoCropScreenState extends State<PhotoCropScreen> {
         bottom = top + _minCropSize;
       }
     }
+    var crop = Rect.fromLTRB(left, top, right, bottom);
+    // 固定比例（第 4 条 a）：拖四角时按比例重算，对角锚点不动；
+    // 框内拖动只移动、不改尺寸。
+    final aspect = _effectiveAspectRatio(displayedSize);
+    if (aspect != null && mode != _DragMode.move) {
+      final fixedCorner = switch (mode) {
+        _DragMode.topLeft => crop.bottomRight,
+        _DragMode.topRight => crop.bottomLeft,
+        _DragMode.bottomLeft => crop.topRight,
+        _DragMode.bottomRight => crop.topLeft,
+        _DragMode.move => crop.center,
+      };
+      crop = fitCropRectToAspect(
+        rect: crop,
+        aspect: aspect,
+        bounds: imageRect,
+        fixedCorner: fixedCorner,
+      );
+    }
     setState(() {
-      _cropRect = Rect.fromLTRB(left, top, right, bottom);
+      _cropRect = crop;
     });
   }
 
@@ -226,7 +332,7 @@ class _PhotoCropScreenState extends State<PhotoCropScreen> {
 
   void _confirm() {
     final crop = _cropRect;
-    final imageSize = _imageSize;
+    final imageSize = _displayedImageSize;
     final layout = _layoutSize;
     if (crop == null || imageSize == null || layout == null) return;
     final pixels = cropRectToPixels(
@@ -234,7 +340,19 @@ class _PhotoCropScreenState extends State<PhotoCropScreen> {
       imageRect: _imageRect(layout, imageSize),
       imageSize: imageSize,
     );
-    Navigator.of(context).pop<math.Rectangle<int>>(pixels);
+    Navigator.of(context)
+        .pop<({math.Rectangle<int> rect, int quarterTurns})>(
+      (rect: pixels, quarterTurns: _quarterTurns),
+    );
+  }
+
+  /// 手动旋转（第 4 条 b）：每点一次顺时针转 90°；朝向变了，
+  /// 裁剪框按新朝向重新初始化（固定比例随之翻横竖）。
+  void _rotate() {
+    setState(() {
+      _quarterTurns = (_quarterTurns + 1) % 4;
+      _cropRect = null;
+    });
   }
 
   Widget _shade(Rect crop, Size size) {
@@ -298,6 +416,12 @@ class _PhotoCropScreenState extends State<PhotoCropScreen> {
         foregroundColor: Colors.white,
         title: const Text('裁剪照片'),
         actions: [
+          // 手动旋转（第 4 条 b）：44×44 触摸目标（mobile-ui-design §1）。
+          IconButton(
+            tooltip: '旋转 90°',
+            icon: const Icon(Icons.rotate_right),
+            onPressed: _imageSize == null ? null : _rotate,
+          ),
           TextButton(
             onPressed: () => Navigator.of(context).pop(),
             child: const Text('取消', style: TextStyle(color: Colors.white)),
@@ -327,7 +451,7 @@ class _PhotoCropScreenState extends State<PhotoCropScreen> {
                           );
                           _layoutSize = size;
                           _initCropRect(size);
-                          final imageSize = _imageSize!;
+                          final imageSize = _displayedImageSize!;
                           final imageRect = _imageRect(size, imageSize);
                           final crop = _cropRect;
                           return GestureDetector(
@@ -338,9 +462,12 @@ class _PhotoCropScreenState extends State<PhotoCropScreen> {
                               children: [
                                 Positioned.fromRect(
                                   rect: imageRect,
-                                  child: Image.file(
-                                    File(widget.imagePath),
-                                    fit: BoxFit.fill,
+                                  child: RotatedBox(
+                                    quarterTurns: _quarterTurns,
+                                    child: Image.file(
+                                      File(widget.imagePath),
+                                      fit: BoxFit.fill,
+                                    ),
                                   ),
                                 ),
                                 if (crop != null) ...[
@@ -371,8 +498,8 @@ class _PhotoCropScreenState extends State<PhotoCropScreen> {
                       padding: const EdgeInsets.fromLTRB(16, 8, 16, 28),
                       child: Text(
                         widget.willReRecognize
-                            ? '拖动框内移动位置，拖四角调整大小；确认后将重新识别照片内容'
-                            : '拖动框内移动位置，拖四角调整大小；确认后将按裁剪后的照片识别',
+                            ? '点右上角旋转照片；拖动框内移动位置，拖四角调整大小${widget.cardAspectRatio == null ? '' : '（裁剪框已按卡片比例固定）'}；确认后将重新识别照片内容'
+                            : '点右上角旋转照片；拖动框内移动位置，拖四角调整大小${widget.cardAspectRatio == null ? '' : '（裁剪框已按卡片比例固定）'}；确认后将按裁剪后的照片识别',
                         style: const TextStyle(
                             color: Colors.white70, fontSize: 13),
                         textAlign: TextAlign.center,

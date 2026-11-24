@@ -4,6 +4,7 @@ import '../models/document.dart';
 import '../services/document_repository.dart';
 import '../services/lock_service.dart';
 import '../widgets/apple_design.dart';
+import '../widgets/glass.dart';
 import 'change_pin_screen.dart';
 
 /// 设置：应用锁状态（强制开启，不可关闭）、到期提醒、证件类型管理、清空数据。
@@ -202,9 +203,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
         flexibleSpace: frostedBarBackground(context),
         title: Text('设置', style: AppText.title(context)),
       ),
-      body: _loading
-          ? const Center(child: CircularProgressIndicator())
-          : ListView(
+      // 设置页统一用顶部悬浮按键同一套玻璃质感（第 6 条）：
+      // GlassBackground 渐变底（与首页同款）+ 玻璃卡片，
+      // 不用默认的不透明脚手架底色。
+      body: GlassBackground(
+        child: _loading
+            ? const Center(child: CircularProgressIndicator())
+            : ListView(
               padding: const EdgeInsets.fromLTRB(16, 8, 16, 32),
               children: [
                 _sectionTitle(context, '安全'),
@@ -305,6 +310,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ]),
               ],
             ),
+      ),
     );
   }
 
@@ -318,14 +324,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
   }
 
+  /// 设置里的分组卡片（第 6 条）：与顶部悬浮按键同一套玻璃质感，
+  /// 不用半透明纯色底。AppBar 已是 frostedBarBackground。
   Widget _card(BuildContext context, List<Widget> children) {
-    final theme = Theme.of(context);
-    return Container(
-      decoration: BoxDecoration(
-        color: theme.colorScheme.surfaceContainerHighest
-            .withValues(alpha: 0.45),
-        borderRadius: BorderRadius.circular(14),
-      ),
+    return GlassContainer(
+      borderRadius: 14,
+      blurSigma: 14,
       child: Column(children: children),
     );
   }

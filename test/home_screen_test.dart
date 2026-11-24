@@ -203,6 +203,34 @@ void main() {
     await tester.pumpAndSettle();
   });
 
+  testWidgets('成员弹层与类型弹层用玻璃质感（第 6 条）', (tester) async {
+    await pumpHome(tester);
+
+    // 成员弹层：选项行在玻璃容器里（不是纯白不透明底）。
+    await tester.tap(find.widgetWithText(InkWell, '证件夹夹'));
+    await tester.pumpAndSettle();
+    expect(
+      find.ancestor(
+        of: find.text('添加成员'),
+        matching: find.byType(GlassContainer),
+      ),
+      findsOneWidget,
+    );
+    await tester.tap(find.widgetWithText(ListTile, '宝宝'));
+    await tester.pumpAndSettle();
+
+    // 类型弹层：同样是玻璃容器。
+    await tester.tap(find.widgetWithText(InkWell, '全部'));
+    await tester.pumpAndSettle();
+    expect(
+      find.ancestor(
+        of: find.widgetWithText(ListTile, '身份证'),
+        matching: find.byType(GlassContainer),
+      ),
+      findsOneWidget,
+    );
+  });
+
   testWidgets('类型弹层选“身份证”后只显示身份证', (tester) async {
     await pumpHome(tester);
 

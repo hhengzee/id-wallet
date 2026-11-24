@@ -1,6 +1,8 @@
 import 'dart:io';
 import 'dart:math' as math;
 
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:image/image.dart' as img;
 import 'package:image_picker/image_picker.dart';
@@ -10,10 +12,11 @@ import 'package:uuid/uuid.dart';
 
 import '../models/document.dart';
 import 'ocr/ocr_service.dart';
+import 'pdf_render_service.dart';
 
 /// 按证件类型的一次可上传照片上限：
 /// 身份证 / 护照 / 驾驶证 / 银行卡 / 社保卡各 2 张（正反面），
-/// 户口本与自定义类型 10 张（多页）。
+/// 户口本、保险与自定义类型 10 张（多页；保单 PDF 可能多页）。
 const Map<String, int> maxPhotosByType = {
   'id_card': 2,
   'passport': 2,
@@ -21,6 +24,7 @@ const Map<String, int> maxPhotosByType = {
   'bank_card': 2,
   'social_security': 2,
   'household': 10,
+  'insurance': 10,
 };
 
 /// 某证件类型最多可添加几张照片（未列出的类型默认 10 张）。
@@ -121,6 +125,18 @@ class PhotoAddFailure implements Exception {
 }
 
 /// 证件照片管理：照片只保存在应用沙盒内，不写入系统相册。
+///
+/// 第 8 条（路径存储）：数据库里只存相对路径（文件名，如
+/// `<uuid>.jpg`），内存里的 [DocumentPhoto.path] 始终是解析后的
+/// 当前沙盒绝对路径。每次用全能签装新版，iOS 会换一个新的沙盒目录
+/// （UUID 变了），旧版存的绝对路径会失效——因此：
+/// - 写入：[DatabaseService.insertPhoto] 入库前用 [toStoredPath]
+///   只存文件名；
+/// - 读取：[DocumentRepository.getPhotos] 用 [resolvePhotoPath]
+///   拼上当前 photos 目录，旧绝对路径的记录在文件找得到时自动
+///   写回相对路径（迁移），找不到时不崩溃、显示缺失占位；
+/// - 读/删/裁剪/旋转/分享等文件操作一律先经 [resolvePhotoPath]
+///   解析，不再有任何地方直接用库里的原始 path 拼文件。
 class PhotoService {
   PhotoService._();
 
@@ -129,7 +145,45 @@ class PhotoService {
   final ImagePicker _picker = ImagePicker();
   final _uuid = const Uuid();
 
+  /// PDF 渲染服务（renderer 可替换，测试注入 fake）。
+  final PdfRenderService pdfRenderService = PdfRenderService();
+
+  /// 测试用：覆盖 photos 目录（生产代码始终用 path_provider）。
+  @visibleForTesting
+  static Directory? photosDirOverride;
+
+  /// 存入数据库的相对路径形式：只留文件名。
+  /// 旧绝对路径与 `photos/<uuid>.jpg` 形式的相对路径都归一化为文件名。
+  static String toStoredPath(String path) => p.basename(path);
+
+  /// 该条记录是否还是旧的绝对路径写法，需要迁移。
+  static bool needsMigration(String storedPath) => p.isAbsolute(storedPath);
+
+  /// 把库里存的路径（相对文件名，或旧的绝对路径）解析为当前
+  /// 沙盒下的绝对路径：
+  /// - 绝对路径且文件就在该处（当前沙盒、或测试用的临时文件）：
+  ///   直接用，不改动；
+  /// - 绝对路径但文件已不在该处（旧版全能签重装后沙盒 UUID 变了）：
+  ///   取 basename 拼上当前 photos 目录；
+  /// - 相对路径（文件名）：拼上当前 photos 目录。
+  Future<String> resolvePhotoPath(String storedPath) async {
+    if (p.isAbsolute(storedPath)) {
+      if (await File(storedPath).exists()) return storedPath;
+    }
+    final dir = await _photoDir;
+    return p.join(dir.path, p.basename(storedPath));
+  }
+
+  /// 解析后的照片文件。
+  Future<File> resolvePhotoFile(String storedPath) async =>
+      File(await resolvePhotoPath(storedPath));
+
+  /// 解析后的照片文件是否存在。
+  Future<bool> photoFileExists(String storedPath) async =>
+      await (await resolvePhotoFile(storedPath)).exists();
+
   Future<Directory> get _photoDir async {
+    if (photosDirOverride != null) return photosDirOverride!;
     final appDir = await getApplicationDocumentsDirectory();
     final dir = Directory(p.join(appDir.path, 'photos'));
     if (!await dir.exists()) {
@@ -245,17 +299,89 @@ class PhotoService {
     return pickFromGalleryToSandbox(documentId, label);
   }
 
+  /// 把图片字节存入沙盒 photos/ 目录（PDF 渲染页用），返回 [DocumentPhoto]
+  /// （不写数据库，由调用方决定何时入库；不做 autoOrient——渲染页
+  /// 本来就是正向的）。返回的 path 是当前沙盒绝对路径（内存形式）。
+  Future<DocumentPhoto> saveBytesToSandbox(
+    Uint8List bytes,
+    String documentId,
+    String label,
+  ) async {
+    final dir = await _photoDir;
+    final fileName = '${_uuid.v4()}.jpg';
+    final target = File(p.join(dir.path, fileName));
+    await target.writeAsBytes(bytes);
+    return DocumentPhoto(
+      id: _uuid.v4(),
+      documentId: documentId,
+      path: target.path,
+      label: label,
+      createdAt: DateTime.now(),
+    );
+  }
+
+  /// 选一个 PDF 文件（系统文件选择器，只显示 .pdf）。
+  /// 用户取消返回 null；iOS 上用 UIDocumentPickerViewController，全本地。
+  Future<String?> pickPdfPath() async {
+    final file = await FilePicker.pickFile(
+      type: FileType.custom,
+      allowedExtensions: ['pdf'],
+    );
+    return file?.path;
+  }
+
+  /// 把 [pdfPath] 处的 PDF 各页渲染成图片并存入沙盒（第 7 条）：
+  /// 每页一张 JPEG（2 倍点尺寸，足够 OCR），标注“第 N 页”，
+  /// 最多渲染 [maxCount] 页（调用方按类型上限与已添加数算出剩余量传入）。
+  /// 返回存入沙盒的照片列表与 PDF 总页数（总页数 > 导入页数时，
+  /// 调用方提示用户只导入了前几页）；渲染失败抛 [PhotoAddFailure]。
+  Future<({List<DocumentPhoto> photos, int totalPages})> importPdfPages(
+    String pdfPath,
+    String documentId,
+    int firstIndex, {
+    required int maxCount,
+  }) async {
+    ({List<Uint8List> pages, int totalPages}) rendered;
+    try {
+      rendered = await pdfRenderService.renderPages(
+        pdfPath,
+        maxPages: maxCount,
+      );
+    } catch (e) {
+      throw PhotoAddFailure.fromPickError(e);
+    }
+    final pages = rendered.pages;
+    if (pages.isEmpty) {
+      throw const PhotoAddFailure(
+        PhotoAddFailureKind.unknown,
+        '这个 PDF 没有可识别的页面，请换一个 PDF 试试。',
+      );
+    }
+    final photos = <DocumentPhoto>[];
+    for (var i = 0; i < pages.length; i++) {
+      photos.add(await saveBytesToSandbox(
+        pages[i],
+        documentId,
+        '第 ${firstIndex + i + 1} 页',
+      ));
+    }
+    return (photos: photos, totalPages: rendered.totalPages);
+  }
+
   /// 把 [path] 处的图片按 [rect]（显示坐标下的像素矩形）裁剪后写回原文件，
   /// 返回裁剪后的尺寸。纯 Dart 实现（`image` 包，无原生代码），全离线。
   /// 解码前先 [img.bakeOrientation]：Flutter 显示图片时会按 EXIF 方向
   /// 呈现，裁剪框的坐标是显示坐标；先把像素烘焙到与显示一致的方向，
   /// 裁剪才不会错位。裁剪后的文件不再带方向 EXIF（像素已是正向）。
   /// rect 超出图片范围时夹到图片内；解码失败时抛 [PhotoAddFailure]。
+  /// [path] 先经 [resolvePhotoPath] 解析（第 8 条）：传入旧绝对路径
+  /// 时也能找到当前沙盒下的文件。
   Future<({int width, int height})> cropImageFile(
     String path,
     math.Rectangle<int> rect,
   ) async {
-    final bytes = await File(path).readAsBytes();
+    final resolved = await resolvePhotoPath(path);
+    final bytes = await File(resolved).readAsBytes();
     final decoded = img.decodeImage(bytes);
     if (decoded == null) {
       throw const PhotoAddFailure(
@@ -267,14 +393,44 @@ class PhotoService {
     final w = rect.width.clamp(1, oriented.width - x).toInt();
     final h = rect.height.clamp(1, oriented.height - y).toInt();
     final cropped = img.copyCrop(oriented, x: x, y: y, width: w, height: h);
-    await File(path).writeAsBytes(img.encodeJpg(cropped, quality: 90));
+    await File(resolved).writeAsBytes(img.encodeJpg(cropped, quality: 90));
     return (width: cropped.width, height: cropped.height);
   }
 
+  /// 把 [path] 处的图片顺时针旋转 90°×[quarterTurns] 后写回原文件，
+  /// 返回旋转后的尺寸（第 4 条 b：裁剪页的手动旋转）。
+  /// 与裁剪页的 RotatedBox 方向一致（正角顺时针）。先 bakeOrientation
+  /// 再旋转，与裁剪的显示坐标一致；写回后不再带方向 EXIF。
+  /// [quarterTurns] 为 0 时不做任何事、直接返回当前尺寸。
+  /// 解码失败时抛 [PhotoAddFailure]。
+  /// [path] 先经 [resolvePhotoPath] 解析（第 8 条）。
+  Future<({int width, int height})> rotateImageFile(
+    String path,
+    int quarterTurns,
+  ) async {
+    final resolved = await resolvePhotoPath(path);
+    final bytes = await File(resolved).readAsBytes();
+    final decoded = img.decodeImage(bytes);
+    if (decoded == null) {
+      throw const PhotoAddFailure(
+          PhotoAddFailureKind.unknown, '这张照片无法读取，请换一张照片试试。');
+    }
+    final oriented = img.bakeOrientation(decoded);
+    final turns = quarterTurns % 4;
+    if (turns == 0) {
+      return (width: oriented.width, height: oriented.height);
+    }
+    final rotated = img.copyRotate(oriented, angle: 90 * turns);
+    await File(resolved).writeAsBytes(img.encodeJpg(rotated, quality: 90));
+    return (width: rotated.width, height: rotated.height);
+  }
+
   /// 删除沙盒中的照片文件（忽略不存在的情况）。
+  /// [path] 先经 [resolvePhotoPath] 解析（第 8 条）：旧绝对路径
+  /// 也能删到当前沙盒下的文件；文件已不存在时静默成功。
   Future<void> deleteFile(String path) async {
     try {
-      final file = File(path);
+      final file = await resolvePhotoFile(path);
       if (await file.exists()) {
         await file.delete();
       }

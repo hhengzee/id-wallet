@@ -111,6 +111,7 @@ class FieldDef {
     required this.key,
     required this.label,
     this.kind = FieldKind.text,
+    this.options,
   });
 
   /// 字段键（稳定不变，如 'id_number'）。
@@ -119,6 +120,10 @@ class FieldDef {
   /// 展示标签，如“身份证号”。
   final String label;
   final FieldKind kind;
+
+  /// 固定可选项（第 1、3 条：卡组织、卡类等枚举字段）：
+  /// 非空时编辑页用下拉选择而不是文本框；识别不到留空手选，不猜。
+  final List<String>? options;
 }
 
 /// 解析出的一个字段。

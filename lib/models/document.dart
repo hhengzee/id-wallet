@@ -75,6 +75,12 @@ class BuiltinTypes {
         icon: 'household',
         isBuiltin: true,
         sortOrder: 6),
+    DocumentType(
+        id: 'insurance',
+        name: '保险',
+        icon: 'insurance',
+        isBuiltin: true,
+        sortOrder: 7),
   ];
 
   /// 内置类型默认需要填写证件号码；户口本等没有固定号码的也可以留空。
@@ -325,6 +331,17 @@ class DocumentPhoto {
   /// 照片标注，如“正面”“反面”。
   final String label;
   final DateTime createdAt;
+
+  /// 第 8 条：读库时 [DocumentRepository.getPhotos] 会把库里存的
+  /// 相对路径解析成当前沙盒绝对路径（并迁移旧绝对路径记录），
+  /// 内存里的 path 始终是解析后的绝对路径。
+  DocumentPhoto copyWith({String? path, String? label}) => DocumentPhoto(
+        id: id,
+        documentId: documentId,
+        path: path ?? this.path,
+        label: label ?? this.label,
+        createdAt: createdAt,
+      );
 
   Map<String, dynamic> toMap() => {
         'id': id,

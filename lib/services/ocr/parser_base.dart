@@ -22,6 +22,8 @@ String? validateParsedValue(String typeKey, FieldDef def, String value) {
           return validateIdNumber(value);
         case 'card_number':
           return validateBankCardNumber(value);
+        case 'security_code':
+          return validateSecurityCode(value);
         case 'passport_number':
           return validatePassportNumber(value);
         case 'household_number':
@@ -36,6 +38,12 @@ String? validateParsedValue(String typeKey, FieldDef def, String value) {
           return validateGender(value);
         case 'ethnicity':
           return validateEthnicity(value);
+        case 'card_scheme':
+          return validateCardScheme(value);
+        case 'card_type':
+          return validateCardType(value);
+        case 'plate_number':
+          return validatePlateNumber(value);
         case 'name':
         case 'holder_name':
         case 'member_name':
@@ -65,15 +73,17 @@ ParsedField? buildField(
   );
 }
 
-/// 由起止两个日期命中结果构造一个 valid_period 字段：
+/// 由起止两个日期命中结果构造一个期限字段（默认 'valid_period'，
+/// 保险传 periodKey: 'insurance_period'）：
 /// 两边都有为“起始 — 截止”；只有起始为“起始 — ”；只有截止为单个日期；
 /// 两边都没有返回 null（留空，不编造）。日期命中但解析失败时保留
 /// 原文、由校验标出，不编造、不静默丢掉。
 ParsedField? buildPeriodField(
   String typeKey,
   ({String value, double confidence})? startHit,
-  ({String value, double confidence})? endHit,
-) {
+  ({String value, double confidence})? endHit, {
+  String periodKey = 'valid_period',
+}) {
   if (startHit == null && endHit == null) return null;
   String? startText;
   String? endText;
@@ -101,7 +111,7 @@ ParsedField? buildPeriodField(
           : endText!;
   return buildField(
     typeKey,
-    defOf(typeKey, 'valid_period'),
+    defOf(typeKey, periodKey),
     (value: text, confidence: confidence),
   );
 }

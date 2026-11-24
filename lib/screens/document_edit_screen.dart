@@ -14,12 +14,14 @@ import '../services/ocr/ocr_service.dart';
 import '../services/ocr/parser_base.dart';
 import '../services/ocr/parser_registry.dart';
 import '../services/ocr/schemas.dart';
+import '../services/ocr/text_utils.dart';
 import '../services/ocr/validators.dart';
 import '../services/photo_add_flow.dart';
 import '../services/photo_service.dart';
 import '../utils/format.dart';
 import '../widgets/apple_design.dart';
 import '../widgets/glass.dart';
+import '../widgets/photo_image.dart';
 import 'photo_crop_screen.dart';
 import 'photo_viewer.dart';
 
@@ -124,9 +126,13 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
       _fields = Map<String, String>.from(doc.fields);
       _fieldConfidence = Map<String, double>.from(doc.fieldConfidence);
       _ocrRawText = doc.ocrText;
-      // 老记录的签发日期可能为空：从有效期限文本里取起始日兜底。
-      _issueDate ??=
-          validityStartOf(issueDate: _issueDate, periodText: doc.fields['valid_period']);
+      // 老记录的签发日期可能为空：从期限字段文本里取起始日兜底
+      // （有效期限 / 保险期，见 periodFieldKey）。
+      final periodKey = periodFieldKey(doc.typeId);
+      _issueDate ??= validityStartOf(
+        issueDate: _issueDate,
+        periodText: periodKey == null ? null : doc.fields[periodKey],
+      );
     }
     if (!mounted) return;
     setState(() {
@@ -177,6 +183,15 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
   /// 有效期（有效期限）都已由核心行展示。
   Set<String> get _coveredKeys => coreCoveredFieldKeys(_typeId ?? '');
 
+  /// 期限区段标题：有期限字段的类型用该字段的标签（保险“保险期”，
+  /// 其余“有效期限”）；没有期限字段的类型仍显示“有效期限”
+  /// （银行卡月/年有效期也走这对日期框）。
+  String get _periodLabel {
+    final key = periodFieldKey(_typeId ?? '');
+    if (key == null) return '有效期限';
+    return defOf(_typeId ?? '', key).label;
+  }
+
   /// 结构化字段（去掉核心输入框已覆盖的，以及与核心号码重复的号码类字段，
   /// 如通用“号码”与“证件号码”输入框值相同就不重复展示）。
   /// 顺序：主姓名字段最前（第 7 条补充：姓名、号码在前），其余按 schema 顺序。
@@ -189,6 +204,19 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
             _fields[d.key] ??
             '';
         if (normalizeFieldValue(current) == numberNorm) return false;
+      }
+      // 第 7 条：车牌只在车辆相关保险时显示——已有值（已填或识别到）
+      // 时显示；无值时只有保单文本（保单名称/识别全文）含车辆关键词
+      // 才显示，非车险不显示该行。
+      if (d.key == 'plate_number') {
+        final current = _fieldControllers[d.key]?.text ??
+            _fields[d.key] ??
+            '';
+        if (current.trim().isEmpty) {
+          final haystack =
+              '${_fields['policy_name'] ?? ''}\n${_ocrRawText ?? ''}';
+          if (!containsVehicleInsuranceKeyword(haystack)) return false;
+        }
       }
       return true;
     }).toList();
@@ -213,6 +241,9 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
     _fieldControllers.clear();
     _fieldFocusNodes.clear();
     for (final def in _structuredFields) {
+      // 固定可选项字段（第 1、3 条：卡组织、卡类）不用文本框，
+      // 用下拉选择，值直接存在 _fields 里。
+      if (def.options != null) continue;
       // 日期类字段显示成年 月日（存储仍是 ISO，见 _save 的转回），
       // 其余字段 displayFieldValue 原样返回。
       final controller = TextEditingController(
@@ -283,6 +314,62 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
     for (final photo in added) {
       await _cropPhotoFile(photo, willReRecognize: false);
       if (!mounted) return;
+    }
+    await _recognizePhotos(added);
+  }
+
+  /// 上传 PDF 保单（第 7 条，仅保险类型）：选 PDF → 每页渲染成图片
+  /// 存入沙盒 → 走同一套 OCR 识别流程。PDF 页已是整页，不再逐页弹
+  /// 出裁剪；超过本次剩余页数的部分不渲染，并提示用户。
+  Future<void> _addPdf() async {
+    final max = maxPhotosForType(_typeId ?? '');
+    final remaining = max - _photos.length;
+    if (remaining <= 0) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('该类型最多添加 $max 张照片')),
+      );
+      return;
+    }
+    final docId = widget.doc?.id ?? 'pending-${_uuid.v4()}';
+    final pdfPath = await PhotoAddFlow.pickWithProgress<String>(
+      context,
+      progressLabel: '正在打开文件…',
+      failureTitle: 'PDF 选择失败',
+      pick: () => _photoService.pickPdfPath(),
+    );
+    if (pdfPath == null || !mounted) return;
+    final imported =
+        await PhotoAddFlow.pickWithProgress<
+            ({List<DocumentPhoto> photos, int totalPages})>(
+      context,
+      progressLabel: '正在渲染 PDF 页面…',
+      failureTitle: 'PDF 导入失败',
+      pick: () => _photoService.importPdfPages(
+        pdfPath,
+        docId,
+        _photos.length,
+        maxCount: remaining,
+      ),
+    );
+    if (imported == null || imported.photos.isEmpty || !mounted) return;
+    final added = imported.photos;
+    setState(() {
+      _photos = [..._photos, ...added];
+      for (final photo in added) {
+        _stagedPhotoIds.add(photo.id);
+      }
+    });
+    // PDF 页数超过本次剩余量时，只导入了前几页，明确告诉用户。
+    if (imported.totalPages > added.length) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'PDF 共 ${imported.totalPages} 页，本次只导入了前 ${added.length} 页',
+          ),
+        ),
+      );
     }
     await _recognizePhotos(added);
   }
@@ -434,7 +521,10 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
     final issues = <String, String?>{};
     var count = 0;
     for (final def in _structuredFields) {
-      final value = _fieldControllers[def.key]?.text.trim() ?? '';
+      // 固定可选项字段的值存在 _fields 里（无文本框），其余读输入框。
+      final value = def.options != null
+          ? (_fields[def.key] ?? '').trim()
+          : (_fieldControllers[def.key]?.text.trim() ?? '');
       final issue =
           value.isEmpty ? null : validateParsedValue(typeKey, def, value);
       issues[def.key] = issue;
@@ -494,6 +584,17 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
                 _addPhoto(ImageSourceKind.gallery);
               },
             ),
+            // 第 7 条：保险支持上传 PDF 保单——每页渲染成图片再识别。
+            if (_typeId == 'insurance')
+              ListTile(
+                leading: const Icon(Icons.picture_as_pdf_outlined),
+                title: const Text('上传 PDF 保单'),
+                subtitle: Text('每页转为图片识别，本次最多 $remaining 页'),
+                onTap: () {
+                  Navigator.of(context).pop();
+                  _addPdf();
+                },
+              ),
             ListTile(
               leading: const Icon(Icons.close),
               title: const Text('取消'),
@@ -552,29 +653,49 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
     );
   }
 
+  /// ID-1 尺寸的卡片类证件（第 4 条 a）：裁剪框固定成卡片比例。
+  /// 护照是 ID-3、户口本是竖版，不强制。
+  bool _isId1Type(String? typeId) => const {
+        'id_card',
+        'bank_card',
+        'driver_license',
+        'social_security',
+      }.contains(typeId);
+
   /// 打开裁剪页并执行裁剪（文件就地改写）；取消返回 false。
   /// 不做重认，由调用方决定随后是否识别。
   /// [willReRecognize] 只控制裁剪页底部的提示文案：上传时裁剪是
   /// 识别前裁剪（确认后按裁剪后的照片识别），上传后裁剪是重新识别。
+  /// 卡片类证件（身份证 / 银行卡 / 驾驶证 / 社保卡）裁剪框固定成
+  /// ID-1 比例（第 4 条 a）；手动旋转的圈数先旋转文件、再裁剪。
   Future<bool> _cropPhotoFile(
     DocumentPhoto photo, {
     required bool willReRecognize,
   }) async {
-    final rect = await Navigator.of(context).push<math.Rectangle<int>>(
-      ApplePageRoute<math.Rectangle<int>>(
+    final result = await Navigator.of(context)
+        .push<({math.Rectangle<int> rect, int quarterTurns})>(
+      ApplePageRoute<({math.Rectangle<int> rect, int quarterTurns})>(
         builder: (_) => PhotoCropScreen(
           imagePath: photo.path,
           willReRecognize: willReRecognize,
+          cardAspectRatio:
+              _isId1Type(_typeId) ? kId1CardAspectRatio : null,
         ),
       ),
     );
-    if (rect == null || !mounted) return false;
+    if (result == null || !mounted) return false;
     final ok = await PhotoAddFlow.pickWithProgress<bool>(
       context,
       progressLabel: '正在裁剪照片…',
       failureTitle: '裁剪失败',
       pick: () async {
-        await _photoService.cropImageFile(photo.path, rect);
+        if (result.quarterTurns != 0) {
+          await _photoService.rotateImageFile(
+            photo.path,
+            result.quarterTurns,
+          );
+        }
+        await _photoService.cropImageFile(photo.path, result.rect);
         return true;
       },
     );
@@ -697,14 +818,16 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
       );
       return;
     }
-    // 有效期限字段由两个日期框同步：起止日期即该字段的起止，
+    // 期限字段由两个日期框同步：起止日期即该字段的起止，
     // 缺一边时序列化里空着（见 formatPeriodText）。
-    if (_schema.any((d) => d.key == 'valid_period')) {
+    // 字段键按类型取（保险是 insurance_period，其余是 valid_period）。
+    final periodKey = periodFieldKey(_typeId ?? '');
+    if (periodKey != null) {
       final periodText = formatPeriodText(_issueDate, _expiryDate);
       if (periodText.isEmpty) {
-        _fields.remove('valid_period');
+        _fields.remove(periodKey);
       } else {
-        _fields['valid_period'] = periodText;
+        _fields[periodKey] = periodText;
       }
     }
     setState(() => _saving = true);
@@ -896,8 +1019,8 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
                                       ClipRRect(
                                         borderRadius:
                                             BorderRadius.circular(10),
-                                        child: Image.file(
-                                          File(photo.path),
+                                        child: PhotoImage(
+                                          path: photo.path,
                                           fit: BoxFit.cover,
                                         ),
                                       ),
@@ -1065,9 +1188,13 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
                       onChanged: (_) => _validateStructured(),
                     ),
                     const SizedBox(height: 20),
-                    // 有效期限是一个字段：两个日期框中间一个横杠，
+                    // 期限是一个字段：两个日期框中间一个横杠，
                     // [开始日期] — [结束日期]，缺的一边留空。
-                    _sectionTitle(context, '有效期限'),
+                    // 保险叫“保险期”，其余叫“有效期限”（字段标签即标题）。
+                    _sectionTitle(
+                      context,
+                      _periodLabel,
+                    ),
                     _periodRow(context),
                     if (_expiryDate != null)
                       Padding(
@@ -1118,6 +1245,50 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
   Widget _structuredField(BuildContext context, FieldDef def) {
     final theme = Theme.of(context);
     final issue = _showFieldErrors ? _fieldIssues[def.key] : null;
+    // 固定可选项字段（第 1、3 条：卡组织、卡类）用下拉选择：
+    // 识别不到留空、用户手选，不猜。值直接写 _fields。
+    if (def.options != null) {
+      final current = _fields[def.key];
+      final value =
+          current != null && def.options!.contains(current) ? current : null;
+      return Padding(
+        padding: const EdgeInsets.only(bottom: 12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              def.label,
+              style: theme.textTheme.titleSmall?.copyWith(
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            const SizedBox(height: 6),
+            DropdownButtonFormField<String>(
+              value: value,
+              hint: const Text('请选择'),
+              items: def.options!
+                  .map((o) => DropdownMenuItem(value: o, child: Text(o)))
+                  .toList(),
+              decoration: InputDecoration(
+                border: const OutlineInputBorder(),
+                errorText: issue,
+                errorStyle: const TextStyle(color: Colors.orange),
+              ),
+              style: issue == null
+                  ? null
+                  : const TextStyle(color: Colors.orange),
+              onChanged: (v) {
+                _manuallyEditedKeys.add(def.key);
+                setState(() {
+                  _fields[def.key] = v ?? '';
+                });
+                if (_showFieldErrors) _validateStructured(showErrors: true);
+              },
+            ),
+          ],
+        ),
+      );
+    }
     return Padding(
       padding: const EdgeInsets.only(bottom: 12),
       child: Column(
@@ -1160,6 +1331,9 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
           TextFormField(
             controller: _fieldControllers[def.key],
             focusNode: _fieldFocusNodes[def.key],
+            // 安全码是 3~4 位数字：弹数字键盘（mobile-ui-design §9）。
+            keyboardType:
+                def.key == 'security_code' ? TextInputType.number : null,
             decoration: InputDecoration(
               border: const OutlineInputBorder(),
               errorText: issue,

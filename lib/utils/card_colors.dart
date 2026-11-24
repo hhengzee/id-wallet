@@ -35,6 +35,9 @@ CardGradient gradientForType(String typeId) {
     case 'household':
       // 户口本：棕色
       return const CardGradient(Color(0xFFB45309), Color(0xFF78350F));
+    case 'insurance':
+      // 保险：紫色（与深蓝/酒红/墨绿/深灰/天蓝/棕色均不撞）
+      return const CardGradient(Color(0xFF7C3AED), Color(0xFF4C1D95));
     default:
       return gradientForCustomType(typeId);
   }

@@ -1,4 +1,3 @@
-import 'dart:io';
 import 'dart:math' show pi, sin;
 import 'dart:ui' show lerpDouble;
 
@@ -6,15 +5,18 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../models/document.dart';
+import '../screens/photo_crop_screen.dart';
 import '../screens/photo_viewer.dart';
 import '../services/document_repository.dart';
 import '../services/ocr/field_dedup.dart';
+import '../services/ocr/parser_base.dart';
 import '../services/ocr/schemas.dart';
 import '../utils/format.dart';
 import 'apple_design.dart';
 import 'document_card.dart';
 import 'field_row.dart';
 import 'glass.dart';
+import 'photo_image.dart';
 
 /// 苹果钱包式卡片堆叠（可直接测试的独立组件，HomeScreen 只负责供数据）。
 ///
@@ -837,16 +839,42 @@ class _ExpandedInfo extends StatefulWidget {
 class _ExpandedInfoState extends State<_ExpandedInfo> {
   bool _showNumber = false;
 
+  /// 安全码默认打码（第 2 条）：与证件号码同款眼睛切换。
+  bool _showSecurityCode = false;
+
   /// 本证件的照片（卡片封面下方横滑区用）。
   List<DocumentPhoto> _photos = [];
   int _photoIndex = 0;
-  late final PageController _photoController;
+
+  /// 照片条带按卡片比例两张并排（第 5 条）：每页宽 = 一张照片宽，
+  /// viewportFraction 由条带宽算出（见 didChangeDependencies）。
+  late PageController _photoController;
+  double _photoViewportFraction = 0.88;
 
   @override
   void initState() {
     super.initState();
-    _photoController = PageController(viewportFraction: 0.88);
+    _photoController =
+        PageController(viewportFraction: _photoViewportFraction);
     _loadPhotos();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // 条带宽 = 屏宽 − 堆叠左右边距 16×2 − 玻璃内边距 16×2；
+    // 两张并排，每张宽 (条带宽 − 10) / 2。
+    final stripWidth = MediaQuery.sizeOf(context).width - 64;
+    final fraction = ((stripWidth - 10) / 2) / stripWidth;
+    if ((fraction - _photoViewportFraction).abs() > 0.001) {
+      _photoViewportFraction = fraction;
+      final page = _photoIndex;
+      _photoController.dispose();
+      _photoController = PageController(
+        viewportFraction: fraction,
+        initialPage: page,
+      );
+    }
   }
 
   @override
@@ -899,6 +927,21 @@ class _ExpandedInfoState extends State<_ExpandedInfo> {
         .showSnackBar(const SnackBar(content: Text('已复制')));
   }
 
+  /// 期限区段标题与期限字段文本（第 7 条）：有期限字段的类型用该字段
+  /// 的标签（保险“保险期”，其余“有效期限”）；没有期限字段的类型
+  /// 仍显示“有效期限”、取数为空（只按 issueDate/expiryDate 展示）。
+  String _periodLabel(DocumentRecord doc) {
+    final key = periodFieldKey(doc.typeId);
+    if (key == null) return '有效期限';
+    return defOf(doc.typeId, key).label;
+  }
+
+  String? _periodText(DocumentRecord doc) {
+    final key = periodFieldKey(doc.typeId);
+    if (key == null) return null;
+    return doc.fields[key];
+  }
+
   /// 去重后的 OCR 字段行：类型号码字段与核心号码重复时去掉，
   /// 号码类字段值相同时只留标签更具体的；核心行已展示的字段
   /// （号码、签发日期、有效期限）不再重复出现。
@@ -937,7 +980,7 @@ class _ExpandedInfoState extends State<_ExpandedInfo> {
     final lines = <String>[
       if (doc.number.isNotEmpty) '证件号码：${doc.number}',
       if (doc.issueDate != null || doc.expiryDate != null)
-        '有效期限：${formatPeriodRange(validityStartOf(issueDate: doc.issueDate, periodText: doc.fields['valid_period']), doc.expiryDate)}',
+        '${_periodLabel(doc)}：${formatPeriodRange(validityStartOf(issueDate: doc.issueDate, periodText: _periodText(doc)), doc.expiryDate)}',
     ];
     final rows = _dedupedRows();
     final nameKey = primaryNameFieldByType[doc.typeId];
@@ -990,93 +1033,105 @@ class _ExpandedInfoState extends State<_ExpandedInfo> {
               ),
             ],
           ),
-          // 照片横滑区（第 8 条）：高度 128 → 76，只作缩略条——
-          // 点照片进全屏放大预览，横滑仍可切换正反面；省下的高度
-          // 让字段列表多露出一行。高度常量须与首页的 _photoStripHeight
-          // 保持一致（条带 76 + 圆点行与间距约 34 = 110）。
-          if (_photos.isNotEmpty) ...[
-            const SizedBox(height: 8),
-            SizedBox(
-              height: 76,
-              child: PageView.builder(
-                controller: _photoController,
-                itemCount: _photos.length,
-                onPageChanged: (i) => setState(() => _photoIndex = i),
-                itemBuilder: (context, i) {
-                  final photo = _photos[i];
-                  return Padding(
-                    padding: EdgeInsets.only(
-                      right: i == _photos.length - 1 ? 0 : 10,
-                    ),
-                    child: GestureDetector(
-                      onTap: () => _openPhotoViewer(i),
-                      child: PressScale(
-                        child: ClipRRect(
-                          borderRadius: BorderRadius.circular(12),
-                          child: Stack(
-                            fit: StackFit.expand,
-                            children: [
-                              Image.file(File(photo.path), fit: BoxFit.cover),
-                              Positioned(
-                                left: 0,
-                                right: 0,
-                                bottom: 0,
-                                child: Container(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 8,
-                                    vertical: 4,
-                                  ),
-                                  color: Colors.black54,
-                                  child: Text(
-                                    photo.label,
-                                    style: const TextStyle(
-                                      color: Colors.white,
-                                      fontSize: 12,
-                                    ),
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
-                  );
-                },
-              ),
-            ),
-            const SizedBox(height: 6),
-            Row(
-              children: [
-                for (var i = 0; i < _photos.length; i++)
-                  Container(
-                    width: 6,
-                    height: 6,
-                    margin: const EdgeInsets.only(right: 4),
-                    decoration: BoxDecoration(
-                      color: i == _photoIndex
-                          ? theme.colorScheme.primary
-                          : theme.colorScheme.outline.withValues(alpha: 0.4),
-                      shape: BoxShape.circle,
-                    ),
-                  ),
-                const Spacer(),
-                Text(
-                  '${_photoIndex + 1} / ${_photos.length}',
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: theme.colorScheme.onSurfaceVariant,
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 4),
-          ],
+          // 照片横滑区（第 5、8 条）：等比缩小、两张并排——
+          // 每张宽 (条带宽 − 10) / 2、高按卡片比例 1.586 算，正反面
+          // 同时看得到；上一轮的 76px 是把照片压扁，不再用。
+          // 点照片进全屏放大预览，横滑仍可切换。条带放在字段列表里
+          // 一起滚动：小屏下面板矮时条带可滚上去，不会把底部按钮顶溢出。
           Expanded(
             child: ListView(
               padding: EdgeInsets.zero,
               children: [
+                if (_photos.isNotEmpty) ...[
+                  const SizedBox(height: 8),
+                  LayoutBuilder(
+                    builder: (context, constraints) {
+                      final itemWidth = (constraints.maxWidth - 10) / 2;
+                      final stripHeight = itemWidth / kId1CardAspectRatio;
+                      return SizedBox(
+                        height: stripHeight,
+                        child: PageView.builder(
+                          controller: _photoController,
+                          itemCount: _photos.length,
+                          onPageChanged: (i) =>
+                              setState(() => _photoIndex = i),
+                          itemBuilder: (context, i) {
+                            final photo = _photos[i];
+                            return Padding(
+                              padding: EdgeInsets.only(
+                                right: i == _photos.length - 1 ? 0 : 10,
+                              ),
+                              child: GestureDetector(
+                                onTap: () => _openPhotoViewer(i),
+                                child: PressScale(
+                                  child: ClipRRect(
+                                    borderRadius: BorderRadius.circular(12),
+                                    child: Stack(
+                                      fit: StackFit.expand,
+                                      children: [
+                                        PhotoImage(
+                                            path: photo.path,
+                                            fit: BoxFit.cover),
+                                        Positioned(
+                                          left: 0,
+                                          right: 0,
+                                          bottom: 0,
+                                          child: Container(
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 8,
+                                              vertical: 4,
+                                            ),
+                                            color: Colors.black54,
+                                            child: Text(
+                                              photo.label,
+                                              style: const TextStyle(
+                                                color: Colors.white,
+                                                fontSize: 12,
+                                              ),
+                                              maxLines: 1,
+                                              overflow:
+                                                  TextOverflow.ellipsis,
+                                            ),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            );
+                          },
+                        ),
+                      );
+                    },
+                  ),
+                  const SizedBox(height: 6),
+                  Row(
+                    children: [
+                      for (var i = 0; i < _photos.length; i++)
+                        Container(
+                          width: 6,
+                          height: 6,
+                          margin: const EdgeInsets.only(right: 4),
+                          decoration: BoxDecoration(
+                            color: i == _photoIndex
+                                ? theme.colorScheme.primary
+                                : theme.colorScheme.outline
+                                    .withValues(alpha: 0.4),
+                            shape: BoxShape.circle,
+                          ),
+                        ),
+                      const Spacer(),
+                      Text(
+                        '${_photoIndex + 1} / ${_photos.length}',
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: theme.colorScheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 4),
+                ],
                 // 姓名最前（没有姓名字段的证件类型直接从号码开始）。
                 if (nameRow != null)
                   FieldRow(
@@ -1101,13 +1156,15 @@ class _ExpandedInfoState extends State<_ExpandedInfo> {
                               setState(() => _showNumber = !_showNumber),
                         ),
                 ),
-                // 有效期限是一个字段：[开始日期] — [结束日期]。
+                // 期限是一个字段：[开始日期] — [结束日期]。
+                // 标题与取数按类型走 periodFieldKey：保险叫“保险期”
+                // （insurance_period），其余叫“有效期限”。
                 FieldRow(
-                  label: '有效期限',
+                  label: _periodLabel(doc),
                   value: formatPeriodRange(
                     validityStartOf(
                       issueDate: doc.issueDate,
-                      periodText: doc.fields['valid_period'],
+                      periodText: _periodText(doc),
                     ),
                     doc.expiryDate,
                   ),
@@ -1117,18 +1174,37 @@ class _ExpandedInfoState extends State<_ExpandedInfo> {
                           formatPeriodRange(
                             validityStartOf(
                               issueDate: doc.issueDate,
-                              periodText: doc.fields['valid_period'],
+                              periodText: _periodText(doc),
                             ),
                             doc.expiryDate,
                           ),
                         ),
                 ),
                 for (final row in restRows)
-                  FieldRow(
-                    label: row.label,
-                    value: row.value,
-                    onCopy: () => _copy(row.value),
-                  ),
+                  if (row.key == 'security_code')
+                    // 安全码（第 2 条）默认打码，点眼睛才显示明文。
+                    FieldRow(
+                      label: row.label,
+                      value: _showSecurityCode
+                          ? row.value
+                          : '•' * row.value.length,
+                      onCopy: () => _copy(row.value),
+                      trailing: FieldRow.compactIconButton(
+                        tooltip:
+                            _showSecurityCode ? '隐藏安全码' : '显示安全码',
+                        icon: _showSecurityCode
+                            ? Icons.visibility_off_outlined
+                            : Icons.visibility_outlined,
+                        onPressed: () => setState(
+                            () => _showSecurityCode = !_showSecurityCode),
+                      ),
+                    )
+                  else
+                    FieldRow(
+                      label: row.label,
+                      value: row.value,
+                      onCopy: () => _copy(row.value),
+                    ),
                 // 备注最后。
                 if (doc.notes.isNotEmpty)
                   FieldRow(

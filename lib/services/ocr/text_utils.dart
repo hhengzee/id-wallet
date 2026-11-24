@@ -619,6 +619,29 @@ bool _startsWithFieldLabel(String text) {
   return (value: hit.value, confidence: hit.confidence);
 }
 
+/// 车辆相关保险的关键词（第 7 条）：保单文本里出现任一词即判定为车险，
+/// 解析器才产出车牌字段、编辑页才显示车牌行；非车险不显示车牌。
+/// 注意“商业险”也用于非车险种时极少见，保单上出现即按车险处理
+/// （用户可在编辑页删掉车牌行对应的值）。
+const List<String> vehicleInsuranceKeywords = [
+  '交强险',
+  '商业险',
+  '机动车',
+  '车牌',
+  '车牌号',
+  '号牌号码',
+  '车架号',
+  '发动机号',
+  '车辆识别代号',
+  'VIN',
+];
+
+/// 文本是否含车辆相关保险关键词（不区分大小写，VIN 全大写匹配）。
+bool containsVehicleInsuranceKeyword(String text) {
+  final upper = text.toUpperCase();
+  return vehicleInsuranceKeywords.any((k) => upper.contains(k.toUpperCase()));
+}
+
 /// 通用日期提取：从文本中找第一个合法日期并返回标准格式 yyyy-MM-dd。
 ({String value, double confidence})? findFirstDateAsIso(List<OcrLine> lines) {
   final hit = findDate(lines);

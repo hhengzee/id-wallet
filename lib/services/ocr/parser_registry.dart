@@ -7,6 +7,7 @@ import 'parsers/driver_license_parser.dart';
 import 'parsers/generic_parser.dart';
 import 'parsers/household_parser.dart';
 import 'parsers/id_card_parser.dart';
+import 'parsers/insurance_parser.dart';
 import 'parsers/passport_parser.dart';
 import 'parsers/social_security_parser.dart';
 import 'schemas.dart';
@@ -27,6 +28,7 @@ ParsedDocument parseOcr(
     'bank_card' => BankCardParser(),
     'social_security' => SocialSecurityParser(),
     'household' => HouseholdParser(),
+    'insurance' => InsuranceParser(),
     _ => GenericParser(),
   };
   if (parser is BankCardParser) {
@@ -125,7 +127,9 @@ DocumentRecord applyParsedToRecord(
     if (raw != null) {
       if (doc.typeId == 'bank_card') {
         expiryDate = parseMonthYearText(raw);
-      } else if (expiryKey == 'valid_period') {
+      } else if (expiryKey == periodFieldKey(doc.typeId)) {
+        // 有效期限 / 保险期类字段：取截止日期接进到期提醒
+        // （到期前 30/7/1 天），起始日期同时作为签发日期（起日）。
         expiryDate = periodEndFromText(raw);
         // 有效期限的起始日期就是签发日期（户口本等有单独签发日期
         // 字段的类型已在上面取过，不会被覆盖）。
