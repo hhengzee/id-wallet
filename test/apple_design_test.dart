@@ -282,7 +282,7 @@ void main() {
 
     testWidgets('右滑跟手：当前页随手指横移，上一页视差回位、变亮', (tester) async {
       await openDetail(tester);
-      // 顶页完全盖住时：上一页左移 30px、最暗；顶页自身无偏移、无遮罩。
+      // 顶页完全盖住时：上一页左移 60px、最暗；顶页自身无偏移、无遮罩。
       // 首页被盖住时处于 offstage，计数查找要带 skipOffstage: false。
       expect(
         find.byKey(
@@ -291,7 +291,7 @@ void main() {
         ),
         findsNWidgets(2),
       );
-      expect(homeParallaxX(tester), closeTo(-30, 0.5));
+      expect(homeParallaxX(tester), closeTo(-60, 0.5));
       expect(homeDim(tester)?.color?.a, closeTo(0.2, 0.01));
       expect(
         find.byKey(const ValueKey('swipe-back-dim'), skipOffstage: false),
@@ -308,11 +308,11 @@ void main() {
         tester.getTopLeft(find.text('detail-body')).dx,
         closeTo(before.dx + 200, 2.0),
       );
-      // (b) 进度 1/4：上一页从 -30 回到 -22.5，遮罩从 0.2 淡到 0.15。
-      expect(homeParallaxX(tester), closeTo(-22.5, 1.0));
+      // (b) 进度 1/4：上一页从 -60 回到 -45，遮罩从 0.2 淡到 0.15。
+      expect(homeParallaxX(tester), closeTo(-45, 1.0));
       expect(homeDim(tester)?.color?.a, closeTo(0.15, 0.02));
 
-      // 松手（200 < 400 一半）：弹簧弹回，不返回。
+      // 松手（200 < 267，1/3 屏宽）：弹簧弹回，不返回。
       await gesture.up();
       await tester.pumpAndSettle();
       expect(find.text('detail-body'), findsOneWidget);
@@ -320,11 +320,11 @@ void main() {
         tester.getTopLeft(find.text('detail-body')).dx,
         closeTo(before.dx, 2.0),
       );
-      expect(homeParallaxX(tester), closeTo(-30, 0.5));
+      expect(homeParallaxX(tester), closeTo(-60, 0.5));
       expect(homeDim(tester)?.color?.a, closeTo(0.2, 0.01));
     });
 
-    testWidgets('松手超过一半屏宽 → 返回上一页，上一页回位变亮', (tester) async {
+    testWidgets('松手超过 1/3 屏宽 → 返回上一页，上一页回位变亮', (tester) async {
       await openDetail(tester);
       final center = tester.getCenter(find.text('detail-body'));
       final gesture = await tester.startGesture(center);
@@ -343,13 +343,31 @@ void main() {
       expect(homeDim(tester), isNull);
     });
 
-    testWidgets('快甩但不足半屏 → 不返回（松手判定只看宽度，不看速度）',
+    testWidgets('第 5 条 v1.0.21：松手 300px（超 1/3、不足半屏）→ 返回',
         (tester) async {
       await openDetail(tester);
-      await tester.fling(find.text('detail-body'), const Offset(300, 0), 5000);
+      // 300px > 267（1/3 屏宽）但 < 400（半屏）：旧阈值下弹回，
+      // 新阈值下返回——这正是用户要的“1/3 就返回”。
+      final center = tester.getCenter(find.text('detail-body'));
+      final gesture = await tester.startGesture(center);
+      await gesture.moveBy(const Offset(300, 0));
+      await tester.pump();
+      await gesture.up();
+      await tester.pumpAndSettle();
+      expect(find.text('detail-body'), findsNothing);
+      expect(find.text('home-body'), findsOneWidget);
+      expect(homeParallaxX(tester), closeTo(0, 0.5));
+      expect(homeDim(tester), isNull);
+    });
+
+    testWidgets('快甩但不足 1/3 屏宽 → 不返回（松手判定只看宽度，不看速度）',
+        (tester) async {
+      await openDetail(tester);
+      // 甩 200px（< 267，1/3 屏宽）：速度再快也不返回。
+      await tester.fling(find.text('detail-body'), const Offset(200, 0), 5000);
       await tester.pumpAndSettle();
       expect(find.text('detail-body'), findsOneWidget);
-      expect(homeParallaxX(tester), closeTo(-30, 0.5));
+      expect(homeParallaxX(tester), closeTo(-60, 0.5));
       expect(homeDim(tester)?.color?.a, closeTo(0.2, 0.01));
     });
 
@@ -357,7 +375,7 @@ void main() {
         (tester) async {
       await openDetail(tester);
       final before = tester.getTopLeft(find.text('detail-body'));
-      // 向右快拖 100px（约 50ms，速度约 2000px/s），未过半屏（400）。
+      // 向右快拖 100px（约 50ms，速度约 2000px/s），未过 1/3 屏宽（约 267）。
       await tester.timedDragFrom(
         tester.getCenter(find.text('detail-body')),
         const Offset(100, 0),
@@ -378,7 +396,7 @@ void main() {
         tester.getTopLeft(find.text('detail-body')).dx,
         closeTo(before.dx, 2.0),
       );
-      expect(homeParallaxX(tester), closeTo(-30, 0.5));
+      expect(homeParallaxX(tester), closeTo(-60, 0.5));
     });
   });
 }

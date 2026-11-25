@@ -1,6 +1,10 @@
+import 'dart:math' show Random;
+import 'dart:ui' show PointMode;
+
 import 'package:flutter/material.dart';
 
 import '../models/document.dart';
+import '../services/card_color_theme_service.dart';
 import '../utils/card_colors.dart';
 import '../utils/format.dart';
 
@@ -68,6 +72,10 @@ String? cardSubtitleFor(DocumentRecord doc) {
 String _yearMonth(DateTime d) =>
     '${d.year}.${d.month.toString().padLeft(2, '0')}';
 
+/// 钱包卡片圆角（第 9 条 v1.0.21：20→24，稍大一点；全套卡片、
+/// 左滑操作区底色、展开面板统一用它，照片等小元素另用小圆角）。
+const double kWalletCardRadius = 24;
+
 /// 钱包风格的证件卡片：圆角、渐变配色、柔和阴影，样式参考 Apple Wallet。
 ///
 /// 正面排版（参考随身卡夹）：左上角大字类型名加粗、紧跟其后的小字副标题
@@ -102,50 +110,248 @@ class WalletCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final gradient = gradientForType(doc.typeId);
+    // 卡片颜色跟随当前主题（2026-11-25：设置里可切换三套主题）：
+    // 监听 CardColorThemeService 的 notifier，设置页一点即换色，
+    // 不用重启；首页卡堆、详情页用的都是同一个 WalletCard，
+    // 两处一起换。
+    return ValueListenableBuilder<CardColorTheme>(
+      valueListenable: CardColorThemeService.instance.notifier,
+      builder: (context, theme, _) => _buildCard(context, theme),
+    );
+  }
+
+  Widget _buildCard(BuildContext context, CardColorTheme theme) {
+    final gradient = gradientForType(doc.typeId, theme);
+    // 卡面前景色（第 8 条 v1.0.21）：每种底色配指定的 on* 色，
+    // 不再全写死白色——浅底用深色、深底用白色（见 card_colors.dart）。
+    final onCard = gradient.foreground;
+    // 点缀色（月光白与白底大色块有）：月光白是右上角图标与顶部细色带，
+    // 白底大色块是左侧大色块与右上角图标；其他元素仍用前景色。
+    final accent = gradient.accent;
     final subtitle = cardSubtitleFor(doc);
+    // 分层材质的强度按主题走（2026-11-25 第二版）：
+    // vivid（新版深色）与 metal（金属光泽）质感更浓——光源更亮、
+    // 斜光更明显、暗角更收、高光更清晰；metal 另加一层拉丝细线
+    // （_BrushedMetalPainter，横向细线，像金属银行卡的拉丝面）。
+    // 旧深色 muted 与浅色保留旧参数（它们是“存起来”的版本，质感不动）。
+    // wallet（真实卡面，2026-11-25 第三版）走另一套做法：
+    // 顶部微光＋细腻颗粒＋底部内阴影＋顶部 1px 高光边，
+    // 像光落在实体卡面上，不要“设计感渐变卡片”的味道。
+    // moonwhite（月光白）、colorblock（白底大色块）、candy（糖果亮渐变）
+    // 质感最轻：光源与斜光都很淡、暗角只 0.04，近白/浅底经不起强光；
+    // 月光白顶部高光边不要（白底上看不见），改由点缀色细带来收边；
+    // 白底大色块也不要高光边（左侧色块收边），内容左移让出色块；
+    // 糖果亮渐变保留 1px 高光边。
+    final richTexture = theme == CardColorTheme.vivid ||
+        theme == CardColorTheme.metal;
+    final walletTexture = theme == CardColorTheme.wallet;
+    final moonwhiteTexture = theme == CardColorTheme.moonwhite;
+    final colorblockTexture = theme == CardColorTheme.colorblock;
+    final metalTexture = theme == CardColorTheme.metal;
+    final candyTexture = theme == CardColorTheme.candy;
+    // 浅底三套（月光白、白底大色块、糖果亮渐变）共用轻质感参数。
+    final lightTexture =
+        moonwhiteTexture || colorblockTexture || candyTexture;
     final card = Container(
       height: 200,
       decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(20),
+        borderRadius: BorderRadius.circular(kWalletCardRadius),
         gradient: gradient.gradient,
-        // 玻璃高光描边：细白边；卡片不要阴影，只留圆角和类型配色。
+        // 细边：前景色低透明度描边，比白边更贴合底色（浅底不刺眼）；
+        // 月光白与白底大色块再淡一档（0.12），近白卡面只要一道很轻的边；
+        // 糖果亮渐变 0.18，浅底够看又不抢。
         border: Border.all(
-          color: Colors.white.withValues(alpha: 0.35),
+          color: onCard.withValues(
+              alpha: moonwhiteTexture || colorblockTexture
+                  ? 0.12
+                  : candyTexture
+                      ? 0.18
+                      : 0.28),
         ),
       ),
-      child: Stack(
-        children: [
-          // 液态玻璃高光：左上斜向的柔和反光（不做内层模糊，
-          // 避免把卡片本身的渐变配色洗淡）。
-          Positioned.fill(
-            child: Container(
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(20),
-                gradient: LinearGradient(
-                  begin: Alignment.topLeft,
-                  end: Alignment.bottomRight,
-                  colors: [
-                    Colors.white.withValues(alpha: 0.22),
-                    Colors.white.withValues(alpha: 0.0),
-                  ],
-                  stops: const [0.0, 0.55],
+      // 圆角裁剪（第 9 条 v1.0.21）：光影层与右下角大图标都收进圆角内，
+      // 不让它们从圆角外漏出来（之前只靠各层自己的圆角装饰兜底）。
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(kWalletCardRadius),
+        child: Stack(
+          children: [
+            // 分层材质（第 8 条 v1.0.21，全套统一做法；都是纯渐变容器，
+            // 不用 BackdropFilter/Opacity，卡片光栅已缓存、代价低）：
+            // ① 左上柔和光源（径向高光，像光从左上方照在卡面上）；
+            // vivid 与金属版更亮、覆盖更广，光源更有存在感。
+            // 真实卡面版：改成顶部微光（竖向、像光从上方落在实体卡上），
+            // 不做左上径向光源。
+            // 浅底三套：光源很淡（0.10），近白/浅底经不起强光。
+            Positioned.fill(
+              child: Container(
+                decoration: BoxDecoration(
+                  gradient: walletTexture
+                      ? const LinearGradient(
+                          begin: Alignment.topCenter,
+                          end: Alignment.bottomCenter,
+                          colors: [
+                            Color.fromRGBO(255, 255, 255, 0.10),
+                            Color.fromRGBO(255, 255, 255, 0.0),
+                          ],
+                          stops: [0.0, 0.45],
+                        )
+                      : RadialGradient(
+                          center: const Alignment(-0.7, -0.9),
+                          radius: richTexture ? 1.3 : 1.1,
+                          colors: [
+                            Color.fromRGBO(255, 255, 255,
+                                richTexture
+                                    ? 0.26
+                                    : lightTexture
+                                        ? 0.10
+                                        : 0.16),
+                            const Color.fromRGBO(255, 255, 255, 0.0),
+                          ],
+                          stops: richTexture
+                              ? const [0.0, 0.65]
+                              : const [0.0, 0.7],
+                        ),
                 ),
               ),
             ),
-          ),
-          // 右下角淡淡的大图标装饰，保持克制。
-          Positioned(
-            right: -12,
-            bottom: -18,
-            child: Icon(
-              iconForType(typeIcon),
-              size: 120,
-              color: Colors.white.withValues(alpha: 0.08),
+            // ② 斜向微光（液态玻璃高光，左上到右下逐渐消失）；
+            // vivid 与金属版更明显，但峰值 0.30 不过曝。
+            // 真实卡面版：不要斜向微光（实体卡没有这道光）。
+            // 浅底三套：只留 0.08 的淡光，浅底上太亮会发灰。
+            Positioned.fill(
+              child: Container(
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                    colors: [
+                      Colors.white.withValues(
+                          alpha: walletTexture
+                              ? 0.0
+                              : richTexture
+                                  ? 0.30
+                                  : lightTexture
+                                      ? 0.08
+                                      : 0.18),
+                      Colors.white.withValues(alpha: 0.0),
+                    ],
+                    stops: richTexture
+                        ? const [0.0, 0.6]
+                        : const [0.0, 0.55],
+                  ),
+                ),
+              ),
             ),
-          ),
+            // ③ 底部暗角（下方压暗一档，卡面有前后纵深）；
+            // vivid 与金属版收一点（0.10→0.06、从 0.62 起），不抢底色。
+            // 真实卡面版：底部内阴影（只压最下面一小段、0.14），
+            // 像实体卡底沿的阴影。
+            // 浅底三套：只压 0.04——亮底配深字，暗角太深
+            // 会吃掉底部一行（号码与有效期）的对比度。
+            Positioned.fill(
+              child: Container(
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: [
+                      Colors.black.withValues(alpha: 0.0),
+                      Colors.black.withValues(
+                          alpha: walletTexture
+                              ? 0.14
+                              : richTexture
+                                  ? 0.06
+                                  : lightTexture
+                                      ? 0.04
+                                      : 0.10),
+                    ],
+                    stops: walletTexture
+                        ? const [0.82, 1.0]
+                        : richTexture
+                            ? const [0.62, 1.0]
+                            : lightTexture
+                                ? const [0.70, 1.0]
+                                : const [0.55, 1.0],
+                  ),
+                ),
+              ),
+            ),
+            // ④ 顶部 1px 高光边（光线掠过卡片顶沿，材质感的点睛）；
+            // vivid 与金属版更清晰：更亮（0.55）、更粗（1.5px）。
+            // 真实卡面版：1px、0.5（实体卡顶沿的一道亮边）。
+            // 月光白与白底大色块：不要高光边（白底上看不见；
+            // 色块主题由左侧色块收边）；糖果亮渐变保留。
+            if (!moonwhiteTexture && !colorblockTexture)
+              Positioned(
+                top: 0,
+                left: 16,
+                right: 16,
+                child: Container(
+                  height: richTexture ? 1.5 : 1,
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      colors: [
+                        Colors.white.withValues(alpha: 0.0),
+                        Colors.white.withValues(
+                            alpha: walletTexture
+                                ? 0.5
+                                : richTexture
+                                    ? 0.55
+                                    : 0.35),
+                        Colors.white.withValues(alpha: 0.0),
+                      ],
+                      stops: const [0.0, 0.5, 1.0],
+                    ),
+                  ),
+                ),
+              ),
+            // ⑤ 细腻颗粒（只真实卡面有）：磨砂颗粒，像实体卡的表面
+            // 纹理；透明度很低，不影响文字清晰度。
+            if (walletTexture)
+              Positioned.fill(
+                child: CustomPaint(painter: _GrainPainter()),
+              ),
+            // ⑥ 拉丝金属（只金属光泽有）：横向细线，像金属银行卡的
+            // 拉丝面；透明度很低，只做质感，不影响文字清晰度。
+            if (metalTexture)
+              Positioned.fill(
+                child: CustomPaint(painter: _BrushedMetalPainter()),
+              ),
+            // ⑦ 月光白专属：顶部一条 5px 细色带（点缀色），卡面是近白的，
+            // 颜色只留在这里与右上角图标上；ClipRRect 已把顶部两角
+            // 收进卡片圆角，不用再单独处理。
+            if (moonwhiteTexture && accent != null)
+              Positioned(
+                top: 0,
+                left: 0,
+                right: 0,
+                child: Container(height: 5, color: accent),
+              ),
+            // ⑧ 白底大色块专属：左侧一条 84px 宽的饱和色块（点缀色），
+            // 通高；内容区左移 104px（见下方 padding），标题从色块
+            // 右侧起；ClipRRect 把左侧两角收进卡片圆角。
+            if (colorblockTexture && accent != null)
+              Positioned(
+                top: 0,
+                bottom: 0,
+                left: 0,
+                child: Container(width: 84, color: accent),
+              ),
+            // 右下角淡淡的大图标装饰，保持克制。
+            Positioned(
+              right: -12,
+              bottom: -18,
+              child: Icon(
+                iconForType(typeIcon),
+                size: 120,
+                color: onCard.withValues(alpha: 0.07),
+              ),
+            ),
           Padding(
-            padding: const EdgeInsets.fromLTRB(20, 18, 20, 16),
+            // 白底大色块：左侧 84px 色块，内容左移 104px（色块＋20 间距），
+            // 标题从色块右侧起；其他主题左 20。
+            padding: EdgeInsets.fromLTRB(
+                colorblockTexture ? 104 : 20, 18, 20, 16),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
@@ -166,8 +372,8 @@ class WalletCard extends StatelessWidget {
                             flex: 0,
                             child: Text(
                               typeName,
-                              style: const TextStyle(
-                                color: Colors.white,
+                              style: TextStyle(
+                                color: onCard,
                                 fontSize: 20,
                                 fontWeight: FontWeight.w700,
                                 letterSpacing: 0.5,
@@ -183,7 +389,7 @@ class WalletCard extends StatelessWidget {
                                 child: Text(
                                   subtitle,
                                   style: TextStyle(
-                                    color: Colors.white.withValues(alpha: 0.85),
+                                    color: onCard.withValues(alpha: 0.85),
                                     fontSize: 13,
                                   ),
                                   maxLines: 1,
@@ -200,7 +406,10 @@ class WalletCard extends StatelessWidget {
                       children: [
                         Icon(
                           iconForType(typeIcon),
-                          color: Colors.white.withValues(alpha: 0.9),
+                          // 月光白与白底大色块：图标用点缀色（卡面近白，
+                          // 颜色只留在这里与色带/色块上）；
+                          // 其他主题用前景色。
+                          color: accent ?? onCard.withValues(alpha: 0.9),
                           size: 20,
                         ),
                         if (doc.isExpiringSoon) ...[
@@ -209,19 +418,19 @@ class WalletCard extends StatelessWidget {
                             padding: const EdgeInsets.symmetric(
                                 horizontal: 8, vertical: 3),
                             decoration: BoxDecoration(
-                              color: Colors.white.withValues(alpha: 0.22),
+                              color: onCard.withValues(alpha: 0.18),
                               borderRadius: BorderRadius.circular(999),
                             ),
                             child: Row(
                               mainAxisSize: MainAxisSize.min,
                               children: [
-                                const Icon(Icons.warning_amber_rounded,
-                                    size: 13, color: Colors.white),
+                                Icon(Icons.warning_amber_rounded,
+                                    size: 13, color: onCard),
                                 const SizedBox(width: 3),
                                 Text(
                                   doc.isExpired ? '已过期' : '即将到期',
-                                  style: const TextStyle(
-                                    color: Colors.white,
+                                  style: TextStyle(
+                                    color: onCard,
                                     fontSize: 11,
                                     fontWeight: FontWeight.w600,
                                   ),
@@ -244,7 +453,7 @@ class WalletCard extends StatelessWidget {
                             ? (doc.number.isEmpty ? '未填写号码' : doc.number)
                             : maskNumber(doc.number),
                         style: TextStyle(
-                          color: Colors.white.withValues(alpha: 0.85),
+                          color: onCard.withValues(alpha: 0.85),
                           fontSize: 15,
                           letterSpacing: 1.2,
                         ),
@@ -256,7 +465,7 @@ class WalletCard extends StatelessWidget {
                       Text(
                         '有效期至 ${formatDate(doc.expiryDate)}',
                         style: TextStyle(
-                          color: Colors.white.withValues(alpha: 0.85),
+                          color: onCard.withValues(alpha: 0.85),
                           fontSize: 12,
                         ),
                       ),
@@ -267,12 +476,13 @@ class WalletCard extends StatelessWidget {
           ),
         ],
       ),
+      ),
     );
 
     final tappable = Material(
       color: Colors.transparent,
       child: InkWell(
-        borderRadius: BorderRadius.circular(20),
+        borderRadius: BorderRadius.circular(kWalletCardRadius),
         onTap: onTap,
         child: card,
       ),
@@ -281,4 +491,76 @@ class WalletCard extends StatelessWidget {
     if (heroTag == null) return tappable;
     return Hero(tag: heroTag!, child: tappable);
   }
+}
+
+/// 真实卡面颗粒：细腻的磨砂颗粒，像实体卡的表面纹理。
+/// 点位按固定种子生成，同一张卡每次画出来一样；白黑各半、
+/// 透明度 0.04，只做质感，不影响文字清晰度。画在卡片的
+/// RepaintBoundary 缓存层里，只录一次，不随滚动重画。
+class _GrainPainter extends CustomPainter {
+  _GrainPainter() {
+    final random = Random(0x2A5E6E);
+    for (var i = 0; i < 360; i++) {
+      final point = Offset(random.nextDouble(), random.nextDouble());
+      if (i.isEven) {
+        _white.add(point);
+      } else {
+        _black.add(point);
+      }
+    }
+  }
+
+  final _white = <Offset>[];
+  final _black = <Offset>[];
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final whitePaint = Paint()
+      ..color = const Color.fromRGBO(255, 255, 255, 0.04)
+      ..strokeWidth = 1.0
+      ..strokeCap = StrokeCap.round;
+    final blackPaint = Paint()
+      ..color = const Color.fromRGBO(0, 0, 0, 0.04)
+      ..strokeWidth = 1.0
+      ..strokeCap = StrokeCap.round;
+    Offset scale(Offset p) =>
+        Offset(p.dx * size.width, p.dy * size.height);
+    canvas.drawPoints(
+        PointMode.points, _white.map(scale).toList(), whitePaint);
+    canvas.drawPoints(
+        PointMode.points, _black.map(scale).toList(), blackPaint);
+  }
+
+  @override
+  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
+}
+
+/// 金属光泽拉丝：横向细线，像金属银行卡的拉丝面。
+/// 每 3px 一条 1px 细线，白黑交替、透明度很低（白 0.05 / 黑 0.03），
+/// 只做质感，不影响文字清晰度。画在卡片的 RepaintBoundary 缓存层里，
+/// 只录一次，不随滚动重画。线位是规则的等距排布，不用随机种子。
+class _BrushedMetalPainter extends CustomPainter {
+  @override
+  void paint(Canvas canvas, Size size) {
+    final whitePaint = Paint()
+      ..color = const Color.fromRGBO(255, 255, 255, 0.05)
+      ..strokeWidth = 1.0;
+    final blackPaint = Paint()
+      ..color = const Color.fromRGBO(0, 0, 0, 0.03)
+      ..strokeWidth = 1.0;
+    var y = 1.0;
+    var white = true;
+    while (y < size.height) {
+      canvas.drawLine(
+        Offset(0, y),
+        Offset(size.width, y),
+        white ? whitePaint : blackPaint,
+      );
+      white = !white;
+      y += 3;
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
 }

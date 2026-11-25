@@ -146,8 +146,9 @@ void main() {
     expect(memberTopRight.dx, lessThan(typeTopLeft.dx));
 
     // 静止时第一张卡不被按钮压住：卡顶落在三个按钮下沿的下方、
-    // 留约 8px 空隙（按钮 56 高，下沿 y 64，卡顶 y 72），打开
-    // 首页不再重叠；按钮保持固定悬浮，滚动时卡片从按钮后经过。
+    // 留约 20px 空隙（按钮 56 高，下沿 y 64，卡顶 y 84，第 3 条
+    // v1.0.21：72 太挤），打开首页不再重叠；按钮保持固定悬浮，
+    // 滚动时卡片从按钮后经过。
     final cardCount = tester.widgetList(find.byType(WalletCard)).length;
     expect(cardCount, greaterThan(0)); // 种子至少有一张卡
     final tops = <double>[
@@ -161,8 +162,8 @@ void main() {
       settingsBottomLeft.dy,
     ]) {
       expect(topCardTop, greaterThan(bottom));
-      // 卡顶在按钮下沿下方约 8px（允许 4px 误差）。
-      expect(topCardTop - bottom, moreOrLessEquals(8, epsilon: 4));
+      // 卡顶在按钮下沿下方约 20px（允许 4px 误差）。
+      expect(topCardTop - bottom, moreOrLessEquals(20, epsilon: 4));
     }
     // 按钮不把整张卡顶盖住：卡顶在按钮顶边之下（按钮 y 8 起）。
     expect(topCardTop, greaterThan(memberTopLeft.dy));

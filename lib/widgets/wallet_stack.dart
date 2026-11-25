@@ -1,4 +1,4 @@
-import 'dart:math' show pi, sin;
+import 'dart:math' show max, min, pi, sin;
 import 'dart:ui' show lerpDouble;
 
 import 'package:flutter/material.dart';
@@ -94,6 +94,12 @@ double carouselReleaseVelocity({
   return raw * slope;
 }
 
+/// 把松手速度限幅到弹簧能吸收的范围（第 2 条 v1.0.21，见 [kMaxSpringVelocity]）：
+/// 速度方向与大小感保留，只剪掉超过弹簧刚度、只会造成多冲的那部分。
+/// 轮播偏移（张/秒）与展开进度（e/秒）共用这一个限幅。
+double clampSpringVelocity(double velocity) =>
+    min(max(velocity, -kMaxSpringVelocity), kMaxSpringVelocity);
+
 /// 左滑操作（第 13 条）的触发阈值（px）：向左滑过它就停在操作区，
 /// 露出隐藏与删除两个按钮；没过则弹簧弹回。
 const double kSwipeActionsThreshold = 110;
@@ -122,6 +128,19 @@ const double kAdvanceFlingVelocity = 600;
 /// 的幅度太大；0.5 时拖 112px 才走满一格，卡堆跟手变慢一半，
 /// 松手判定（进度/速度阈值）与落点（下移一格）都不变。
 const double kAdvanceDragScale = 0.5;
+
+/// 弹簧初速度限幅（第 2 条 v1.0.21，单位：张/秒或 e/秒）：
+/// 松手速度传给弹簧时，超过 ω×0.15 的部分只会让弹簧在落点外
+/// 多冲、不会让落点更快——弹簧自身的恢复力已提供行程速度。
+/// ω = 2π/0.35 ≈ 18，限幅 2.7 时探针实测：上滑前进超调 0.57 张→0.02 张，
+/// 边界回弹扎深半张→0.02 张；多张快甩的行程不受影响。
+/// 只限幅、不清零：速度方向与大小感保留，落位仍从手指速度平滑接续。
+const double kMaxSpringVelocity = 2.7;
+
+/// 两段式收起的分段点（e 值，第 1 条 v1.0.21）：收起时 e 高于它只收面板，
+/// 低于它只插卡片。按收起弹簧（临界阻尼、response 0.35）实测：
+/// e 到 0.15 约 0.19s、到 0.01 约 0.37s，两段各约一半。
+const double kCollapsePanelEnd = 0.15;
 
 /// 展开进度视为“已收起”的误差（第 3、5 条）：弹簧模拟的终值只在容差
 /// 内接近目标、不会精确等于 0（实测收起后 e≈0.00004），直接用 > 0
@@ -509,11 +528,14 @@ class _WalletStackState extends State<WalletStack>
       }
     }
     // 长按拖动中的卡：跟手指走（不参与展开插值，排序时本就是轮播态）。
+    // 第 1 条 v1.0.21 两段式：插值系数用 [_cardLerpFactor] 而不是 e——
+    // 面板回收段卡片停在展开位不动，面板收完后卡片才开始滑回槽位
+    // （收起时插进上下两张之间，第 4 条 v1.0.20）。
     final base = id == _reorderDocId
         ? (_reorderSettling
               ? carouselTop + _reorderController.value
               : _grabSlotTop + _reorderController.value)
-        : lerpDouble(carouselTop, expandedTop, _expandController.value)!;
+        : lerpDouble(carouselTop, expandedTop, _cardLerpFactor)!;
     return widget.topOffset + base;
   }
 
@@ -559,17 +581,32 @@ class _WalletStackState extends State<WalletStack>
   double get _collapsedAreaTop =>
       widget.topOffset + widget.cardHeight + widget.gap + _currentInfoHeight;
 
-  /// 展开信息面板的揭示系数（0..1，第 1、4 条 v1.0.20）：面板高度
-  /// = 系数 × 面板全高，从展开卡片下方滑出/滑回。
-  /// 展开时跟 e 走；收起时走 2e（e=0.5 时面板已完全退场），
-  /// 卡片滑回槽位的后半程不再被面板盖住、插入过程全程可见。
+  /// 收起进行中：父组件已把 expandedDocId 置空，但展开进度 e 还没
+  /// 回到 0、卡片视觉上仍展开着（两段式收起与插入动画都看这个状态，
+  /// 而不是父组件的 flag）。
+  bool get _collapsing =>
+      widget.expandedDocId == null && _lastExpandedDocId != null;
+
+  /// 展开信息面板的揭示系数（0..1，第 1、4 条 v1.0.20，第 1 条 v1.0.21 两段式）：
+  /// 展开时跟 e 走；收起时两段走——e 从 1 到 [kCollapsePanelEnd] 只收面板
+  /// （系数从 1 到 0，面板向上收进卡片、卡片不动），
+  /// e 低于分段点时面板已收完、系数恒为 0，卡片再插回卡堆。
+  /// 旧做法（揭示系数走 2e）是面板和卡片同时动，看起来各走各的。
   double get _panelRevealFactor {
-    final collapsing =
-        widget.expandedDocId == null && _lastExpandedDocId != null;
-    final f = collapsing
-        ? _expandController.value * 2
-        : _expandController.value;
-    return f.clamp(0.0, 1.0);
+    if (!_collapsing) return _expandController.value.clamp(0.0, 1.0);
+    return ((_expandController.value - kCollapsePanelEnd) /
+            (1 - kCollapsePanelEnd))
+        .clamp(0.0, 1.0);
+  }
+
+  /// 卡片位置的展开插值系数（0 轮播 → 1 展开，第 1 条 v1.0.21 两段式）：
+  /// 展开时跟 e 走；收起时 e 高于 [kCollapsePanelEnd] 系数恒为 1
+  /// （卡片停在展开位、只收面板），e 低于分段点系数从 1 到 0
+  /// （卡片滑回槽位做插入）。与 [_panelRevealFactor] 同一条 e 曲线
+  /// 串起来，两段之间没有停顿感。
+  double get _cardLerpFactor {
+    if (!_collapsing) return _expandController.value;
+    return (_expandController.value / kCollapsePanelEnd).clamp(0.0, 1.0);
   }
 
   /// 上滑前进的当前进度（0 = 还在展开态，1 = 已完全折叠 + 前进一格）：
@@ -694,14 +731,22 @@ class _WalletStackState extends State<WalletStack>
         final travel = target != null
             ? target - _advanceStartOffset
             : (_advanceCollapseOnly ? 1.0 : 0.0);
-        final expandVelocity = travel > 0.01
-            ? _advanceStartExpand *
-                  velocity *
-                  kAdvanceDragScale /
-                  (widget.peekHeight * travel)
-            : 0.0;
-        final offsetVelocity =
-            -velocity * kAdvanceDragScale / widget.peekHeight;
+        // 第 2 条 v1.0.21：上滑前进的松手速度限幅——快甩时换算出的
+        // 展开/偏移速度可达 18 张/秒，弹簧会多冲半张卡才落位
+        // （探针实测：v=17.9 时 s 冲到 1.36）；限幅到 2.7 后
+        // 超调 ≤ 0.02 张，多张快甩的行程不受影响（落点由
+        // snapCarouselIndex 的动量投射决定，与初速度无关）。
+        final expandVelocity = clampSpringVelocity(
+          travel > 0.01
+              ? _advanceStartExpand *
+                    velocity *
+                    kAdvanceDragScale /
+                    (widget.peekHeight * travel)
+              : 0.0,
+        );
+        final offsetVelocity = clampSpringVelocity(
+          -velocity * kAdvanceDragScale / widget.peekHeight,
+        );
         if (p >= kAdvanceProgressThreshold ||
             velocity < -kAdvanceFlingVelocity) {
           HapticFeedback.selectionClick();
@@ -785,11 +830,16 @@ class _WalletStackState extends State<WalletStack>
     }
     // 第 6 条 v1.0.20：回弹初速度用视觉速度（橡皮筋斜率衰减后），
     // 不是手指 raw 速度——否则快速下拉松手后弹簧一头扎下去再弹回。
-    final velocityUnits = carouselReleaseVelocity(
-      velocityPxPerSecond: details.velocity.pixelsPerSecond.dy,
-      peekHeight: widget.peekHeight,
-      preRubberband: _dragStartOffset - _dragDy / widget.peekHeight,
-      maxIndex: (count - 1).toDouble(),
+    // 第 2 条 v1.0.21：再限幅——短距离快甩时越界量小、橡皮筋斜率
+    // 衰减不够（探针实测：从 -0.14 以 -18.3 起步会扎到 -0.53），
+    // 限幅后回弹只比松手位深约 0.02 张。
+    final velocityUnits = clampSpringVelocity(
+      carouselReleaseVelocity(
+        velocityPxPerSecond: details.velocity.pixelsPerSecond.dy,
+        peekHeight: widget.peekHeight,
+        preRubberband: _dragStartOffset - _dragDy / widget.peekHeight,
+        maxIndex: (count - 1).toDouble(),
+      ),
     );
     _offsetController.springTo(
       target.toDouble(),
@@ -845,16 +895,43 @@ class _WalletStackState extends State<WalletStack>
 
   /// 收起已展开的左滑操作区（弹簧回 0）。操作区打开时竖滑轮播、
   /// 点卡片本身、或在别的卡上开始左滑都会先调它。
-  void _closeSwipeActions() {
+  /// 第 4 条 v1.0.21：左滑失败（没过阈值）的回弹走这条路——
+  /// 响应放慢（0.45，比默认 0.3 慢一档）、阻尼比 0.8 的欠阻尼、
+  /// 初速度继承松手时的手指速度（不要从 0 起步、也不要瞬间吸回）；
+  /// 旧做法是 response 0.3 且无速度，回弹又快又生硬。
+  /// 左滑成功（滑过阈值停在操作区）不走这里，用自己的弹簧（0.35）。
+  ///
+  /// 根因（第 4 条修时发现的既有 bug）：卡片位移是
+  /// `doc.id == _swipeDocId ? _swipeController.value : 0.0`，
+  /// 旧代码启动弹簧后立刻把 _swipeDocId 置空，弹簧跑着没人读、
+  /// 卡片在松手瞬间直接跳回原位——用户说的“回弹太快生硬”
+  /// 其实是没有回弹动画。所以 _swipeDocId 必须保持到弹簧跑完
+  /// 再清（_swipeActionsOpen 同理），回弹期间卡片继续跟弹簧值走。
+  /// 代数 [_swipeCloseGeneration] 防重入：收起中途又调一次收起
+  /// （如竖滑轮播时）或别的卡开始左滑时，旧的完成回调不再清 id。
+  int _swipeCloseGeneration = 0;
+
+  void _closeSwipeActions({double velocity = 0, double response = 0.3}) {
     if (_swipeDocId == null) return;
-    _swipeController.springTo(
-      0,
-      dampingRatio: 0.8,
-      response: 0.3,
-      instant: reduceMotion(context),
-    );
-    _swipeDocId = null;
-    _swipeActionsOpen = false;
+    final docId = _swipeDocId;
+    final generation = ++_swipeCloseGeneration;
+    _swipeController
+        .springTo(
+          0,
+          dampingRatio: 0.8,
+          response: response,
+          velocity: velocity,
+          instant: reduceMotion(context),
+        )
+        .then((_) {
+          if (!mounted) return;
+          if (_swipeCloseGeneration != generation) return;
+          if (_swipeDocId != docId) return;
+          setState(() {
+            _swipeDocId = null;
+            _swipeActionsOpen = false;
+          });
+        });
   }
 
   void _onHorizontalDragStart(DragStartDetails details, DocumentRecord doc) {
@@ -900,8 +977,13 @@ class _WalletStackState extends State<WalletStack>
     if (_swipeDocId != doc.id) return;
     final dx = _swipeController.value;
     if (dx >= -kSwipeActionsThreshold) {
-      // 没过阈值：弹回。
-      _closeSwipeActions();
+      // 没过阈值：柔和弹回（第 4 条 v1.0.21）——响应放慢、
+      // 继承松手时的手指速度（_swipeController 单位是 px，
+      // 速度直接传 px/s，不走张/秒的限幅）。
+      _closeSwipeActions(
+        velocity: details.velocity.pixelsPerSecond.dx,
+        response: 0.45,
+      );
       return;
     }
     // 滑过阈值：弹簧停在操作区宽度处，露出隐藏与删除，不弹确认框。
@@ -1338,11 +1420,13 @@ class _WalletStackState extends State<WalletStack>
             children: [
               // 左滑操作区（第 13 条）：卡片向左滑开后在右侧露出
               // “隐藏 + 删除”两个按钮（各 80px，共 160px）；
-              // 卡片盖住的部分看不见，圆角由 ClipRRect 兜底。
+              // 卡片盖住的部分看不见，圆角由 ClipRRect 兜底——
+              // 与卡片同圆角（第 9 条 v1.0.21），滑开时底色边缘
+              // 与卡片边缘对齐。
               if (swipeDx < 0)
                 Positioned.fill(
                   child: ClipRRect(
-                    borderRadius: BorderRadius.circular(20),
+                    borderRadius: BorderRadius.circular(kWalletCardRadius),
                     child: Container(
                       color: Theme.of(
                         context,
@@ -1677,7 +1761,9 @@ class _ExpandedInfoState extends State<_ExpandedInfo> {
     // 只在外层 build / 照片加载时建一次；动画帧里由 AnimatedBuilder
     // 复用（第 3 条 v1.0.18 的 child 复用规则）。
     return GlassContainer(
-      borderRadius: 20,
+      // 第 9 条 v1.0.21：面板圆角与卡片同圆角（24），上下两块视觉上
+      // 是一套；面板是实色底（baseColor），圆角直接由容器裁剪。
+      borderRadius: kWalletCardRadius,
       blurSigma: 16,
       // 第 1 条 v1.0.20：面板从第一帧起不透光——baseColor 让
       // GlassContainer 跳过模糊渐变、只画实色底（见 glass.dart），

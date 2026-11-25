@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/physics.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:id_wallet/models/document.dart';
 import 'package:id_wallet/screens/photo_crop_screen.dart';
@@ -715,10 +716,16 @@ void main() {
       await tester.tap(find.text('银行卡').first);
       await tester.pumpAndSettle();
       expect(topOf(tester, '银行卡'), closeTo(18, 2));
-      // 再点一次收起：分步 pump（弹簧按帧推进），150ms 时卡片应在
-      // 展开位（18）与轮播位（208）之间，而不是瞬间跳回 208。
+      // 再点一次收起：两段式（第 1 条 v1.0.21）——前约 0.19s 只收面板、
+      // 卡片停在展开位；150ms 时卡片仍在 18 附近（不是跳变、是还没轮到它动）。
       await tester.tap(find.text('银行卡').first);
       for (var i = 0; i < 3; i++) {
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+      expect(topOf(tester, '银行卡'), closeTo(18, 6));
+      // 再过 100ms（共 250ms）：面板已收完，卡片在展开位（18）与
+      // 轮播位（208）之间连续滑动，而不是瞬间跳回 208。
+      for (var i = 0; i < 2; i++) {
         await tester.pump(const Duration(milliseconds: 50));
       }
       final mid = topOf(tester, '银行卡');
@@ -826,13 +833,16 @@ void main() {
         expect(find.text('复制信息'), findsOneWidget);
       });
 
-      testWidgets('第 1、4 条：收起中途面板先退场、卡片连续滑回槽位',
+      testWidgets('第 1 条 v1.0.21：两段式收起——面板先收完，卡片再插回槽位',
           (tester) async {
         await pumpStack(tester, peekHeight: 56);
         await tester.tap(find.text('银行卡').first);
         await tester.pumpAndSettle();
         await tester.tap(find.text('银行卡').first);
-        // 收起弹簧跑 9 帧（约 144ms）：e ≈ 0.27。
+        // 第一段（收起弹簧跑 9 帧，约 144ms，e≈0.27）：面板已收掉约 86%，
+        // 高度约 37；卡片还停在展开位（18），没开始动——
+        // 旧做法（揭示系数走 2e）这时面板约 143 高、卡片已在半路，
+        // 两者同时动就是用户说的“别扭”。
         for (var i = 0; i < 9; i++) {
           await tester.pump(const Duration(milliseconds: 16));
         }
@@ -843,12 +853,16 @@ void main() {
           ),
           findsNothing,
         );
-        // 面板揭示系数走 2e：e≈0.27 时高度约 0.54×264 ≈ 143，
-        // 比跟 e 走（约 71）快一倍——面板先退场，卡片才看得见插回去。
-        final height = tester.getSize(panelClip(tester)).height;
-        expect(height, greaterThan(100));
-        expect(height, lessThan(220));
+        final earlyHeight = tester.getSize(panelClip(tester)).height;
+        expect(earlyHeight, greaterThan(0));
+        expect(earlyHeight, lessThan(60));
+        expect(topOf(tester, '银行卡'), closeTo(18, 3));
+        // 第二段（再跑 11 帧，约 320ms，e≈0.03）：面板已完全收完，
         // 卡片在展开位（18）与轮播位（56+18=74）之间连续滑动。
+        for (var i = 0; i < 11; i++) {
+          await tester.pump(const Duration(milliseconds: 16));
+        }
+        expect(tester.getSize(panelClip(tester)).height, lessThan(10));
         final mid = topOf(tester, '银行卡');
         expect(mid, greaterThan(18));
         expect(mid, lessThan(74));
@@ -856,21 +870,21 @@ void main() {
         expect(topOf(tester, '银行卡'), closeTo(74, 2));
       });
 
-      testWidgets('第 4 条：收起时卡片插进槽位——重叠处点到下面的卡',
+      testWidgets('第 1 条 v1.0.21：收起时卡片插进槽位——重叠处点到下面的卡',
           (tester) async {
         await pumpStack(tester, peekHeight: 56);
         await tester.tap(find.text('银行卡').first);
         await tester.pumpAndSettle();
         await tester.tap(find.text('银行卡').first);
-        // 收起弹簧跑 13 帧（约 208ms）：e ≈ 0.11，收起卡（银行卡）
-        // 顶边约 50、下边约 250，下面的护照顶边约 162——
-        // 两张卡在 162..250 重叠，点 (200, 205) 应点中护照
+        // 收起弹簧跑 20 帧（约 320ms，e≈0.03）：面板已收完，收起卡
+        // （银行卡）顶边约 46、下边约 246，下面的护照顶边约 184——
+        // 两张卡在 202..246 重叠，点 (200, 230) 应点中护照
         // （新顺序：护照盖在银行卡下面边缘之上）；旧顺序（收起卡
         // 一直置顶）会点中银行卡、重新展开它。
-        for (var i = 0; i < 13; i++) {
+        for (var i = 0; i < 20; i++) {
           await tester.pump(const Duration(milliseconds: 16));
         }
-        await tester.tapAt(const Offset(200, 205));
+        await tester.tapAt(const Offset(200, 230));
         await tester.pumpAndSettle();
         // 点中的是护照（它展开到顶部）；银行卡是展开布局里
         // 第一张折叠卡（k=1），收到面板下方 536 处。
@@ -941,6 +955,184 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.text('复制信息'), findsNothing);
         expect(topOf(tester, '银行卡'), closeTo(19, 3));
+      });
+    });
+
+    group('v1.0.21 两段式收起 / 速度限幅 / 左滑回弹', () {
+      /// 弹簧模拟在 tMax 秒内的最小/最大值（步长 1ms，测超调/下扎用）。
+      double minX(SpringSimulation sim, [double tMax = 2.0]) {
+        var m = double.infinity;
+        for (var t = 0.0; t <= tMax; t += 0.001) {
+          final x = sim.x(t);
+          if (x < m) m = x;
+        }
+        return m;
+      }
+
+      double maxX(SpringSimulation sim, [double tMax = 2.0]) {
+        var m = double.negativeInfinity;
+        for (var t = 0.0; t <= tMax; t += 0.001) {
+          final x = sim.x(t);
+          if (x > m) m = x;
+        }
+        return m;
+      }
+
+      test('第 2 条：松手速度限幅到 2.7（张/秒或 e/秒），方向保留', () {
+        expect(clampSpringVelocity(17.9), 2.7);
+        expect(clampSpringVelocity(-44.6), -2.7);
+        expect(clampSpringVelocity(1.5), 1.5);
+        expect(clampSpringVelocity(-1.5), -1.5);
+        expect(clampSpringVelocity(0), 0);
+      });
+
+      test('第 2 条：弹簧仿真——限幅后快甩超调 ≤ 0.02 张', () {
+        // 上滑前进：从 s=0.9 到 1.0，2000px/s 甩（v=17.9）。
+        final unclamped = appleSpring(
+          from: 0.9,
+          to: 1.0,
+          dampingRatio: 0.8,
+          response: 0.35,
+          velocity: 17.9,
+        );
+        expect(maxX(unclamped), greaterThan(1.3));
+        final clamped = appleSpring(
+          from: 0.9,
+          to: 1.0,
+          dampingRatio: 0.8,
+          response: 0.35,
+          velocity: clampSpringVelocity(17.9),
+        );
+        expect(maxX(clamped), lessThan(1.02));
+        // 边界回弹：从 -0.14 以 -18.3 起步（短距离快拉后的松手）。
+        final unclampedEdge = appleSpring(
+          from: -0.14,
+          to: 0.0,
+          dampingRatio: 0.8,
+          response: 0.35,
+          velocity: -18.3,
+        );
+        expect(minX(unclampedEdge), lessThan(-0.5));
+        final clampedEdge = appleSpring(
+          from: -0.14,
+          to: 0.0,
+          dampingRatio: 0.8,
+          response: 0.35,
+          velocity: clampSpringVelocity(-18.3),
+        );
+        // 限幅后只比松手位深约 0.04 张（实测 -0.177），不是半张。
+        expect(minX(clampedEdge), greaterThan(-0.20));
+      });
+
+      testWidgets('第 2 条：上滑前进快甩不冲过头——下一张卡顶不越过 10',
+          (tester) async {
+        await pumpStack(tester, peekHeight: 56);
+        await tester.tap(find.text('身份证').first);
+        await tester.pumpAndSettle();
+        // 从下方折叠区快上滑 100px（约 50ms，速度约 2000px/s）。
+        await tester.timedDragFrom(
+          const Offset(200, 550),
+          const Offset(0, -100),
+          const Duration(milliseconds: 50),
+        );
+        // 落位弹簧跑 30 帧：银行卡顶到 18 附近，超调不得让它冲出屏顶。
+        double minTop = double.infinity;
+        for (var i = 0; i < 30; i++) {
+          await tester.pump(const Duration(milliseconds: 16));
+          final t = topOf(tester, '银行卡');
+          if (t < minTop) minTop = t;
+        }
+        // 限幅后最低约 17；不限幅时弹簧冲到 1.36 张、卡顶约 -2。
+        expect(minTop, greaterThan(10));
+        await tester.pumpAndSettle();
+        expect(topOf(tester, '银行卡'), closeTo(19, 3));
+      });
+
+      testWidgets('第 2 条：上滑前进后紧接快速下拉，落位一次到位',
+          (tester) async {
+        await pumpStack(tester, peekHeight: 56, topOffset: 72);
+        await tester.tap(find.text('身份证').first);
+        await tester.pumpAndSettle();
+        // 上滑前进到下一张（银行卡到顶）。
+        await tester.timedDragFrom(
+          const Offset(200, 550),
+          const Offset(0, -100),
+          const Duration(milliseconds: 50),
+        );
+        await tester.pumpAndSettle();
+        expect(topOf(tester, '银行卡'), closeTo(90, 3));
+        // 紧接着从顶部卡快速下拉 70px（约 50ms）：只越过边界一点、
+        // 橡皮筋衰减不够，正是旧代码扎得最深的情形。
+        await tester.timedDragFrom(
+          const Offset(200, 100),
+          const Offset(0, 70),
+          const Duration(milliseconds: 50),
+        );
+        final atRelease = topOf(tester, '银行卡');
+        double maxTop = atRelease;
+        for (var i = 0; i < 30; i++) {
+          await tester.pump(const Duration(milliseconds: 16));
+          final t = topOf(tester, '银行卡');
+          if (t > maxTop) maxTop = t;
+        }
+        // 回弹只比松手位深约 0.02 张（约 1px），不是多冲半张再弹回。
+        expect(maxTop - atRelease, lessThan(8));
+        await tester.pumpAndSettle();
+        // 一次到位：回到第一张在顶，不多滚一格、不少一格。
+        expect(topOf(tester, '身份证'), closeTo(90, 2));
+        expect(topOf(tester, '银行卡'), closeTo(146, 2));
+      });
+
+      testWidgets('第 4 条：左滑没过阈值，回弹先顺着手指、再慢慢回来',
+          (tester) async {
+        await pumpStack(tester);
+        final atRest = tester
+            .getTopLeft(find.text('身份证').first)
+            .dx;
+        expect(atRest, closeTo(21, 1));
+        // 手动分步左拖（timedDrag 短距离左滑在测试里赢不了手势竞技场、
+        // 卡片根本不动——只剩 PressScale 按压的假象；分步拖 + pump
+        // 是既有竖滑测试同款写法）：4 步 × -20px，共 -80px，
+        // 没过 110 阈值，松手速度约 1250px/s（跟踪器拟合后约 -150）。
+        final center = tester.getCenter(find.text('身份证').first);
+        final gesture = await tester.startGesture(center);
+        for (var i = 0; i < 4; i++) {
+          await gesture.moveBy(const Offset(-20, 0));
+          await tester.pump(const Duration(milliseconds: 16));
+        }
+        final atRelease = tester
+            .getTopLeft(find.text('身份证').first)
+            .dx;
+        expect(atRelease, lessThan(0));
+        await gesture.up();
+        // 松手后 100ms：卡片仍明显在左（dx < -10）——
+        // 旧做法（_swipeDocId 立刻置空）松手瞬间就跳回 21；
+        // 即使只把响应放慢到 0.3、无速度，这时也已回到约 -3。
+        // 回得慢 = 响应 0.45 的欠阻尼弹簧 + 继承的松手速度在拖着它。
+        await tester.pump(const Duration(milliseconds: 100));
+        expect(
+          tester.getTopLeft(find.text('身份证').first).dx,
+          lessThan(-10),
+        );
+        // 150ms 时仍未回到原位（旧 0.3 弹簧这时约 14）。
+        await tester.pump(const Duration(milliseconds: 50));
+        expect(
+          tester.getTopLeft(find.text('身份证').first).dx,
+          lessThan(10),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          tester.getTopLeft(find.text('身份证').first).dx,
+          closeTo(21, 1),
+        );
+        expect(find.text('隐藏'), findsNothing);
+        expect(find.text('删除'), findsNothing);
+      });
+
+      testWidgets('第 3 条：topOffset=84，第一张卡顶在 84', (tester) async {
+        await pumpStack(tester, topOffset: 84);
+        expect(topOf(tester, '身份证'), closeTo(84 + 18, 2));
+        expect(topOf(tester, '银行卡'), closeTo(84 + 190 + 18, 2));
       });
     });
   });

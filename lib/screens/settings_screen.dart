@@ -1,8 +1,10 @@
 import 'package:flutter/material.dart';
 
 import '../models/document.dart';
+import '../services/card_color_theme_service.dart';
 import '../services/document_repository.dart';
 import '../services/lock_service.dart';
+import '../utils/card_colors.dart';
 import '../widgets/apple_design.dart';
 import '../widgets/glass.dart';
 import 'change_pin_screen.dart';
@@ -26,6 +28,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   bool _hasPin = false;
   BiometricKind _bioKind = BiometricKind.none;
   bool _remindersEnabled = true;
+  CardColorTheme _colorTheme = CardColorTheme.candy;
   List<DocumentType> _types = [];
   int _hiddenCount = 0;
   int _deletedCount = 0;
@@ -41,6 +44,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final hasPin = await _lock.hasPin;
     final bioKind = await _lock.biometricKind;
     final reminders = await _settings.remindersEnabled;
+    final colorTheme = CardColorThemeService.instance.current;
     final types = await _repo.getTypes();
     final hidden = await _repo.getHidden();
     // getRecentlyDeleted 内部先清理过期（超过 30 天）的再计数。
@@ -50,6 +54,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _hasPin = hasPin;
       _bioKind = bioKind;
       _remindersEnabled = reminders;
+      _colorTheme = colorTheme;
       _types = types;
       _hiddenCount = hidden.length;
       _deletedCount = deleted.length;
@@ -69,6 +74,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
     await _settings.setRemindersEnabled(value);
     await _repo.rescheduleAllReminders();
     _load();
+  }
+
+  /// 切换卡片颜色主题：写盘＋立即换色，不用重启（首页卡堆监听
+  /// CardColorThemeService 的 notifier，设置页本身不受卡片配色影响）。
+  Future<void> _setColorTheme(CardColorTheme theme) async {
+    if (theme == _colorTheme) return;
+    await CardColorThemeService.instance.setTheme(theme);
+    if (!mounted) return;
+    setState(() => _colorTheme = theme);
   }
 
   Future<void> _changePin() async {
@@ -268,6 +282,58 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   ),
                 ]),
                 const SizedBox(height: 24),
+                _sectionTitle(context, '卡片颜色'),
+                _card(context, [
+                  _colorThemeTile(
+                    context,
+                    theme: CardColorTheme.wallet,
+                    title: '真实卡面',
+                    subtitle: '像真实卡片的实色卡面，白字',
+                  ),
+                  _colorThemeTile(
+                    context,
+                    theme: CardColorTheme.moonwhite,
+                    title: '月光白',
+                    subtitle: '近白卡面，深字，点缀用饱和亮色',
+                  ),
+                  _colorThemeTile(
+                    context,
+                    theme: CardColorTheme.colorblock,
+                    title: '白底大色块',
+                    subtitle: '近白卡面，左侧一条醒目的饱和色块',
+                  ),
+                  _colorThemeTile(
+                    context,
+                    theme: CardColorTheme.metal,
+                    title: '金属光泽',
+                    subtitle: '拉丝金属质感，饱和底色',
+                  ),
+                  _colorThemeTile(
+                    context,
+                    theme: CardColorTheme.candy,
+                    title: '糖果亮渐变',
+                    subtitle: '浅底上的亮色糖果渐变',
+                  ),
+                  _colorThemeTile(
+                    context,
+                    theme: CardColorTheme.vivid,
+                    title: '深色',
+                    subtitle: '鲜明的深色卡面，白字',
+                  ),
+                  _colorThemeTile(
+                    context,
+                    theme: CardColorTheme.dark,
+                    title: '深色·柔和',
+                    subtitle: '柔和的深色卡面，白字',
+                  ),
+                  _colorThemeTile(
+                    context,
+                    theme: CardColorTheme.light,
+                    title: '浅色',
+                    subtitle: '明亮的浅色卡面，深字',
+                  ),
+                ]),
+                const SizedBox(height: 24),
                 _sectionTitle(context, '卡片管理'),
                 _card(context, [
                   ListTile(
@@ -373,6 +439,50 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ],
         ),
       ),
+    );
+  }
+
+  /// “卡片颜色”选项的一行：四个小色块预览（该主题下身份证、
+  /// 护照、驾驶证、保险的上档色）＋名称＋选中打勾；点一下即切换。
+  Widget _colorThemeTile(
+    BuildContext context, {
+    required CardColorTheme theme,
+    required String title,
+    required String subtitle,
+  }) {
+    final selected = _colorTheme == theme;
+    return ListTile(
+      leading: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          for (final color in themeSwatches(theme))
+            Padding(
+              padding: const EdgeInsets.only(right: 4),
+              child: Container(
+                width: 16,
+                height: 16,
+                decoration: BoxDecoration(
+                  color: color,
+                  shape: BoxShape.circle,
+                  border: Border.all(
+                    color: Theme.of(context)
+                        .colorScheme
+                        .outlineVariant,
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
+      title: Text(title),
+      subtitle: Text(subtitle),
+      trailing: selected
+          ? Icon(
+              Icons.check,
+              color: Theme.of(context).colorScheme.primary,
+            )
+          : null,
+      onTap: () => _setColorTheme(theme),
     );
   }
 

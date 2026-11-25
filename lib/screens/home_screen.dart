@@ -15,15 +15,15 @@ import 'settings_screen.dart';
 /// 布局是 SafeArea 内 Stack：顶部三个独立的磨砂悬浮按钮（左成员选择、
 /// 右设置、挨着设置的全部类型筛选，各自独立、不连成一条）浮在卡片
 /// 堆叠之上——卡片堆叠向上延伸到 Stack 顶部、整个卡片区域伸到按钮
-/// 下方；静止时第一张卡顶在 y72（按钮下沿 y64 下方 8px，打开首页不
-/// 重叠），这个 72 由 WalletStack 自身的 topOffset 实现、不占 Column
-/// 位置；卡片滑动时可以越过 72 上滑进按钮区、从按钮后面经过（内层
+/// 下方；静止时第一张卡顶在 y84（按钮下沿 y64 下方 20px，第 3 条
+/// v1.0.21：72 太挤、打开首页第一张卡贴着按钮），这个 84 由 WalletStack
+/// 自身的 topOffset 实现、不占 Column 位置；卡片滑动时可以越过 84
+/// 上滑进按钮区、从按钮后面经过（内层
 /// Stack Clip.none，和底部 + /搜索两个悬浮按钮一样的真悬浮）；
 /// 下方 Column（搜索框、到期提醒、卡片堆叠），底部两个圆形悬浮按钮
 /// （添加 / 搜索）浮在卡面之上——卡片堆叠占满剩余空间、独占纵向手势
 /// （上下滑动切换卡片），不再与外层滚动抢手势（上一轮 CustomScrollView
 /// 里堆叠的滑动和页面滚动抢手势，卡片跟手感出不来）。
-///
 /// 手势（见 [WalletStack]）：上下滑动切换卡片（跟手 + 弹簧吸附）、
 /// 点卡展开/收起、展开时下滑收起、左滑隐藏/删除（第 13 条）、
 /// 长按拖动排序（写库）。
@@ -53,7 +53,7 @@ class _HomeScreenState extends State<HomeScreen> {
   /// 64，卡顶 72，留 8px，打开首页不重叠）。这是 WalletStack 自身
   /// 的偏移、不是 Column 占位——堆叠盒子本身伸到 Stack 顶部，
   /// 卡片滑动时才能越过 72 上滑进按钮区、从按钮后面经过。
-  static const double _stackTopOffset = 72;
+  static const double _stackTopOffset = 84;
 
   /// 展开时其余卡片露出的边缘高度（刚好露出标题行）。
   static const double _edgeHeight = 48;

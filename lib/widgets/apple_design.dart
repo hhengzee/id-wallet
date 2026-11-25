@@ -652,7 +652,7 @@ class ApplePageRoute<T> extends PageRouteBuilder<T> {
     Animation<double> secondaryAnimation,
   ) {
     return _SwipeBackPage(
-      // 包一层底层视差：有页面盖到本页上面时，本页向左滑 30px 并变暗。
+      // 包一层底层视差：有页面盖到本页上面时，本页向左滑 60px 并变暗。
       child: SwipeBackUnderlay(
         child: super.buildPage(context, animation, secondaryAnimation),
       ),
@@ -667,7 +667,8 @@ class ApplePageRoute<T> extends PageRouteBuilder<T> {
 /// 而顶页右滑手势 scrub 的正是同一个 controller（见 [_SwipeBackPage]），
 /// 所以视差与亮度与手指进度严格同步，不需要两边各自算进度：
 ///
-/// - 偏移：被完全盖住时向左 [maxParallax]（默认 30px），回位时 0；
+/// - 偏移：被完全盖住时向左 [maxParallax]（默认 60px，第 5 条 v1.0.21），
+///   回位时 0；
 /// - 亮度：被完全盖住时叠一层黑色遮罩（不透明度 [maxDim]），回位时消失。
 ///
 /// 没有页面盖在上面时 secondaryAnimation 恒为 0，不产生任何位移或遮罩；
@@ -676,13 +677,14 @@ class SwipeBackUnderlay extends StatelessWidget {
   const SwipeBackUnderlay({
     super.key,
     required this.child,
-    this.maxParallax = 30,
+    this.maxParallax = 60,
     this.maxDim = 0.2,
   });
 
   final Widget child;
 
-  /// 被盖住时的最大左移量（px），默认 30。
+  /// 被盖住时的最大左移量（px），默认 60（第 5 条 v1.0.21：30→60，
+  /// 视差更明显、上一页的回位过程更可见）。
   final double maxParallax;
 
   /// 被盖住时的最大变暗程度（黑色遮罩不透明度），默认 0.2。
@@ -697,7 +699,7 @@ class SwipeBackUnderlay extends StatelessWidget {
       animation: secondary,
       builder: (context, child) {
         // covered：0 = 完全露出（回位、正常亮度），1 = 被顶页完全盖住
-        // （左移 30px、最暗）。
+        // （左移 60px、最暗）。
         final covered = secondary.value.clamp(0.0, 1.0);
         return Transform.translate(
           key: const ValueKey('swipe-back-parallax'),
@@ -733,10 +735,11 @@ class SwipeBackUnderlay extends StatelessWidget {
 /// 手感（第 6 条，Cupertino 同款做法）：
 /// - 当前页跟手横移（Transform 1:1），同时直接 scrub 路由动画控制器
 ///   （controller.value = 1 - dx/屏宽）：上一页的 secondaryAnimation
-///   与它同源（[SwipeBackUnderlay]），上一页便带着 30px 视差从偏暗
+///   与它同源（[SwipeBackUnderlay]），上一页便带着 60px 视差从偏暗
 ///   逐渐回位、恢复正常亮度，与手指进度严格同步；
-/// - 松手只按宽度判定（用户原话）：dx 超过屏宽一半就返回，否则弹簧回弹；
-///   不再看释放速度——轻甩但没过半屏也会弹回；
+/// - 松手只按宽度判定（用户原话，第 5 条 v1.0.21：dx 超过屏宽 1/3
+///   就返回，否则弹簧回弹）；不再看释放速度——轻甩但没过 1/3 屏宽
+///   也会弹回；
 /// - 手势期间通过 didStartUserGesture/didStopUserGesture 告诉 Navigator，
 ///   归位/滑出动画跑完才算手势结束。
 ///
@@ -930,11 +933,11 @@ class _SwipeBackPageState extends State<_SwipeBackPage>
   void _onDragEnd(DragEndDetails details) {
     if (!_dragging) return;
     _dragging = false;
-    // 只按宽度判定（用户原话）：超过屏宽一半就返回，否则弹簧回弹。
-    // 不看释放速度：轻甩但没过半屏也会弹回。
+    // 只按宽度判定（用户原话，第 5 条 v1.0.21）：超过屏宽 1/3 就返回，
+    // 否则弹簧回弹。不看释放速度：轻甩但没过 1/3 屏宽也会弹回。
     // 第 6 条 v1.0.20：判定不看速度，但回弹的初速度必须继承手指速度。
     unawaited(_finishDrag(
-      _dx > _width / 2,
+      _dx > _width / 3,
       velocity: details.velocity.pixelsPerSecond.dx,
     ));
   }

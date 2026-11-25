@@ -165,7 +165,11 @@ class InsuranceParser extends DocumentParser {
   /// 1. “被保险人”标签行：同行值（剥掉“姓名/名称”子标签、
   ///    截断到下一字段之前，取首段）；
   /// 2. 标签行之后 3 行内“姓名/名称”子标签行的值；
-  /// 3. 标签行之后 3 行内独占一行的姓名（2~4 字）。
+  /// 3. 标签行之后 3 行内独占一行的姓名（2~4 字，字段标签除外）；
+  /// 4. 标签行之上 2 行内“姓名/名称”子标签行的值（第 6 条 v1.0.21：
+  ///    表格首行在上、“被保险人”标签垂直居中时，Vision 先出
+  ///    姓名行、后出标签行；只认带子标签的行，不取裸名、不跨栏）。
+  /// 找不到就返回 null（留空、不猜）。
   ({String value, double confidence})? _findInsured(List<OcrLine> lines) {
     const labels = ['被保险人', '被保险方'];
     for (var i = 0; i < lines.length; i++) {
@@ -203,6 +207,22 @@ class InsuranceParser extends DocumentParser {
         final bare = _bareName(next);
         if (bare != null) {
           return (value: bare, confidence: lines[j].confidence);
+        }
+      }
+      for (var j = i - 1; j >= 0 && j >= i - 2; j--) {
+        final prev = normalizeLine(lines[j].text);
+        if (prev.isEmpty) continue;
+        if (_isClauseLine(prev)) continue;
+        if (_startsNextSection(prev)) break;
+        final subIdx = prev.indexOf('姓名/名称');
+        if (subIdx < 0) continue;
+        final subRest = prev
+            .substring(subIdx + '姓名/名称'.length)
+            .replaceAll(RegExp(r'^[:：\s·•\-]+'), '')
+            .trim();
+        final name = _insuredNameFromRest(subRest);
+        if (name != null) {
+          return (value: name, confidence: lines[j].confidence);
         }
       }
     }
@@ -430,6 +450,41 @@ String _truncateAtNextField(String value) {
   return value.substring(0, cut).trim();
 }
 
+/// 绝不能当成被保险方返回的字段标签（第 6 条 v1.0.21）：
+/// Vision 常把表格字段拆成独占行，标签单独成行时 _bareName
+/// 会把它当成 2~4 字的姓名误取——实测保单上“住所”就这样
+/// 进了被保险方。姓名/名称行的值等于这些标签时同样丢弃。
+const Set<String> _insuredNameLabelGuard = {
+  '住所',
+  '电话',
+  '传真',
+  '邮编',
+  '邮政编码',
+  '联系方式',
+  '证件类型',
+  '证件号码',
+  '姓名',
+  '名称',
+  '姓名/名称',
+  '性别',
+  '民族',
+  '出生日期',
+  '车主',
+  '行驶证车主',
+  '被保险人',
+  '被保险方',
+  '投保人',
+  '保险人',
+  '号牌号码',
+  '车牌号',
+  '车牌',
+  '发动机号',
+  '保险费',
+  '保险金额',
+  '公司名称',
+  '公司地址',
+};
+
 /// 文本里任一标签最早出现的位置；都没有返回 -1。
 int _indexOfAny(String text, List<String> labels) {
   var best = -1;
@@ -466,6 +521,8 @@ String? _insuredNameFromRest(String rest) {
 bool _looksLikeInsuredName(String value) {
   final v = value.replaceAll(RegExp(r'\s+'), '');
   if (v.length < 2) return false;
+  // 第 6 条 v1.0.21：字段标签本身不是名字（“住所”两个字也像姓名）。
+  if (_insuredNameLabelGuard.contains(v)) return false;
   if (_isClauseLine(v)) return false;
   if (RegExp(r'^[\u4e00-\u9fa5·•]{2,4}$').hasMatch(v)) return true;
   if (v.length > 30) return false;
@@ -482,9 +539,11 @@ bool _looksLikeInsuredName(String value) {
 }
 
 /// 一行恰好就是一个 2~4 字的中文姓名（去空白后整行匹配）。
+/// 第 6 条 v1.0.21：字段标签单独成行时不是姓名，直接丢弃。
 String? _bareName(String text) {
   final compact = text.replaceAll(RegExp(r'\s+'), '');
   if (!RegExp(r'^[\u4e00-\u9fa5·•]{2,4}$').hasMatch(compact)) return null;
+  if (_insuredNameLabelGuard.contains(compact)) return null;
   if (_isClauseLine(compact)) return null;
   return compact;
 }

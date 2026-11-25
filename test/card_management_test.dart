@@ -138,6 +138,10 @@ void main() {
     await pumpPage(tester, const SettingsScreen());
     await pumpUntilFound(tester, find.text('卡片管理'));
 
+    // 卡片颜色一节（2026-11-25 新增）把卡片管理顶到了可视区下方：
+    // ListView 懒加载，未滚到就还没建出三项入口，先滚到成员管理出现。
+    await tester.scrollUntilVisible(find.text('成员管理'), 200);
+
     expect(find.text('卡片管理'), findsOneWidget);
     expect(find.text('成员管理'), findsOneWidget);
     expect(find.text('已隐藏'), findsOneWidget);
@@ -146,7 +150,12 @@ void main() {
     expect(find.text('1 张'), findsOneWidget);
     expect(find.text('1 张 · 30 天内可恢复'), findsOneWidget);
 
-    // 点已隐藏进子页：列出被隐藏的银行卡。
+    // 点已隐藏进子页：列出被隐藏的银行卡。先滚到“已隐藏”本身可
+    // 见再点（卡片颜色一节变三行后，只滚到“成员管理”时“已隐藏”
+    // 还在可视区下方，点不到；scrollUntilVisible 按 200px 步进
+    // 可能只露出上沿、中心仍在折叠线下，改用 ensureVisible）。
+    await tester.ensureVisible(find.text('已隐藏'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('已隐藏'));
     await pumpUntilFound(tester, find.text('取消隐藏'));
     expect(find.text('取消隐藏'), findsOneWidget);
