@@ -352,5 +352,33 @@ void main() {
       expect(homeParallaxX(tester), closeTo(-30, 0.5));
       expect(homeDim(tester)?.color?.a, closeTo(0.2, 0.01));
     });
+
+    testWidgets('第 6 条 v1.0.20：右滑返回松手后页面先顺着手指继续往右',
+        (tester) async {
+      await openDetail(tester);
+      final before = tester.getTopLeft(find.text('detail-body'));
+      // 向右快拖 100px（约 50ms，速度约 2000px/s），未过半屏（400）。
+      await tester.timedDragFrom(
+        tester.getCenter(find.text('detail-body')),
+        const Offset(100, 0),
+        const Duration(milliseconds: 50),
+      );
+      final atRelease = tester.getTopLeft(find.text('detail-body')).dx;
+      expect(atRelease, closeTo(before.dx + 100, 2.0));
+      // 松手后 16ms：页面仍顺着手指往右（dx 增大），不是立刻回弹——
+      // 回弹初速度继承了松手速度。
+      await tester.pump(const Duration(milliseconds: 16));
+      expect(
+        tester.getTopLeft(find.text('detail-body')).dx,
+        greaterThan(atRelease),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('detail-body'), findsOneWidget);
+      expect(
+        tester.getTopLeft(find.text('detail-body')).dx,
+        closeTo(before.dx, 2.0),
+      );
+      expect(homeParallaxX(tester), closeTo(-30, 0.5));
+    });
   });
 }

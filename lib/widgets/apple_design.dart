@@ -812,10 +812,14 @@ class _SwipeBackPageState extends State<_SwipeBackPage>
   /// 松手后把横移量用弹簧动画到目标（0 = 回弹，屏宽 = 滑出后返回）；
   /// 滑出完成后再 pop——页面已在屏外，pop 的反向过渡看不见，不跳变。
   /// pop 被拦截（PopScope canPop 为 false）时弹簧滑回原位。
+  /// [velocity]：松手瞬间的横向速度（px/s，直接传手指速度——
+  /// _dx 单位就是 px。第 6 条 v1.0.20：回弹必须从手指速度平滑接续，
+  /// 不能从 0 起步；否则手指还在往右甩、页面却先停顿再弹）。
   Future<void> _settleTo(
     double target, {
     required bool thenPop,
-    double dampingRatio = 1.0,
+    double dampingRatio = 0.8,
+    double velocity = 0,
   }) async {
     final start = _dx;
     _syncRouteController();
@@ -843,6 +847,7 @@ class _SwipeBackPageState extends State<_SwipeBackPage>
         target,
         dampingRatio: dampingRatio,
         response: 0.35,
+        velocity: velocity,
         instant: reduceMotion(context),
       );
     } finally {
@@ -867,12 +872,19 @@ class _SwipeBackPageState extends State<_SwipeBackPage>
 
   /// 松手收尾：滑出/回弹动画跑完才算手势结束；中途 dispose（如路由被
   /// 外部 pop）时抛出的异常无害，直接收尾即可。
-  Future<void> _finishDrag(bool shouldPop) async {
+  /// 第 6 条 v1.0.20：滑出与回弹都用欠阻尼弹簧（0.8）＋继承松手速度——
+  /// 滑出是拖动的延续（手指往右甩、页面继续往右滑出），回弹同理。
+  Future<void> _finishDrag(bool shouldPop, {double velocity = 0}) async {
     try {
       if (shouldPop) {
-        await _settleTo(_width, thenPop: true, dampingRatio: 1.0);
+        await _settleTo(
+          _width,
+          thenPop: true,
+          dampingRatio: 0.8,
+          velocity: velocity,
+        );
       } else {
-        await _settleTo(0, thenPop: false, dampingRatio: 0.8);
+        await _settleTo(0, thenPop: false, dampingRatio: 0.8, velocity: velocity);
       }
     } catch (_) {
       // 路由中途被 dispose 等情况：动画已无处落点，直接收尾。
@@ -920,7 +932,11 @@ class _SwipeBackPageState extends State<_SwipeBackPage>
     _dragging = false;
     // 只按宽度判定（用户原话）：超过屏宽一半就返回，否则弹簧回弹。
     // 不看释放速度：轻甩但没过半屏也会弹回。
-    unawaited(_finishDrag(_dx > _width / 2));
+    // 第 6 条 v1.0.20：判定不看速度，但回弹的初速度必须继承手指速度。
+    unawaited(_finishDrag(
+      _dx > _width / 2,
+      velocity: details.velocity.pixelsPerSecond.dx,
+    ));
   }
 
   void _onDragCancel() {

@@ -22,6 +22,7 @@ class GlassContainer extends StatelessWidget {
     this.blurSigma = 18,
     this.tint,
     this.baseColor,
+    this.brightGlass = false,
     this.padding,
     this.margin,
   });
@@ -43,6 +44,11 @@ class GlassContainer extends StatelessWidget {
   /// 原来的纯玻璃（透出下方内容，如顶部悬浮按钮、展开面板）。
   final Color? baseColor;
 
+  /// 亮玻璃（第 7 条 v1.0.20）：保留 BackdropFilter 模糊、但渐变改成
+  /// 更亮的白（约 0.88→0.72，替代默认的 0.55→0.18）——模糊透出来，
+  /// 框内仍明亮。只在 [baseColor] 为空时生效（传了底色仍是实色板）。
+  final bool brightGlass;
+
   final EdgeInsetsGeometry? padding;
   final EdgeInsetsGeometry? margin;
 
@@ -54,6 +60,8 @@ class GlassContainer extends StatelessWidget {
     // 有不透光底色时不做 BackdropFilter——底色不透光，后面的暗背景
     // 本来就透不进来，模糊层是白做的工，还会把暗色混进来。
     final opaque = baseColor != null;
+    // 亮玻璃（第 7 条 v1.0.20）：底色为空时才生效，见字段注释。
+    final bright = brightGlass && baseColor == null;
     final content = Container(
           padding: padding,
           decoration: BoxDecoration(
@@ -63,14 +71,15 @@ class GlassContainer extends StatelessWidget {
             // 先设 color、再设 shader，shader 会盖掉 color，底色根本画
             // 不出来，半透明渐变直接盖在变暗的模糊背景上，框内还是暗灰。
             color: baseColor,
-            // 上亮下暗的微渐变，模拟玻璃表面的反光（只在纯玻璃时画）。
+            // 上亮下暗的微渐变，模拟玻璃表面的反光（只在纯玻璃时画）；
+            // 亮玻璃用更亮的白（第 7 条 v1.0.20）。
             gradient: baseColor == null
                 ? LinearGradient(
                     begin: Alignment.topLeft,
                     end: Alignment.bottomRight,
                     colors: [
-                      tintColor.withValues(alpha: 0.55),
-                      tintColor.withValues(alpha: 0.18),
+                      tintColor.withValues(alpha: bright ? 0.88 : 0.55),
+                      tintColor.withValues(alpha: bright ? 0.72 : 0.18),
                     ],
                   )
                 : null,

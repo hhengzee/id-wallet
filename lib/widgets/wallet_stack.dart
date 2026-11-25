@@ -66,6 +66,34 @@ int snapCarouselIndex({
   return target.clamp(0, count - 1);
 }
 
+/// 松手回弹的初速度（第 6 条 v1.0.20）：轮播偏移的视觉速度（单位：张/秒）。
+/// 手指速度（px/s）先换算成轮播单位/秒；拖到堆叠边界之外时，
+/// 视觉位移经过橡皮筋压缩——视觉速度只有手指速度的橡皮筋斜率
+/// 倍（dr/dx = 0.55 / (1 + 0.55u)²，u 为越界量，单位：张；
+/// 0.55 是 rubberband 的默认常数，见 apple_design.dart）。
+/// 直接把手指速度传给弹簧（旧代码）会让回弹初速度大 4 倍多，
+/// 弹簧从橡皮筋位一头扎到约 -1.1 张再弹回来（弹簧模拟实测），
+/// 下拉越快扎得越深——用户说的“回弹不对”。
+/// [preRubberband] 是橡皮筋前的偏移（单位：张），[maxIndex] 是末卡下标。
+double carouselReleaseVelocity({
+  required double velocityPxPerSecond,
+  required double peekHeight,
+  required double preRubberband,
+  required double maxIndex,
+}) {
+  final raw = -velocityPxPerSecond / peekHeight;
+  double overshoot = 0;
+  if (preRubberband < 0) {
+    overshoot = -preRubberband;
+  } else if (preRubberband > maxIndex) {
+    overshoot = preRubberband - maxIndex;
+  }
+  if (overshoot <= 0) return raw;
+  final slope =
+      0.55 / ((1 + 0.55 * overshoot) * (1 + 0.55 * overshoot));
+  return raw * slope;
+}
+
 /// 左滑操作（第 13 条）的触发阈值（px）：向左滑过它就停在操作区，
 /// 露出隐藏与删除两个按钮；没过则弹簧弹回。
 const double kSwipeActionsThreshold = 110;
@@ -274,6 +302,13 @@ class _WalletStackState extends State<WalletStack>
   /// 动画进行中卡片会瞬间跳回轮播位、左滑也会趁虚而入。
   String? _lastExpandedDocId;
 
+  /// 上滑前进松手时展开进度 e 的释放速度（第 6 条 v1.0.20，单位：e/秒）：
+  /// 手势里直接给 _expandController springTo 会被 didUpdateWidget 的
+  /// 收起弹簧覆盖（onCollapse 触发父组件重建、下一帧重跑 didUpdateWidget），
+  /// 所以速度先存在这里、由 didUpdateWidget 的收起弹簧接走（用一次即清）。
+  /// 点按/下滑收起时 e 本来就没速度，不设它、收起弹簧保持临界阻尼 1.0。
+  double? _collapseVelocity;
+
   /// 视觉展开态：父组件已展开，或展开进度还没回到 0（展开中/收起中）。
   /// 用误差阈值而不用 > 0（弹簧终值不会精确等于 0，见
   /// [kExpandSettledEpsilon]）。
@@ -318,7 +353,17 @@ class _WalletStackState extends State<WalletStack>
     // 记一笔代次，build 里做位移补偿；单纯展开/收起是连续插值，不用补偿。
     if (widget.expandedDocId != oldWidget.expandedDocId) {
       if (widget.expandedDocId == null) {
-        _expandController.springTo(0, dampingRatio: 1.0, response: 0.35);
+        // 第 6 条 v1.0.20：收起弹簧在这里统一跑——上滑前进松手时
+        // e 带着速度（_collapseVelocity），欠阻尼 0.8 + 继承速度；
+        // 点按/下滑收起时 e 没速度，临界阻尼 1.0（见字段注释）。
+        final collapseVelocity = _collapseVelocity;
+        _collapseVelocity = null;
+        _expandController.springTo(
+          0,
+          dampingRatio: collapseVelocity == null ? 1.0 : 0.8,
+          response: 0.35,
+          velocity: collapseVelocity ?? 0,
+        );
       } else if (oldWidget.expandedDocId == null) {
         _expandController.springTo(1, dampingRatio: 1.0, response: 0.35);
       } else {
@@ -514,6 +559,19 @@ class _WalletStackState extends State<WalletStack>
   double get _collapsedAreaTop =>
       widget.topOffset + widget.cardHeight + widget.gap + _currentInfoHeight;
 
+  /// 展开信息面板的揭示系数（0..1，第 1、4 条 v1.0.20）：面板高度
+  /// = 系数 × 面板全高，从展开卡片下方滑出/滑回。
+  /// 展开时跟 e 走；收起时走 2e（e=0.5 时面板已完全退场），
+  /// 卡片滑回槽位的后半程不再被面板盖住、插入过程全程可见。
+  double get _panelRevealFactor {
+    final collapsing =
+        widget.expandedDocId == null && _lastExpandedDocId != null;
+    final f = collapsing
+        ? _expandController.value * 2
+        : _expandController.value;
+    return f.clamp(0.0, 1.0);
+  }
+
   /// 上滑前进的当前进度（0 = 还在展开态，1 = 已完全折叠 + 前进一格）：
   /// 手指上滑的距离按轮播单位（peekHeight）换算，再除以本次行程
   /// （目标偏移 − 起始偏移，一般为一格），最后乘拖动幅度系数
@@ -622,23 +680,42 @@ class _WalletStackState extends State<WalletStack>
       if ((target != null || _advanceCollapseOnly) && _dragDy < 0) {
         final p = _advanceProgress;
         final velocity = details.velocity.pixelsPerSecond.dy;
+        // 第 6 条 v1.0.20：展开进度与轮播偏移在拖动中由手指直接驱动，
+        // 松手时它们有真实速度，必须继承给回弹弹簧——否则手指还在
+        // 向上甩、动画却从 0 速度起步，先停顿再弹。
+        // e = _advanceStartExpand * (1 - p)，
+        // p = ((-dragDy / peekHeight) / travel) * kAdvanceDragScale，
+        // 所以 de/dt = _advanceStartExpand * velocity.dy *
+        // kAdvanceDragScale / (peekHeight * travel)；
+        // s = _advanceStartOffset + p * travel，
+        // 所以 ds/dt = -velocity.dy * kAdvanceDragScale / peekHeight。
+        // 注意偏移速度是手指速度的 kAdvanceDragScale 倍（0.5），
+        // 不是手指原速——直接传原速（旧代码）会让落位弹簧多冲半张卡。
+        final travel = target != null
+            ? target - _advanceStartOffset
+            : (_advanceCollapseOnly ? 1.0 : 0.0);
+        final expandVelocity = travel > 0.01
+            ? _advanceStartExpand *
+                  velocity *
+                  kAdvanceDragScale /
+                  (widget.peekHeight * travel)
+            : 0.0;
+        final offsetVelocity =
+            -velocity * kAdvanceDragScale / widget.peekHeight;
         if (p >= kAdvanceProgressThreshold ||
             velocity < -kAdvanceFlingVelocity) {
           HapticFeedback.selectionClick();
-          _expandController.springTo(
-            0,
-            dampingRatio: 1.0,
-            response: 0.35,
-            instant: reduceMotion(context),
-          );
+          // 第 6 条 v1.0.20：e 的回弹速度经 _collapseVelocity 递给
+          // didUpdateWidget 的收起弹簧——这里直接 springTo 会被
+          // onCollapse 触发的重建覆盖（见字段注释）。轮播偏移的
+          // 弹簧不受影响（didUpdateWidget 不动它），直接起。
+          _collapseVelocity = expandVelocity;
           if (target != null) {
-            final velocityUnits =
-                -details.velocity.pixelsPerSecond.dy / widget.peekHeight;
             _offsetController.springTo(
               target,
               dampingRatio: 0.8,
               response: 0.35,
-              velocity: velocityUnits,
+              velocity: offsetVelocity,
               instant: reduceMotion(context),
             );
           }
@@ -646,8 +723,9 @@ class _WalletStackState extends State<WalletStack>
         } else {
           _expandController.springTo(
             1,
-            dampingRatio: 1.0,
+            dampingRatio: 0.8,
             response: 0.35,
+            velocity: expandVelocity,
             instant: reduceMotion(context),
           );
           if (target != null) {
@@ -655,6 +733,7 @@ class _WalletStackState extends State<WalletStack>
               _advanceStartOffset,
               dampingRatio: 0.8,
               response: 0.35,
+              velocity: offsetVelocity,
               instant: reduceMotion(context),
             );
           }
@@ -667,11 +746,16 @@ class _WalletStackState extends State<WalletStack>
       final velocity = details.velocity.pixelsPerSecond.dy;
       // 下滑够远或甩得够快 → 收起：位移与展开进度一起弹簧回 0，
       // 卡片从“被往下拉的位置”连续滑回轮播位，不跳变。
+      // 第 6 条 v1.0.20：把松手时的手指速度继承给回弹弹簧——
+      // 手指还在往下甩，卡片应先顺着手指继续往下、再弹回来；
+      // 从 0 起步会先停顿一下再弹（弹簧模拟：无速度时 50ms 内
+      // 位移从 120 掉到 83，有 2000px/s 时先升到 123 再回）。
       if (dy > kCollapseDragThreshold || velocity > 600) {
         _downController.springTo(
           0,
           dampingRatio: 0.8,
           response: 0.3,
+          velocity: velocity,
           instant: reduceMotion(context),
         );
         widget.onCollapse();
@@ -680,6 +764,7 @@ class _WalletStackState extends State<WalletStack>
           0,
           dampingRatio: 0.8,
           response: 0.3,
+          velocity: velocity,
           instant: reduceMotion(context),
         );
       }
@@ -698,8 +783,14 @@ class _WalletStackState extends State<WalletStack>
     if (target != _offsetController.value.round()) {
       HapticFeedback.selectionClick();
     }
-    final velocityUnits =
-        -details.velocity.pixelsPerSecond.dy / widget.peekHeight;
+    // 第 6 条 v1.0.20：回弹初速度用视觉速度（橡皮筋斜率衰减后），
+    // 不是手指 raw 速度——否则快速下拉松手后弹簧一头扎下去再弹回。
+    final velocityUnits = carouselReleaseVelocity(
+      velocityPxPerSecond: details.velocity.pixelsPerSecond.dy,
+      peekHeight: widget.peekHeight,
+      preRubberband: _dragStartOffset - _dragDy / widget.peekHeight,
+      maxIndex: (count - 1).toDouble(),
+    );
     _offsetController.springTo(
       target.toDouble(),
       dampingRatio: 0.8,
@@ -1051,10 +1142,13 @@ class _WalletStackState extends State<WalletStack>
               (a, b) => _visualTop(a.id).compareTo(_visualTop(b.id)),
             );
             // 展开的卡：展开态它在最上方 top=0，升序会把它排到最底下，
-            // 须显式置顶；展开动画全程同样置顶（收起动画中也一样）。
-            if (layoutExpandedId != null) {
+            // 须显式置顶。只在真正展开时（expandedDocId 非空）置顶；
+            // 收起时（第 4 条 v1.0.20）改回自然顺序：卡片从展开位连续
+            // 滑回轮播槽位、插进上下两张卡之间，不再一直盖在卡堆上面、
+            // 到落位瞬间才突然被盖住（跳变）。
+            if (widget.expandedDocId != null) {
               final expanded = drawOrder
-                  .where((d) => d.id == layoutExpandedId)
+                  .where((d) => d.id == widget.expandedDocId)
                   .firstOrNull;
               if (expanded != null) {
                 drawOrder.remove(expanded);
@@ -1092,9 +1186,19 @@ class _WalletStackState extends State<WalletStack>
                 children: [
                   for (final doc in drawOrder)
                     _positionedCard(doc, child: static.cardFor(doc.id)),
-                  // 展开信息面板：跟展开进度淡入、收起时随 e 淡出，
-                  // 收起时不接手势；位移走 Transform（第 3 条，与卡片
-                  // 同理：Transform 直接挂在 Stack 下，命中测试跟视觉走）。
+                  // 展开信息面板（第 1 条 v1.0.20）：绝不用 Opacity 淡入淡出——
+                  // Opacity 每帧强制 saveLayer 离屏合成（见 skill
+                  // performance-expensive-operations 第 3 节，反模式），
+                  // 半透明面板盖在移动的卡堆上还会重影、看着就是“卡”。
+                  // 面板从第一帧起不透光（底色见 _ExpandedInfo 的 baseColor），
+                  // 只用裁剪高度揭示：展开时从展开卡片下方滑出，收起时
+                  // 先滑回卡片下方再消失；Clip.hardEdge 直切、无 saveLayer。
+                  // 收起时揭示系数走得比 e 快（第 4 条 v1.0.20：面板先退场，
+                  // 卡片才看得见滑进槽位、做插入效果；否则卡片全程被面板
+                  // 盖住，面板一消失就像突然落位）。
+                  // 注意：高度约束（SizedBox）必须放在 Align 里面——
+                  // 放在 ClipRect 外面会给整条链紧约束，ClipRect 永远满高、
+                  // 根本裁不到内容。
                   if (expandedDoc != null && static.panel != null)
                     Transform.translate(
                       offset: Offset(
@@ -1104,15 +1208,19 @@ class _WalletStackState extends State<WalletStack>
                             widget.gap +
                             _downController.value,
                       ),
-                      child: SizedBox(
-                        width: double.infinity,
-                        height: _currentInfoHeight,
-                        child: RepaintBoundary(
-                          child: IgnorePointer(
-                            ignoring: e < 0.5,
-                            child: Opacity(
-                              opacity: e,
-                              child: static.panel!,
+                      child: RepaintBoundary(
+                        child: IgnorePointer(
+                          ignoring: e < 0.5,
+                          child: ClipRect(
+                            clipBehavior: Clip.hardEdge,
+                            child: Align(
+                              alignment: Alignment.topCenter,
+                              heightFactor: _panelRevealFactor,
+                              child: SizedBox(
+                                width: double.infinity,
+                                height: _currentInfoHeight,
+                                child: static.panel!,
+                              ),
                             ),
                           ),
                         ),
@@ -1571,6 +1679,11 @@ class _ExpandedInfoState extends State<_ExpandedInfo> {
     return GlassContainer(
       borderRadius: 20,
       blurSigma: 16,
+      // 第 1 条 v1.0.20：面板从第一帧起不透光——baseColor 让
+      // GlassContainer 跳过模糊渐变、只画实色底（见 glass.dart），
+      // 不再半透明盖在移动的卡堆上重影。滑动揭示走 ClipRect
+      // （wallet_stack.dart），不在这里做透明。
+      baseColor: theme.colorScheme.surface,
       padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,

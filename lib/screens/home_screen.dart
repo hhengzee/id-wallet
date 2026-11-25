@@ -222,13 +222,16 @@ class _HomeScreenState extends State<HomeScreen> {
   /// （surface 色），showModalBottomSheet 的暗色遮罩不再透进框内，
   /// 文字与数量恢复正常亮度；弹窗外的背景遮罩不动。拖动手柄在浅底
   /// 上改用深灰，否则白手柄在白底上看不见。
+  /// 第 7 条 v1.0.20：毛玻璃要回来——去掉 baseColor（有底色时
+  /// GlassContainer 跳过 BackdropFilter，弹窗变实色板），改传
+  /// brightGlass：保留 blurSigma 16 的模糊、渐变改成更亮的白，
+  /// 模糊透出来、框内仍明亮（v1.0.18 第 4 条修好的亮度不改回去）。
   Widget _glassSheet({required List<Widget> children}) {
-    final theme = Theme.of(context);
     return GlassContainer(
       margin: const EdgeInsets.fromLTRB(12, 0, 12, 12),
       borderRadius: 28,
       blurSigma: 16,
-      baseColor: theme.colorScheme.surface,
+      brightGlass: true,
       child: SafeArea(
         child: SingleChildScrollView(
           child: Column(
