@@ -55,6 +55,17 @@ class _HomeScreenState extends State<HomeScreen> {
   /// 卡片滑动时才能越过 72 上滑进按钮区、从按钮后面经过。
   static const double _stackTopOffset = 84;
 
+  /// 搜索框顶边：顶部悬浮按钮下沿 y64 再留 8px = 72（第 1 条：
+  /// 原先搜索框是 Column 的第一个孩子、顶在 y8，正好被 top 8、高 56
+  /// 的悬浮按钮盖住，只露一小片；键盘能聚焦但框看不见）。
+  static const double _searchBoxTop = 72.0;
+
+  /// 搜索行高 44（输入框 36 + 上下各 4px）；搜索框底边再留 8px，
+  /// 占位与点外收起的遮罩层从 72+44+8 = 124 开始。
+  static const double _searchRowHeight = 44.0;
+  static const double _searchBoxBottom =
+      _searchBoxTop + _searchRowHeight + 8.0;
+
   /// 展开时其余卡片露出的边缘高度（刚好露出标题行）。
   static const double _edgeHeight = 48;
 
@@ -70,6 +81,16 @@ class _HomeScreenState extends State<HomeScreen> {
   final _repo = DocumentRepository.instance;
   final _searchController = TextEditingController();
   final _searchFocusNode = FocusNode();
+
+  /// 搜索框的 key：右滑退出时按落点排除搜索框内的拖动（移动光标/选词）。
+  final _searchBoxKey = GlobalKey();
+
+  /// 右滑退出的指针追踪（第 3 条）：Listener 只看原始指针事件、不进
+  /// 手势竞技场，所以不抢卡片的左滑（隐藏/删除）与纵向滑动。
+  int? _searchSwipePointer;
+  double _searchSwipeDx = 0;
+  double _searchSwipeDy = 0;
+  bool _searchSwipeFired = false;
 
   /// 搜索框默认收起（右下角放大镜点一下才弹出并聚焦）；
   /// 顶部不常驻搜索框，入口只有底部两个悬浮按钮。
@@ -130,6 +151,44 @@ class _HomeScreenState extends State<HomeScreen> {
     } else {
       setState(() => _searchVisible = false);
     }
+  }
+
+  /// 搜索时右滑退出（第 3 条）：向右、横向为主的拖动超过 60px 就收起
+  /// 搜索（走 _hideSearch：清空搜索词、恢复全部列表、收回搜索框）。
+  /// Listener 不进手势竞技场：向左的拖动留给卡片左滑（隐藏/删除），
+  /// 纵向的留给堆叠滑动；只有向右的拖动会触发。
+  void _onSearchSwipePointerDown(PointerDownEvent event) {
+    if (!_searchVisible) return;
+    // 搜索框内的拖动（移动光标/选词）不触发退出。
+    final renderBox =
+        _searchBoxKey.currentContext?.findRenderObject() as RenderBox?;
+    if (renderBox != null && renderBox.hasSize) {
+      final rect = renderBox.localToGlobal(Offset.zero) & renderBox.size;
+      if (rect.contains(event.position)) return;
+    }
+    _searchSwipePointer = event.pointer;
+    _searchSwipeDx = 0;
+    _searchSwipeDy = 0;
+    _searchSwipeFired = false;
+  }
+
+  void _onSearchSwipePointerMove(PointerMoveEvent event) {
+    if (_searchSwipePointer != event.pointer || _searchSwipeFired) return;
+    _searchSwipeDx += event.delta.dx;
+    _searchSwipeDy += event.delta.dy;
+    if (_searchSwipeDx > 60 &&
+        _searchSwipeDx > _searchSwipeDy.abs() * 1.5) {
+      _searchSwipeFired = true;
+      _hideSearch();
+    }
+  }
+
+  void _onSearchSwipePointerUp(PointerUpEvent event) {
+    if (_searchSwipePointer == event.pointer) _searchSwipePointer = null;
+  }
+
+  void _onSearchSwipePointerCancel(PointerCancelEvent event) {
+    if (_searchSwipePointer == event.pointer) _searchSwipePointer = null;
   }
 
   /// 成员选择器：全部成员（证件夹夹）/ 某位成员 / 添加成员。
@@ -494,31 +553,11 @@ class _HomeScreenState extends State<HomeScreen> {
               children: [
                 Column(
                   children: [
-                    // 搜索框：默认收起，右下角放大镜点一下才弹出并聚焦。
+                    // 搜索框占位（第 1 条）：搜索框本身是 Stack 里的 Positioned 层
+                    // （浮在堆叠之上，卡片上滑时从它后面经过、不盖住它），
+                    // 这里只留出它从顶边到下沿的高度（72+44+8=124），把堆叠顶下去。
                     if (_searchVisible)
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
-                        child: Row(
-                          children: [
-                            Expanded(
-                              child: CupertinoSearchTextField(
-                                controller: _searchController,
-                                focusNode: _searchFocusNode,
-                                placeholder: '搜索证件或号码',
-                                onChanged: (value) {
-                                  setState(() => _query = value);
-                                  _load();
-                                },
-                              ),
-                            ),
-                            const SizedBox(width: 4),
-                            TextButton(
-                              onPressed: _hideSearch,
-                              child: const Text('取消'),
-                            ),
-                          ],
-                        ),
-                      ),
+                      const SizedBox(height: _searchBoxBottom),
                     // 即将到期提醒条（玻璃质感提示卡）。
                     if (_expiring.isNotEmpty && _query.isEmpty)
                       Padding(
@@ -626,7 +665,12 @@ class _HomeScreenState extends State<HomeScreen> {
                               child: WalletStack(
                                 docs: visible,
                                 cardHeight: _cardHeight,
-                                topOffset: _stackTopOffset,
+                                // 搜索打开时堆叠顶距改小（84 → 8）：搜索框底边 y124，
+                                // 第一张卡顶在 y132、只留 8px，不留一大段空白；
+                                // 只是布局移动，卡片位置由父级重排、不走位移补偿。
+                                topOffset: _searchVisible
+                                    ? 8.0
+                                    : _stackTopOffset,
                                 peekHeight: _peekHeight,
                                 edgeHeight: _edgeHeight,
                                 // 展开的证件有照片时，信息面板加高一截放照片横滑区。
@@ -651,6 +695,72 @@ class _HomeScreenState extends State<HomeScreen> {
                     ),
                   ],
                 ),
+                // 搜索打开且还没输入时：点搜索框以外的任何区域都退出搜索、
+                // 收回搜索框（第 2 条）。遮罩只盖搜索框下沿以下（从 y124 起），
+                // 搜索框与顶部/底部悬浮按钮都在它上面、不被挡。translucent：
+                // 只认点按，不抢纵向滑动与卡片左滑——手指滑动时下层的手势
+                // 竞技场照常赢，遮罩的 onTap 不触发；点按时遮罩的 tap 先赢，
+                // 卡片不展开。
+                if (_searchVisible && _query.isEmpty)
+                  Positioned(
+                    top: _searchBoxBottom,
+                    left: 0,
+                    right: 0,
+                    bottom: 0,
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.translucent,
+                      onTap: _hideSearch,
+                      child: Container(color: Colors.transparent),
+                    ),
+                  ),
+                // 搜索打开时：右滑退出搜索（第 3 条）。Listener 只看原始指针
+                // 事件、不进手势竞技场，所以不抢卡片左滑与纵向滑动；搜索框
+                // 内的拖动（移动光标/选词）按落点排除，见
+                // _onSearchSwipePointerDown。
+                if (_searchVisible)
+                  Positioned.fill(
+                    child: Listener(
+                      behavior: HitTestBehavior.translucent,
+                      onPointerDown: _onSearchSwipePointerDown,
+                      onPointerMove: _onSearchSwipePointerMove,
+                      onPointerUp: _onSearchSwipePointerUp,
+                      onPointerCancel: _onSearchSwipePointerCancel,
+                      child: const SizedBox.expand(),
+                    ),
+                  ),
+                // 搜索框（第 1 条）：Positioned 浮层，顶边 y72，完整露在顶部
+                // 悬浮按钮（下沿 y64）之下；卡片上滑时从它后面经过，不盖住它。
+                // 默认收起，右下角放大镜点一下才弹出并聚焦。
+                if (_searchVisible)
+                  Positioned(
+                    top: _searchBoxTop,
+                    left: 16,
+                    right: 16,
+                    child: SizedBox(
+                      key: _searchBoxKey,
+                      height: _searchRowHeight,
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: CupertinoSearchTextField(
+                              controller: _searchController,
+                              focusNode: _searchFocusNode,
+                              placeholder: '搜索证件或号码',
+                              onChanged: (value) {
+                                setState(() => _query = value);
+                                _load();
+                              },
+                            ),
+                          ),
+                          const SizedBox(width: 4),
+                          TextButton(
+                            onPressed: _hideSearch,
+                            child: const Text('取消'),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
                 // 顶部三个独立悬浮按钮（左成员选择、右设置、挨着设置的
                 // 全部类型筛选）：各自用 Positioned 浮在卡片堆叠之上，
                 // 不连成一条；卡片堆叠向上延伸到 Stack 顶部、整个卡片区

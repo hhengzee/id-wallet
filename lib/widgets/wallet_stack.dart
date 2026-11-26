@@ -941,10 +941,23 @@ class _WalletStackState extends State<WalletStack>
       _swipeActionsOpen = false;
       _swipeController.value = 0;
     }
+    // 同一张卡、操作区已打开（或正在收起/打开弹簧途中）：
+    // 从当前值接着拖，不要置 0——置 0 会让 _swipeReveal 一帧归零，
+    // 下方卡片的让位量和卡片自己的 dx 一起瞬间归零、没有过渡
+    // （v1.0.22 录屏：右滑取消时下方卡片一帧弹上去约 130px）。
+    // 只有全新左滑（操作区没打开）才从 0 起。
+    // 和 v1.0.21 修过的 bug 同一类：收起时立刻清 _swipeDocId
+    // 导致弹簧无人读；这次是拖动开始时清控制器值。
+    final continuingOpen = _swipeDocId == doc.id && _swipeActionsOpen;
     _swipeDocId = doc.id;
-    _swipeController.value = 0;
-    _swipePastThreshold = false;
-    _swipeActionsOpen = false;
+    if (!continuingOpen) {
+      _swipeController.value = 0;
+      _swipeActionsOpen = false;
+    }
+    // 阈值状态按保留下来的初值初始化：已过阈值就从 true 开始，
+    // 否则拖动中第一次过阈值时才震动提示（见 update）。
+    _swipePastThreshold =
+        _swipeController.value < -kSwipeActionsThreshold;
   }
 
   void _onHorizontalDragUpdate(DragUpdateDetails details, DocumentRecord doc) {
@@ -1280,10 +1293,22 @@ class _WalletStackState extends State<WalletStack>
                     Transform.translate(
                       offset: Offset(
                         0,
-                        widget.topOffset +
+                        // v1.0.23：面板顶边锚到展开卡当前动画位置的下沿——
+                        // 卡片的屏上 top 就是 _visualTop(展开卡) +
+                        // _downController.value（见 _positionedCard），
+                        // 面板用同一份量：收起时面板全程贴着卡片走、
+                        // 一起插进槽位。v1.0.22 之前面板顶边写死在
+                        // topOffset + 卡高 + 间距、只靠 heightFactor
+                        // 原地缩：收起时卡片滑回槽位、面板却独自留在
+                        // 卡堆中间、像一张单独的纸片（用户录屏反馈）。
+                        // 下滑位移只加一次：_visualTop 不含
+                        // _downController，卡片那边也是 _visualTop +
+                        // _downController，不重复计；下滑拖动时 e 仍是 1、
+                        // 卡片与面板本来就贴着，改后数值与原来一致。
+                        _visualTop(layoutExpandedId!) +
+                            _downController.value +
                             widget.cardHeight +
-                            widget.gap +
-                            _downController.value,
+                            widget.gap,
                       ),
                       child: RepaintBoundary(
                         child: IgnorePointer(

@@ -229,6 +229,22 @@ void main() {
     double topOf(WidgetTester tester, String label) =>
         tester.getTopLeft(find.text(label).first).dy;
 
+    /// 某张卡的屏上顶边：
+    /// 取 _positionedCard 的 Transform 子树里最外层 RepaintBoundary
+    /// 的顶边——它在位移后的坐标系原点，等于卡片顶边。
+    /// 不能直接量 Transform 本身：位移只作用于它的子树，量它自己
+    /// 永远得 0；也不能用标题行：手指按着卡时标题会被 PressScale
+    /// 往卡中心压约 2.4px。
+    double cardTopOf(WidgetTester tester, String id) {
+      final transform = find.byWidgetPredicate(
+        (w) => w is Transform && w.key == ValueKey(id),
+      );
+      final boundary = find
+          .descendant(of: transform, matching: find.byType(RepaintBoundary))
+          .first;
+      return tester.getTopLeft(boundary).dy;
+    }
+
     testWidgets('初始：第一张在最上', (tester) async {
       await pumpStack(tester);
       expect(topOf(tester, '身份证'), lessThan(topOf(tester, '银行卡')));
@@ -821,12 +837,18 @@ void main() {
           ),
           findsNothing,
         );
-        // 面板由 ClipRect 从卡片下方滑出揭示：顶边在卡片底边
-        // （topOffset 0 + 卡高 200 + 间距 12 = 212），高度约为全高
-        // （测试面 600 高时 infoHeight 被压到 264）的一半。
+        // 面板由 ClipRect 从卡片下方滑出揭示：顶边贴着展开卡底边
+        // （卡顶 + 卡高 200 + 间距 12；展开中途卡顶约 28、面板顶约 240），
+        // 高度约为全高（测试面 600 高时 infoHeight 被压到 264）的一半。
+        // v1.0.23：面板顶边锚到展开卡当前动画位置，不再是写死的 212。
+        // 卡顶用 cardTopOf 量（Transform 位移）：展开刚点下时按压缩放
+        // 还没回弹，标题行会被往卡中心压约 2px，不能用 topOf。
         final clip = panelClip(tester);
         expect(clip, findsOneWidget);
-        expect(tester.getTopLeft(clip).dy, closeTo(212, 2));
+        expect(
+          tester.getTopLeft(clip).dy,
+          closeTo(cardTopOf(tester, 'b') + 200 + 12, 2),
+        );
         final height = tester.getSize(clip).height;
         expect(height, greaterThan(80));
         expect(height, lessThan(220));
@@ -848,10 +870,12 @@ void main() {
         // 点收起：收起弹簧临界阻尼、response 0.35；每 16ms 采一帧。
         await tester.tap(find.text('银行卡').first);
         final panelHeights = <double>[];
+        final panelTops = <double>[];
         final idTops = <double>[];
         for (var i = 0; i < 18; i++) {
           await tester.pump(const Duration(milliseconds: 16));
           panelHeights.add(tester.getSize(panelClip(tester)).height);
+          panelTops.add(tester.getTopLeft(panelClip(tester)).dy);
           idTops.add(topOf(tester, '身份证'));
         }
         // (1) 重叠：约 96ms 时面板已收掉一半左右（80..180），
@@ -874,12 +898,17 @@ void main() {
           }
         }
         expect(overlapFrames, greaterThanOrEqualTo(5));
-        // (3) 无换手空带：面板底边（212 + 高）与身份证顶边
+        // (3) 无换手空带：面板底边（面板顶 + 高）与身份证顶边
         // （标题 − 18）的间隙单调增大，帧间回落不超过 4px——
         // 两段式里它先掉 264px 再涨回来。
+        // v1.0.23：面板顶边不再是写死的 212，改用实测的面板顶。
         for (var i = 1; i < panelHeights.length; i++) {
-          final prevGap = 212 + panelHeights[i - 1] - (idTops[i - 1] - 18);
-          final gap = 212 + panelHeights[i] - (idTops[i] - 18);
+          final prevGap =
+              panelTops[i - 1] +
+              panelHeights[i - 1] -
+              (idTops[i - 1] - 18);
+          final gap =
+              panelTops[i] + panelHeights[i] - (idTops[i] - 18);
           expect(gap, greaterThan(prevGap - 4));
         }
         await tester.pumpAndSettle();
@@ -1150,6 +1179,133 @@ void main() {
         await pumpStack(tester, topOffset: 84);
         expect(topOf(tester, '身份证'), closeTo(84 + 18, 2));
         expect(topOf(tester, '银行卡'), closeTo(84 + 190 + 18, 2));
+      });
+    });
+
+    group('v1.0.23 面板贴着卡片收起', () {
+      /// 展开面板的 ClipRect（面板内容的上级裁剪框）。
+      Finder panelClip(WidgetTester tester) => find.ancestor(
+            of: find.text('复制信息'),
+            matching: find.byType(ClipRect),
+          );
+
+      /// 面板顶边应贴着展开卡底边：卡顶 + 卡高 200 + 间距 12。
+      /// 卡顶用 cardTopOf 量（Transform 位移）：手指按着卡时标题行
+      /// 会被 PressScale 往卡中心压约 2.4px，不能用 topOf。
+      void expectPanelAttached(WidgetTester tester) {
+        expect(
+          tester.getTopLeft(panelClip(tester)).dy,
+          closeTo(cardTopOf(tester, 'b') + 200 + 12, 2),
+        );
+      }
+
+      testWidgets('点按收起：收起中途面板顶边贴着展开卡底边、不分离',
+          (tester) async {
+        await pumpStack(tester, peekHeight: 56);
+        await tester.tap(find.text('银行卡').first);
+        await tester.pumpAndSettle();
+        // 展开态：面板顶 = 卡顶 0 + 卡高 200 + 间距 12 = 212。
+        expect(tester.getTopLeft(panelClip(tester)).dy, closeTo(212, 2));
+        // 点收起：弹簧跑 6 帧（约 96ms，e≈0.5），每帧都断言
+        // 面板顶边 == 展开卡底边 + 间距。
+        // 旧实现这里面板顶边钉死在 212、卡片滑走后两者分开，
+        // 面板独自留在卡堆中间（v1.0.22 用户录屏反馈）。
+        await tester.tap(find.text('银行卡').first);
+        for (var i = 0; i < 6; i++) {
+          await tester.pump(const Duration(milliseconds: 16));
+          expectPanelAttached(tester);
+        }
+        await tester.pumpAndSettle();
+        // e→0：面板消失、卡片回到轮播槽位（标题 74 = 卡顶 56 + 18）。
+        expect(find.text('复制信息'), findsNothing);
+        expect(topOf(tester, '银行卡'), closeTo(74, 2));
+      });
+
+      testWidgets('下滑拖动收起：面板跟着卡片往下走、不分离', (tester) async {
+        await pumpStack(tester, peekHeight: 56);
+        await tester.tap(find.text('银行卡').first);
+        await tester.pumpAndSettle();
+        // 从展开卡标题处向下拖 80px（跟手，e 仍是 1）：卡顶 0→80，
+        // 面板顶 = 卡顶 + 200 + 12，下滑位移只计一次。
+        // 旧实现这里也贴着（面板 offset 里本来就有 _downController），
+        // 这条测试是防回退：锚定改法不能把拖动路径算重。
+        final center = tester.getCenter(find.text('银行卡').first);
+        final gesture = await tester.startGesture(center);
+        for (var i = 0; i < 4; i++) {
+          await gesture.moveBy(const Offset(0, 20));
+          await tester.pump(const Duration(milliseconds: 50));
+          expectPanelAttached(tester);
+        }
+        await gesture.up();
+        await tester.pumpAndSettle();
+        // 拖得不够远：松手弹回展开态。
+        expect(tester.getTopLeft(panelClip(tester)).dy, closeTo(212, 2));
+        expect(topOf(tester, '银行卡'), closeTo(18, 2));
+      });
+    });
+
+    group('v1.0.23 右滑取消不跳变', () {
+      testWidgets('操作区打开后右滑取消：下方卡片连续回落、不一帧弹回',
+          (tester) async {
+        await pumpStack(tester, peekHeight: 48);
+        // 先左滑打开银行卡的操作区：护照被顶下去 152（200 − 48）。
+        final beforeTop = topOf(tester, '护照');
+        await tester.timedDrag(
+          find.text('银行卡').first,
+          const Offset(-220, 0),
+          const Duration(milliseconds: 300),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('隐藏'), findsOneWidget);
+        expect(topOf(tester, '护照'), closeTo(beforeTop + 152, 5));
+        // 在同一张卡上起横向拖动、向右拖 80px（分 4 步、每步 20px）：
+        // 卡片从已打开的 −160 处接着走，下方护照的让位量连续减小。
+        // 旧实现在拖动开始时把控制器清零，第一步后让位量就已是 0、
+        // 卡片 dx 也从 0 起（v1.0.22 录屏：下方卡片一帧弹上去约 130px）。
+        // 手势用手动 startGesture + 分步 moveBy：timedDrag 水平短拖
+        // 赢不了手势竞技场（旧教训）。
+        final cardB = find.byWidgetPredicate(
+          (w) => w is WalletCard && w.doc.id == 'b',
+        );
+        final start = tester.getTopLeft(cardB) + const Offset(350, 100);
+        final gesture = await tester.startGesture(start);
+        var prevDisplacement = 152.0;
+        for (var i = 0; i < 4; i++) {
+          await gesture.moveBy(const Offset(20, 0));
+          await tester.pump(const Duration(milliseconds: 50));
+          final displacement = topOf(tester, '护照') - beforeTop;
+          // 连续减小、且中途仍 > 0（没一帧归零）。
+          // 第一步可能被触摸 slop 吃掉、位移为 0（实测 step 0 仍是 152），
+          // 从第二步起严格递减。
+          if (i > 0) {
+            expect(displacement, lessThan(prevDisplacement));
+          }
+          expect(displacement, greaterThan(0));
+          prevDisplacement = displacement;
+        }
+        // 拖满 4 步（名义 80px，第一步约 14px 被触摸 slop 吃掉，
+        // 实效约 66px；按压缩放还会让量到的左缘再偏几 px）：
+        // 卡片明显右移、但远没回到 0；让位量仍在中段（约 76..95），
+        // 没归零。用区间不断言死值，slop 与按压都会抖。
+        final cardDx = tester.getTopLeft(cardB).dx;
+        expect(cardDx, greaterThan(-130));
+        expect(cardDx, lessThan(-50));
+        final releaseDisplacement = topOf(tester, '护照') - beforeTop;
+        expect(releaseDisplacement, greaterThan(60));
+        expect(releaseDisplacement, lessThan(110));
+        await gesture.up();
+        // 松手后弹簧平滑收起：第一帧是 ticker 的预热帧（elapsed 为 0，
+        // 值不动），所以要再 pump 一帧才看到弹簧走——实测 up 后 16ms
+        // 位移仍是 95、50ms 才到 86.7。两帧后应在半途：比松手时小、
+        // 但没一帧归零；落位后让位量归零、操作区收起。
+        await tester.pump(const Duration(milliseconds: 50));
+        await tester.pump(const Duration(milliseconds: 50));
+        final midDisplacement = topOf(tester, '护照') - beforeTop;
+        expect(midDisplacement, greaterThan(0));
+        expect(midDisplacement, lessThan(releaseDisplacement));
+        await tester.pumpAndSettle();
+        expect(topOf(tester, '护照'), closeTo(beforeTop, 2));
+        expect(find.text('隐藏'), findsNothing);
       });
     });
   });

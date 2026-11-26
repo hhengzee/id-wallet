@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:flutter/cupertino.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -247,5 +248,130 @@ void main() {
     // 银行卡的卡不再出现。
     expect(find.text('身份证'), findsNWidgets(2));
     expect(find.text('银行卡'), findsNothing);
+  });
+
+  // ---------- 首页搜索（第 1–3 条） ----------
+
+  Future<void> openSearch(WidgetTester tester) async {
+    await tester.tap(find.byTooltip('搜索'));
+    await tester.pumpAndSettle();
+  }
+
+  /// 卡片上的类型名（搜索框里输入的词也会出现在输入框的 EditableText
+  /// 里，find.text 会同时命中卡片标题与输入框文本，所以查卡片标题
+  /// 时限定在 WalletCard 内）。
+  Finder cardTitle(String title) => find.descendant(
+    of: find.byType(WalletCard),
+    matching: find.text(title),
+  );
+
+  testWidgets('搜索框在顶部按钮下方、完整露出', (tester) async {
+    await pumpHome(tester);
+    await openSearch(tester);
+
+    expect(find.byType(CupertinoSearchTextField), findsOneWidget);
+    expect(find.text('取消'), findsOneWidget);
+
+    // 顶部按钮下沿 y64（56 高、top 8）。
+    Finder glassOf(Finder inner) =>
+        find.ancestor(of: inner, matching: find.byType(GlassContainer));
+    final buttonBottom =
+        tester.getBottomLeft(glassOf(find.byIcon(Icons.settings_outlined))).dy;
+    final fieldTop =
+        tester.getTopLeft(find.byType(CupertinoSearchTextField)).dy;
+    final cancelTop = tester.getTopLeft(find.text('取消')).dy;
+
+    // 输入框与“取消”都在按钮下沿之下：输入框顶边 y76（搜索框顶边 72，
+    // 44 高的行里 36 高的输入框居中），比按钮下沿低约 12px。
+    expect(fieldTop, greaterThan(buttonBottom));
+    expect(fieldTop - buttonBottom, moreOrLessEquals(12, epsilon: 4));
+    expect(cancelTop, greaterThan(buttonBottom));
+  });
+
+  testWidgets('未输入时点卡片区退出搜索、收回搜索框', (tester) async {
+    await pumpHome(tester);
+    await openSearch(tester);
+    expect(find.byType(CupertinoSearchTextField), findsOneWidget);
+
+    // 点第一张卡的中心（搜索框下沿之外的卡片区）。
+    final cardCenter = tester.getCenter(find.byType(WalletCard).first);
+    await tester.tapAt(cardCenter);
+    await tester.pumpAndSettle();
+
+    expect(find.byType(CupertinoSearchTextField), findsNothing);
+    // 点按只收起搜索、不展开卡片（详情面板的“复制信息”不出现）。
+    expect(find.text('复制信息'), findsNothing);
+    // 列表还是全部（两张卡都在）。
+    expect(find.text('身份证'), findsOneWidget);
+    expect(find.text('银行卡'), findsOneWidget);
+  });
+
+  testWidgets('点搜索框本身不退出搜索', (tester) async {
+    await pumpHome(tester);
+    await openSearch(tester);
+    await tester.tap(find.byType(CupertinoSearchTextField));
+    await tester.pumpAndSettle();
+    expect(find.byType(CupertinoSearchTextField), findsOneWidget);
+  });
+
+  testWidgets('有搜索词时点卡片不退出搜索', (tester) async {
+    await pumpHome(tester);
+    await openSearch(tester);
+    await tester.enterText(find.byType(CupertinoSearchTextField), '身份证');
+    await tester.pumpAndSettle();
+    expect(find.text('银行卡'), findsNothing);
+
+    // 点卡片：不退出搜索（搜索框还在）。
+    final cardCenter = tester.getCenter(find.byType(WalletCard).first);
+    await tester.tapAt(cardCenter);
+    await tester.pumpAndSettle();
+    expect(find.byType(CupertinoSearchTextField), findsOneWidget);
+  });
+
+  testWidgets('搜索后右滑退出搜索、回到首页', (tester) async {
+    await pumpHome(tester);
+    await openSearch(tester);
+    await tester.enterText(find.byType(CupertinoSearchTextField), '身份证');
+    await tester.pumpAndSettle();
+    expect(find.text('银行卡'), findsNothing);
+    expect(cardTitle('身份证'), findsOneWidget);
+
+    // 在卡片上向右滑（手动分步拖动：timedDrag 水平短拖赢不了手势竞技场）。
+    final center = tester.getCenter(find.byType(WalletCard).first);
+    final gesture = await tester.startGesture(center);
+    for (var i = 0; i < 10; i++) {
+      await gesture.moveBy(const Offset(10, 0));
+      await tester.pump();
+    }
+    await gesture.up();
+    await tester.pumpAndSettle();
+
+    expect(find.byType(CupertinoSearchTextField), findsNothing);
+    expect(cardTitle('身份证'), findsOneWidget);
+    expect(find.text('银行卡'), findsOneWidget);
+  });
+
+  testWidgets('取消按钮收起搜索', (tester) async {
+    await pumpHome(tester);
+    await openSearch(tester);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(find.byType(CupertinoSearchTextField), findsNothing);
+  });
+
+  testWidgets('搜索时上下滑动不退出搜索', (tester) async {
+    await pumpHome(tester);
+    await openSearch(tester);
+
+    final center = tester.getCenter(find.byType(WalletCard).first);
+    final gesture = await tester.startGesture(center);
+    for (var i = 0; i < 5; i++) {
+      await gesture.moveBy(const Offset(0, -20));
+      await tester.pump();
+    }
+    await gesture.up();
+    await tester.pumpAndSettle();
+
+    expect(find.byType(CupertinoSearchTextField), findsOneWidget);
   });
 }
