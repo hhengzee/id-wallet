@@ -19,7 +19,8 @@ import 'package:image/image.dart' as img;
 /// 间距约一整张卡高；展开态卡片置顶 + 信息面板 + 其余卡收到底部）。
 ///
 /// 本轮（卡片一样大）：后方卡不再缩小/压暗，所有卡片始终同样大小；
-/// 滑动切换时卡片之间间距拉开（最大 +15%），距离感只用间距表达。
+/// 滑动切换时卡堆整体刚性平移、间距恒定（v1.0.26：间距呼吸已删，
+/// 见 wallet_stack.dart 的 _carouselPitch 注释）。
 
 // 卡片标题恒为类型名（第 3 条修订）：三张测试卡用不同类型区分定位。
 DocumentRecord fakeDoc(String id, String typeId) => DocumentRecord(
@@ -403,7 +404,7 @@ void main() {
       );
     });
 
-    testWidgets('滑动途中卡片间距拉开、卡片仍一样大', (tester) async {
+    testWidgets('滑动途中卡片间距不变、卡片仍一样大（v1.0.26）', (tester) async {
       await pumpStack(tester);
       final center = tester.getCenter(find.text('身份证').first);
       final gesture = await tester.startGesture(center);
@@ -412,17 +413,19 @@ void main() {
         await gesture.moveBy(const Offset(0, -20));
         await tester.pump(const Duration(milliseconds: 50));
       }
-      // 切换途中（s≈0.53）：间距从 190 拉开到约 218，卡片尺寸不变。
-      final gap = topOf(tester, '银行卡') - topOf(tester, '身份证');
-      expect(gap, greaterThan(200));
+      // v1.0.26：间距恒为 peekHeight，不再途中拉开（拉开会让远处
+      // 卡片的屏上位置对 s 非单调、滑动抖动）；卡片尺寸不变。
+      // 用 cardTopOf 量：标题行会被按压缩放压约 2.4px。
+      final gap = cardTopOf(tester, 'b') - cardTopOf(tester, 'a');
+      expect(gap, closeTo(190, 2));
       expect(
         tester.getSize(find.byType(WalletCard).at(0)),
         tester.getSize(find.byType(WalletCard).at(1)),
       );
       await gesture.up();
       await tester.pumpAndSettle();
-      // 吸附到位后间距回到 190。
-      final settledGap = topOf(tester, '银行卡') - topOf(tester, '身份证');
+      // 吸附到位后间距仍是 190。
+      final settledGap = cardTopOf(tester, 'b') - cardTopOf(tester, 'a');
       expect(settledGap, closeTo(190, 2));
     });
 
@@ -1115,16 +1118,21 @@ void main() {
           const Offset(0, 70),
           const Duration(milliseconds: 50),
         );
-        final atRelease = topOf(tester, '银行卡');
-        double maxTop = atRelease;
+        double maxTop = topOf(tester, '银行卡');
         for (var i = 0; i < 30; i++) {
           await tester.pump(const Duration(milliseconds: 16));
           final t = topOf(tester, '银行卡');
           if (t > maxTop) maxTop = t;
         }
-        // 回弹只比松手位深约 0.02 张（约 1px），不是多冲半张再弹回。
-        expect(maxTop - atRelease, lessThan(8));
         await tester.pumpAndSettle();
+        // 回弹只比落位深约 0.02 张（约 1px），不是多冲半张再弹回。
+        // v1.0.26：量“冲过落位的深度”（maxTop - 落位顶边），不用
+        // “比松手位深”（maxTop - atRelease）——松手位到落位之间
+        // 还有一段合法的回位行程（这里约 9px）；旧 pitch 下松手位
+        // 恰好离落位近、阈值 8 才够，间距恒定后松手位变了，
+        // 旧量法会把合法回位也算成多冲。实测新旧两版冲过落位
+        // 都只有约 0.5px，弹簧行为本身没变。
+        expect(maxTop - topOf(tester, '银行卡'), lessThan(2));
         // 一次到位：回到第一张在顶，不多滚一格、不少一格。
         expect(topOf(tester, '身份证'), closeTo(90, 2));
         expect(topOf(tester, '银行卡'), closeTo(146, 2));
@@ -1655,6 +1663,92 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.text('复制信息'), findsNothing);
         expect(topOf(tester, '护照'), closeTo(18, 3));
+      });
+    });
+
+    group('v1.0.26 卡堆滑动丝滑', () {
+      // 7 张卡、首页参数（peekHeight 56、topOffset 84）：抖动只在
+      // 卡数 ≥4 时出现——3 张卡时最远距离 2 张、呼吸尚不反转，
+      // 旧的三张卡测试抓不到；用户真机 7 张卡，末卡呼吸幅度
+      // 可达 50px、每过一张卡就往回抖一次。
+      final docs7 = [
+        fakeDoc('a', 'id_card'),
+        fakeDoc('b', 'bank_card'),
+        fakeDoc('c', 'passport'),
+        fakeDoc('d', 'id_card'),
+        fakeDoc('e', 'bank_card'),
+        fakeDoc('f', 'id_card'),
+        fakeDoc('g', 'passport'),
+      ];
+
+      Future<void> pumpStack7(WidgetTester tester) async {
+        await tester.pumpWidget(
+          _Harness(docs: docs7, topOffset: 84, peekHeight: 56),
+        );
+        await tester.pumpAndSettle();
+      }
+
+      testWidgets('慢速上滑：首末两张卡顶边全程单调', (tester) async {
+        await pumpStack7(tester);
+        final topsA = <double>[];
+        final topsG = <double>[];
+        final gesture = await tester.startGesture(const Offset(200, 300));
+        for (var i = 0; i < 30; i++) {
+          await gesture.moveBy(const Offset(0, -10));
+          await tester.pump(const Duration(milliseconds: 50));
+          topsA.add(cardTopOf(tester, 'a'));
+          topsG.add(cardTopOf(tester, 'g'));
+        }
+        await gesture.up();
+        await tester.pumpAndSettle();
+        // 上滑时每张卡只应往上走（顶边只减不增）；旧 pitch 呼吸下
+        // 末卡 5 次往回走、单步最多 16px，首卡在 s 大时也回摆 11px。
+        // 1px 容差只盖浮点噪声。
+        for (var i = 1; i < topsA.length; i++) {
+          expect(
+            topsA[i] - topsA[i - 1],
+            lessThanOrEqualTo(1.0),
+            reason: '首卡第 $i 步往回走',
+          );
+        }
+        for (var i = 1; i < topsG.length; i++) {
+          expect(
+            topsG[i] - topsG[i - 1],
+            lessThanOrEqualTo(1.0),
+            reason: '末卡第 $i 步往回走',
+          );
+        }
+      });
+
+      testWidgets('快甩落位：末卡顶边单调趋近落点、无过冲', (tester) async {
+        await pumpStack7(tester);
+        await tester.fling(
+          find.text('身份证').first,
+          const Offset(0, -120),
+          800,
+        );
+        final topsG = <double>[];
+        for (var i = 0; i < 60; i++) {
+          await tester.pump(const Duration(milliseconds: 16));
+          topsG.add(cardTopOf(tester, 'g'));
+        }
+        await tester.pumpAndSettle();
+        final finalG = cardTopOf(tester, 'g');
+        // 落位方向是往上（顶边减小）：中途不得往回走、不得冲过落点。
+        // 旧代码：308.2 -> 314.0 -> 316.4，往回摆约 8px。
+        // 1px / 2px 容差只盖弹簧尾部不到半个 px 的过冲与浮点噪声。
+        for (var i = 1; i < topsG.length; i++) {
+          expect(
+            topsG[i] - topsG[i - 1],
+            lessThanOrEqualTo(1.0),
+            reason: '末卡落位第 $i 帧往回走',
+          );
+        }
+        for (final v in topsG) {
+          expect(finalG - v, lessThanOrEqualTo(2.0));
+        }
+        // 落位在 s=3：末卡顶边 84 + (6-3)*56 = 252。
+        expect(finalG, closeTo(252, 2));
       });
     });
   });

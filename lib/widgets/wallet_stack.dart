@@ -1,4 +1,4 @@
-import 'dart:math' show max, min, pi, sin;
+import 'dart:math' show max, min;
 import 'dart:ui' show lerpDouble;
 
 import 'package:flutter/material.dart';
@@ -26,8 +26,10 @@ import 'photo_image.dart';
 ///   吸附弹簧带上释放速度（阻尼比 0.8，响应 0.35s），中途可随时再抓起反向；
 /// - 点一张卡展开：卡片滑到上方，下方展开信息面板，其余卡收到底部只露
 ///   标题边；再点或下滑收起；展开/收起用临界阻尼弹簧（阻尼比 1.0）；
-/// - 堆叠里的卡片永远一样大：不随位置缩小、不压暗；滑动切换时卡片之间
-///   的间距拉开（最大 +15%），距离感只用间距表达，不缩放；
+/// - 堆叠里的卡片永远一样大：不随位置缩小、不压暗；滑动切换时卡堆
+///   整体刚性平移、间距恒为 peekHeight（v1.0.26：之前切换途中
+///   间距按 +15% 呼吸式拉开，远处卡片的屏上位置对 s 非单调、
+///   每过一张卡就往回抖一次——就是用户说的滑动抖动，已删掉）；
 /// - 卡片左滑超过阈值：停在操作区露出隐藏与删除（第 13 条），
 ///   点隐藏直接隐藏（设置－已隐藏里可恢复），点删除弹确认框
 ///   （防误删，确认后放进“最近删除”，第 14 条）；没过阈值弹簧弹回；
@@ -105,10 +107,6 @@ const double kSwipeActionsThreshold = 110;
 
 /// 左滑操作区的宽度（px）：隐藏 + 删除两个按钮各 80。
 const double kSwipeActionsWidth = 160;
-
-/// 滑动切换时卡片间距的拉开幅度（相对 peekHeight）：静止时为 0，
-/// 切换途中最大 +15%，卡片之间散开——距离感只用间距表达，不缩放。
-const double kCarouselSpread = 0.15;
 
 /// 下滑收起的触发阈值（px，速度够快时放宽）。
 const double kCollapseDragThreshold = 90;
@@ -482,14 +480,18 @@ class _WalletStackState extends State<WalletStack>
     }
   }
 
-  /// 轮播时两张卡之间的实际间距：静止（吸附到位）时等于 peekHeight；
-  /// 滑动切换途中按切换进度拉开（最大 +15%），卡片之间散开——
-  /// 距离感只用间距表达，所有卡片始终同样大小，不缩放、不压暗。
-  double _carouselPitch() {
-    final s = _offsetController.value;
-    final frac = s - s.floorToDouble();
-    return widget.peekHeight * (1 + kCarouselSpread * sin(pi * frac));
-  }
+  /// 轮播时两张卡之间的实际间距，恒等于 peekHeight。
+  /// v1.0.26：之前这里按切换进度把间距拉开（最大 +15%），
+  /// 卡片 top = (index - s) * pitch(s)——呼吸项被卡片离滚动
+  /// 位置的距离放大：最底下那张卡的呼吸幅度可达 50px，与
+  /// 每张 56px 的基础位移相当，于是它的屏上位置对 s 非单调：
+  /// 探针实测慢速上滑时末卡顶边 5 次往回走、单步最多 16px，
+  /// 快甩落位时也往回摆约 8px——就是用户说的“上下滑不丝滑、
+  /// 多余的抖动”。吸附弹簧本身是干净的（s 单调落位、过冲
+  /// 不到半个 px），位移补偿弹簧滑动时也不触发（只在布局
+  /// 代际变化时跑），抖动只来自这个 pitch 呼吸。间距恒定后
+  /// 卡堆整体刚性平移，每张卡的 top 对 s 严格单调、与卡数无关。
+  double _carouselPitch() => widget.peekHeight;
 
   /// 某张卡在当前状态下的目标 top（不含位移补偿与左滑让位）。
   ///
