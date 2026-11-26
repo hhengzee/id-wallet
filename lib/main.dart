@@ -12,11 +12,11 @@ import 'widgets/apple_design.dart';
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await NotificationService.instance.initialize();
-  // 读卡片颜色主题（默认糖果亮渐变；设置页切换后下次启动仍是所选主题）。
+  // 读卡片颜色主题（默认实验室配色；设置页切换后下次启动仍是所选主题）。
   try {
     await CardColorThemeService.instance.load();
   } catch (_) {
-    // 读盘失败时保持默认糖果亮渐变，不阻塞启动。
+    // 读盘失败时保持默认实验室配色，不阻塞启动。
   }
   // 启动时为全部证件重新排期到期提醒（应用被杀掉后通知仍需恢复）。
   try {

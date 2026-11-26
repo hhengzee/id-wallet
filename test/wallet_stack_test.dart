@@ -716,21 +716,23 @@ void main() {
       await tester.tap(find.text('银行卡').first);
       await tester.pumpAndSettle();
       expect(topOf(tester, '银行卡'), closeTo(18, 2));
-      // 再点一次收起：两段式（第 1 条 v1.0.21）——前约 0.19s 只收面板、
-      // 卡片停在展开位；150ms 时卡片仍在 18 附近（不是跳变、是还没轮到它动）。
+      // 再点一次收起：单弹簧（v1.0.22）——面板与卡片同一根弹簧、
+      // 150ms 时卡片已经滑到半路（标题约 160），不是停在 18 等面板。
       await tester.tap(find.text('银行卡').first);
       for (var i = 0; i < 3; i++) {
         await tester.pump(const Duration(milliseconds: 50));
       }
-      expect(topOf(tester, '银行卡'), closeTo(18, 6));
-      // 再过 100ms（共 250ms）：面板已收完，卡片在展开位（18）与
+      final early = topOf(tester, '银行卡');
+      expect(early, greaterThan(120));
+      expect(early, lessThan(190));
+      // 再过 100ms（共 250ms）：卡片在展开位（18）与
       // 轮播位（208）之间连续滑动，而不是瞬间跳回 208。
       for (var i = 0; i < 2; i++) {
         await tester.pump(const Duration(milliseconds: 50));
       }
       final mid = topOf(tester, '银行卡');
-      expect(mid, greaterThan(40));
-      expect(mid, lessThan(200));
+      expect(mid, greaterThan(170));
+      expect(mid, lessThan(205));
       await tester.pumpAndSettle();
       expect(topOf(tester, '银行卡'), closeTo(208, 2));
     });
@@ -833,41 +835,56 @@ void main() {
         expect(find.text('复制信息'), findsOneWidget);
       });
 
-      testWidgets('第 1 条 v1.0.21：两段式收起——面板先收完，卡片再插回槽位',
+      testWidgets('v1.0.22：收起是单弹簧连续动作——面板与卡片同帧都在动',
           (tester) async {
         await pumpStack(tester, peekHeight: 56);
         await tester.tap(find.text('银行卡').first);
         await tester.pumpAndSettle();
+        // 展开态：面板全高 264，银行卡顶 18；面板下第一张折叠卡
+        // （身份证）顶 488（标题 506）。
+        expect(tester.getSize(panelClip(tester)).height, closeTo(264, 2));
+        expect(topOf(tester, '银行卡'), closeTo(18, 2));
+        expect(topOf(tester, '身份证'), closeTo(506, 2));
+        // 点收起：收起弹簧临界阻尼、response 0.35；每 16ms 采一帧。
         await tester.tap(find.text('银行卡').first);
-        // 第一段（收起弹簧跑 9 帧，约 144ms，e≈0.27）：面板已收掉约 86%，
-        // 高度约 37；卡片还停在展开位（18），没开始动——
-        // 旧做法（揭示系数走 2e）这时面板约 143 高、卡片已在半路，
-        // 两者同时动就是用户说的“别扭”。
-        for (var i = 0; i < 9; i++) {
+        final panelHeights = <double>[];
+        final idTops = <double>[];
+        for (var i = 0; i < 18; i++) {
           await tester.pump(const Duration(milliseconds: 16));
+          panelHeights.add(tester.getSize(panelClip(tester)).height);
+          idTops.add(topOf(tester, '身份证'));
         }
-        expect(
-          find.descendant(
-            of: find.byType(WalletStack),
-            matching: find.byType(Opacity),
-          ),
-          findsNothing,
-        );
-        final earlyHeight = tester.getSize(panelClip(tester)).height;
-        expect(earlyHeight, greaterThan(0));
-        expect(earlyHeight, lessThan(60));
-        expect(topOf(tester, '银行卡'), closeTo(18, 3));
-        // 第二段（再跑 11 帧，约 320ms，e≈0.03）：面板已完全收完，
-        // 卡片在展开位（18）与轮播位（56+18=74）之间连续滑动。
-        for (var i = 0; i < 11; i++) {
-          await tester.pump(const Duration(milliseconds: 16));
+        // (1) 重叠：约 96ms 时面板已收掉一半左右（80..180），
+        // 身份证已经上滑了 100px 以上（标题 < 406）——
+        // 两段式这时卡片还停在 506、一动不动。
+        expect(panelHeights[5], greaterThan(80));
+        expect(panelHeights[5], lessThan(180));
+        expect(idTops[5], lessThan(406));
+        // (2) 表观速度匹配：同帧里面板底边速度与卡片速度之比
+        // 应接近行程比 488/264 ≈ 1.85（允差 1.2..2.2）；且至少
+        // 5 帧两者速度都 > 300px/s（两段式里没有一帧同时满足）。
+        var overlapFrames = 0;
+        for (var i = 1; i < panelHeights.length; i++) {
+          final panelV = (panelHeights[i - 1] - panelHeights[i]) / 0.016;
+          final cardV = (idTops[i - 1] - idTops[i]) / 0.016;
+          if (panelV > 300 && cardV > 300) {
+            overlapFrames++;
+            expect(cardV / panelV, greaterThan(1.2));
+            expect(cardV / panelV, lessThan(2.2));
+          }
         }
-        expect(tester.getSize(panelClip(tester)).height, lessThan(10));
-        final mid = topOf(tester, '银行卡');
-        expect(mid, greaterThan(18));
-        expect(mid, lessThan(74));
+        expect(overlapFrames, greaterThanOrEqualTo(5));
+        // (3) 无换手空带：面板底边（212 + 高）与身份证顶边
+        // （标题 − 18）的间隙单调增大，帧间回落不超过 4px——
+        // 两段式里它先掉 264px 再涨回来。
+        for (var i = 1; i < panelHeights.length; i++) {
+          final prevGap = 212 + panelHeights[i - 1] - (idTops[i - 1] - 18);
+          final gap = 212 + panelHeights[i] - (idTops[i] - 18);
+          expect(gap, greaterThan(prevGap - 4));
+        }
         await tester.pumpAndSettle();
         expect(topOf(tester, '银行卡'), closeTo(74, 2));
+        expect(find.text('复制信息'), findsNothing);
       });
 
       testWidgets('第 1 条 v1.0.21：收起时卡片插进槽位——重叠处点到下面的卡',
@@ -876,9 +893,9 @@ void main() {
         await tester.tap(find.text('银行卡').first);
         await tester.pumpAndSettle();
         await tester.tap(find.text('银行卡').first);
-        // 收起弹簧跑 20 帧（约 320ms，e≈0.03）：面板已收完，收起卡
-        // （银行卡）顶边约 46、下边约 246，下面的护照顶边约 184——
-        // 两张卡在 202..246 重叠，点 (200, 230) 应点中护照
+        // 收起弹簧跑 20 帧（约 320ms，e≈0.02）：面板已基本收完，
+        // 收起卡（银行卡）顶边约 55、下边约 255，下面的护照顶边
+        // 约 121——两张卡在 121..255 重叠，点 (200, 230) 应点中护照
         // （新顺序：护照盖在银行卡下面边缘之上）；旧顺序（收起卡
         // 一直置顶）会点中银行卡、重新展开它。
         for (var i = 0; i < 20; i++) {
@@ -958,7 +975,7 @@ void main() {
       });
     });
 
-    group('v1.0.21 两段式收起 / 速度限幅 / 左滑回弹', () {
+    group('v1.0.22 收起单弹簧 / 速度限幅 / 左滑回弹', () {
       /// 弹簧模拟在 tMax 秒内的最小/最大值（步长 1ms，测超调/下扎用）。
       double minX(SpringSimulation sim, [double tMax = 2.0]) {
         var m = double.infinity;

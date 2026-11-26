@@ -137,10 +137,12 @@ const double kAdvanceDragScale = 0.5;
 /// 只限幅、不清零：速度方向与大小感保留，落位仍从手指速度平滑接续。
 const double kMaxSpringVelocity = 2.7;
 
-/// 两段式收起的分段点（e 值，第 1 条 v1.0.21）：收起时 e 高于它只收面板，
-/// 低于它只插卡片。按收起弹簧（临界阻尼、response 0.35）实测：
-/// e 到 0.15 约 0.19s、到 0.01 约 0.37s，两段各约一半。
-const double kCollapsePanelEnd = 0.15;
+// v1.0.21 的两段式收起分段点（e=0.15）已在 v1.0.22 删除：
+// 分段让面板与卡片先后接死，探针实测两段表观速度差 2.4 倍
+// （面板峰速 3356px/s、卡片峰速 8022px/s），换手处卡片速度
+// 一帧从 0 跳到 6801px/s、两者之间张开 444px 空带——用户说
+// 的“两个动画拼在一起”就是它。收起改回与展开同一根弹簧、
+// 同一条 e 曲线（见 _panelRevealFactor），分段点不再需要。
 
 /// 展开进度视为“已收起”的误差（第 3、5 条）：弹簧模拟的终值只在容差
 /// 内接近目标、不会精确等于 0（实测收起后 e≈0.00004），直接用 > 0
@@ -528,9 +530,10 @@ class _WalletStackState extends State<WalletStack>
       }
     }
     // 长按拖动中的卡：跟手指走（不参与展开插值，排序时本就是轮播态）。
-    // 第 1 条 v1.0.21 两段式：插值系数用 [_cardLerpFactor] 而不是 e——
-    // 面板回收段卡片停在展开位不动，面板收完后卡片才开始滑回槽位
-    // （收起时插进上下两张之间，第 4 条 v1.0.20）。
+    // 插值系数用 [_cardLerpFactor]（= e）：收起时卡片随面板回收
+    // 一起滑回槽位、做插入效果（第 4 条 v1.0.20），不是等面板
+    // 收完才动——v1.0.21 的两段式（面板收完卡片才动）已在 v1.0.22
+    // 删除，见 [_panelRevealFactor] 的探针结论。
     final base = id == _reorderDocId
         ? (_reorderSettling
               ? carouselTop + _reorderController.value
@@ -581,33 +584,25 @@ class _WalletStackState extends State<WalletStack>
   double get _collapsedAreaTop =>
       widget.topOffset + widget.cardHeight + widget.gap + _currentInfoHeight;
 
-  /// 收起进行中：父组件已把 expandedDocId 置空，但展开进度 e 还没
-  /// 回到 0、卡片视觉上仍展开着（两段式收起与插入动画都看这个状态，
-  /// 而不是父组件的 flag）。
-  bool get _collapsing =>
-      widget.expandedDocId == null && _lastExpandedDocId != null;
+  /// 展开信息面板的揭示系数（0..1，第 1、4 条 v1.0.20）：
+  /// 展开与收起都跟 e 走——面板与卡片共用同一根弹簧、同一条曲线，
+  /// 是一个连续动作，不是两段先后接起来的。v1.0.21 的两段式
+  /// （e 高于 0.15 只收面板、低于 0.15 只插卡片）已在 v1.0.22 删除：
+  /// 探针实测两段表观速度差 2.4 倍（面板峰速 3356px/s、卡片峰速
+  /// 8022px/s），换手处卡片速度一帧从 0 跳到 6801px/s，面板收完时
+  /// 两者之间张开 444px 空带——这就是用户说的“两个动画拼在一起”。
+  /// 同 e 驱动时峰速比只剩行程比 1.39（面板 2853、卡片 3962，
+  /// 同时达到峰值、一起衰减），面板底边与折叠卡顶边的间隙从 -12
+  /// 单调变到 +156、无反转、无速度跳变；展开与收起互为时间反演。
+  /// 面板从第一帧起不透光、只用裁剪高度揭示（第 1 条 v1.0.20）。
+  double get _panelRevealFactor =>
+      _expandController.value.clamp(0.0, 1.0);
 
-  /// 展开信息面板的揭示系数（0..1，第 1、4 条 v1.0.20，第 1 条 v1.0.21 两段式）：
-  /// 展开时跟 e 走；收起时两段走——e 从 1 到 [kCollapsePanelEnd] 只收面板
-  /// （系数从 1 到 0，面板向上收进卡片、卡片不动），
-  /// e 低于分段点时面板已收完、系数恒为 0，卡片再插回卡堆。
-  /// 旧做法（揭示系数走 2e）是面板和卡片同时动，看起来各走各的。
-  double get _panelRevealFactor {
-    if (!_collapsing) return _expandController.value.clamp(0.0, 1.0);
-    return ((_expandController.value - kCollapsePanelEnd) /
-            (1 - kCollapsePanelEnd))
-        .clamp(0.0, 1.0);
-  }
-
-  /// 卡片位置的展开插值系数（0 轮播 → 1 展开，第 1 条 v1.0.21 两段式）：
-  /// 展开时跟 e 走；收起时 e 高于 [kCollapsePanelEnd] 系数恒为 1
-  /// （卡片停在展开位、只收面板），e 低于分段点系数从 1 到 0
-  /// （卡片滑回槽位做插入）。与 [_panelRevealFactor] 同一条 e 曲线
-  /// 串起来，两段之间没有停顿感。
-  double get _cardLerpFactor {
-    if (!_collapsing) return _expandController.value;
-    return (_expandController.value / kCollapsePanelEnd).clamp(0.0, 1.0);
-  }
+  /// 卡片位置的展开插值系数（0 轮播 → 1 展开）：
+  /// 与 [_panelRevealFactor] 同一条 e 曲线——收起时面板回收的
+  /// 同时卡片就开始滑回槽位、做插入效果；展开时同样。展开与
+  /// 收起互为时间反演，同一根弹簧、同一个动作。
+  double get _cardLerpFactor => _expandController.value;
 
   /// 上滑前进的当前进度（0 = 还在展开态，1 = 已完全折叠 + 前进一格）：
   /// 手指上滑的距离按轮播单位（peekHeight）换算，再除以本次行程
@@ -1274,10 +1269,10 @@ class _WalletStackState extends State<WalletStack>
                   // 半透明面板盖在移动的卡堆上还会重影、看着就是“卡”。
                   // 面板从第一帧起不透光（底色见 _ExpandedInfo 的 baseColor），
                   // 只用裁剪高度揭示：展开时从展开卡片下方滑出，收起时
-                  // 先滑回卡片下方再消失；Clip.hardEdge 直切、无 saveLayer。
-                  // 收起时揭示系数走得比 e 快（第 4 条 v1.0.20：面板先退场，
-                  // 卡片才看得见滑进槽位、做插入效果；否则卡片全程被面板
-                  // 盖住，面板一消失就像突然落位）。
+                  // 滑回卡片下方再消失；Clip.hardEdge 直切、无 saveLayer。
+                  // 揭示系数 = e、与卡片同一根弹簧（v1.0.22）：面板回收的
+                  // 同时卡片就开始滑进槽位，插入全程看得见；v1.0.21 的
+                  // 两段式（面板先退场、卡片后动）已删，见 _panelRevealFactor。
                   // 注意：高度约束（SizedBox）必须放在 Align 里面——
                   // 放在 ClipRect 外面会给整条链紧约束，ClipRect 永远满高、
                   // 根本裁不到内容。

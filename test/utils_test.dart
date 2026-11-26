@@ -150,9 +150,12 @@ void main() {
 
   group('卡片配色', () {
     test('内置类型各有固定渐变', () {
+      // 默认是实验室配色：7 种类型的上部都是同一块浅灰，
+      // 靠大色块色（accent/下档）区分。
       final a = gradientForType('id_card');
       final b = gradientForType('passport');
-      expect(a.top, isNot(b.top));
+      expect(a.accent, isNot(b.accent));
+      expect(a.bottom, isNot(b.bottom));
     });
 
     test('自定义类型配色稳定', () {

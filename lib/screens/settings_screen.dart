@@ -28,7 +28,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   bool _hasPin = false;
   BiometricKind _bioKind = BiometricKind.none;
   bool _remindersEnabled = true;
-  CardColorTheme _colorTheme = CardColorTheme.candy;
+  CardColorTheme _colorTheme = CardColorTheme.colorlab;
   List<DocumentType> _types = [];
   int _hiddenCount = 0;
   int _deletedCount = 0;
@@ -304,33 +304,33 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   ),
                   _colorThemeTile(
                     context,
-                    theme: CardColorTheme.metal,
-                    title: '金属光泽',
-                    subtitle: '拉丝金属质感，饱和底色',
-                  ),
-                  _colorThemeTile(
-                    context,
-                    theme: CardColorTheme.candy,
-                    title: '糖果亮渐变',
-                    subtitle: '浅底上的亮色糖果渐变',
-                  ),
-                  _colorThemeTile(
-                    context,
                     theme: CardColorTheme.vivid,
                     title: '深色',
                     subtitle: '鲜明的深色卡面，白字',
                   ),
                   _colorThemeTile(
                     context,
-                    theme: CardColorTheme.dark,
-                    title: '深色·柔和',
-                    subtitle: '柔和的深色卡面，白字',
-                  ),
-                  _colorThemeTile(
-                    context,
                     theme: CardColorTheme.light,
                     title: '浅色',
                     subtitle: '明亮的浅色卡面，深字',
+                  ),
+                  _colorThemeTile(
+                    context,
+                    theme: CardColorTheme.colorlab,
+                    title: '实验室配色',
+                    subtitle: '浅灰上部＋细色带＋大色块，8 款参考图配色',
+                  ),
+                  _colorThemeTile(
+                    context,
+                    theme: CardColorTheme.solid,
+                    title: '纯色',
+                    subtitle: '实验室配色大色块色做整张纯色',
+                  ),
+                  _colorThemeTile(
+                    context,
+                    theme: CardColorTheme.badge,
+                    title: '徽章亮色',
+                    subtitle: '彩色徽章照片里的扁平亮色',
                   ),
                 ]),
                 const SizedBox(height: 24),

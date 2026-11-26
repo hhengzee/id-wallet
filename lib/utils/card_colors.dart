@@ -1,3 +1,5 @@
+import 'dart:math' show cos, pi, sin;
+
 import 'package:flutter/material.dart';
 
 /// 钱包卡片配色：八套主题（2026-11-25 用户要求在设置里可切换）。
@@ -12,37 +14,47 @@ import 'package:flutter/material.dart';
 ///   饱和度比 muted 版提一档（宝蓝、正红、翠绿、靛蓝、深青、古铜、
 ///   艳紫），白字；绿色/青色/金色系亮度偏高，顶档明度压了
 ///   0.04–0.07 才把 0.85 透明度副标题的对比度保住 ≥ 4.77。
-/// - [CardColorTheme.dark]：v1.0.21 第一版的 muted 深色＋白字，
-///   沉稳；户口本上档由 #8A6238 微调到 #7E5A33、暗金上档由 #7D6428
-///   微调到 #755E24——原值配 0.85 透明度副标题只有 4.41:1 / 4.61:1，
-///   调深后 4.99:1 / 5.02:1（见 test/card_color_theme_test.dart）。
 /// - [CardColorTheme.light]：2026-11-25 改亮版的浅色 pastel＋深字，
 ///   明亮；用户不太喜欢这套，但要求保留下来当可选项。
 /// - [CardColorTheme.colorblock]：2026-11-25 第五版“白底大色块”——
 ///   近白卡面（上档明度 ≥ 0.9）、深字，左侧一条 84px 宽的醒目饱和
 ///   色块（[CardGradient.accent]，HSL 饱和度 ≥ 0.69），比月光白更
 ///   大胆；色块后内容左移，标题从色块右侧起。
-/// - [CardColorTheme.metal]：2026-11-25 第五版“金属光泽”——
-///   饱和的底色＋细腻拉丝金属光泽（见 document_card.dart 的
-///   _BrushedMetalPainter，横向细线），白字；绿/青/金系顶档明度
-///   压深过（0.85 副标题对比度 ≥ 4.62），像高端金属银行卡。
-/// - [CardColorTheme.candy]（默认）：2026-11-25 第五版“糖果亮渐变”——
-///   浅底上的亮色糖果渐变（饱和但轻快，下档提亮过，底部行在通用
-///   0.067 暗角下也 ≥ 4.6），深字；与绚彩的区别是底子亮、渐变只在
-///   浅色带里走，不做深色多色相。
 /// - [CardColorTheme.moonwhite]：2026-11-25 第四版“月光白”——
 ///   近白/极浅灰卡面（上档明度 ≥ 0.94）、深字，颜色只留在右上角
 ///   图标与顶部一条细色带上（[CardGradient.accent]，饱和亮色，
 ///   HSL 饱和度 ≥ 0.69），Apple Card 钛金属那种极简高级感。
+/// - [CardColorTheme.colorlab]（默认）：2026-11-25 第六版“实验室配色”——
+///   按用户发的“实验室配色 Color Lab”参考图（8 款双色方案 01–08）：
+///   上部浅灰、下部大色块、中间一条细色带（[CardGradient.stripe]，
+///   色值从图里取准）；上部深字、下部按色块对比度定白字或深字
+///   （[CardGradient.bottomForeground]）；蓝、红两款大色块底部
+///   压深到 0.75（白字 0.85 才保住 ≥ 4.5）。
+/// - [CardColorTheme.badge]：2026-11-25 第六版“徽章亮色”——
+///   按用户发的彩色方形徽章照片（“THIS IS OC BAGEE”）：
+///   12 色扁平亮色、渐变极克制（接近徽章的实色感）；字色按照片里
+///   每块徽章上方小字的颜色定（亮蓝白字、亮红荧光黄绿字、绿白字、
+///   深蓝亮黄字、青蓝浅粉字、亮黄绿字、紫白字，见
+///   [_badgeGradientForType]）；绿、亮红压深过（白字 0.85 才保住
+///   ≥ 4.5），亮蓝下档提亮 2%（深字底部行才保住 ≥ 4.5）。
+///   图上字色有 6 档直接用不上（对比度 < 4.5，见函数内注释），
+///   取了同色相最接近的达标色。
+/// - [CardColorTheme.solid]：2026-11-25 第七版“纯色”——
+///   实验室配色那 8 款的大色块色做整张纯色（不要浅灰上部、不要
+///   细色带）；蓝、红两款用压深后的下档色（取样色做纯色时白字与
+///   深字都过不了 4.5），其余 6 款用取样色；字色按色块对比度定
+///   白字或深字（与实验室配色下部字色一致）。
 /// 用户 2026-11-25 14:01：月光白留下，绚彩与浓彩亮色删掉、再做三档
-/// （即上面三档）；用户口味：不要莫兰迪、不要低饱和、不要灰调——
+/// （白底大色块、金属光泽、糖果亮渐变）；用户口味：不要莫兰迪、不要低饱和、不要灰调——
 /// 三档新主题的上档 HSL 饱和度全部 ≥ 0.6（colorblock 点缀色 ≥ 0.65）。
+/// 用户 2026-11-25 17:18：金属光泽、糖果亮渐变、深色·柔和删掉，
+/// 默认改成实验室配色（用户最新整版认可的一档）。
 ///
 /// 质感做法按主题走（见 document_card.dart 的分层材质）：
-/// vivid 与 metal 质感最浓（光源更亮、斜光更明显、暗角更收、高光更清晰；
-/// metal 另加拉丝细线层），dark/light 保留旧参数——旧版是“存起来”的，
-/// 质感不动；wallet 版用另一套真实卡面做法（顶部微光＋颗粒＋底部内阴影）。
-/// moonwhite、colorblock、candy 质感最轻（光源与斜光都很淡、暗角只 0.04，
+/// vivid 质感最浓（光源更亮、斜光更明显、暗角更收、高光更清晰），
+/// light 保留旧参数——旧版是“存起来”的，质感不动；wallet 版用另一套
+/// 真实卡面做法（顶部微光＋颗粒＋底部内阴影）。
+/// moonwhite、colorblock 质感最轻（光源与斜光都很淡、暗角只 0.04，
 /// 近白/浅底经不起强光）；colorblock 另有左侧饱和色块、内容左移。
 /// 每种底色配指定的前景色（[CardGradient.foreground]，
 /// 即 M3 的 on* 色），与三档底色、0.85 透明度副标题、底部暗角区
@@ -59,17 +71,17 @@ enum CardColorTheme {
   /// 白底大色块：近白卡面、深字，左侧一条醒目的饱和色块。
   colorblock('colorblock', '白底大色块'),
 
-  /// 金属光泽：拉丝金属质感，饱和底色＋细腻拉丝光泽。
-  metal('metal', '金属光泽'),
+  /// 实验室配色：浅灰上部＋细色带＋大色块，8 款参考图配色。
+  colorlab('colorlab', '实验室配色'),
 
-  /// 糖果亮渐变（默认）：浅底上的亮色糖果渐变，饱和但轻快。
-  candy('candy', '糖果亮渐变'),
+  /// 纯色：实验室配色 8 款的大色块色做整张纯色。
+  solid('solid', '纯色'),
+
+  /// 徽章亮色：彩色徽章照片里的扁平亮色。
+  badge('badge', '徽章亮色'),
 
   /// 新版深色·鲜明。
   vivid('vivid', '深色'),
-
-  /// 旧版深色 muted（保留为可选项）。
-  dark('dark', '深色·柔和'),
 
   /// 浅色 pastel 版。
   light('light', '浅色');
@@ -88,21 +100,22 @@ enum CardColorTheme {
         return moonwhite;
       case 'colorblock':
         return colorblock;
-      case 'metal':
-        return metal;
-      case 'candy':
-        return candy;
+      case 'colorlab':
+        return colorlab;
+      case 'solid':
+        return solid;
+      case 'badge':
+        return badge;
       case 'vivid':
         return vivid;
-      case 'dark':
-        return dark;
       case 'light':
         return light;
       case 'wallet':
         return wallet;
       default:
-        // 盘里没有值或值非法时默认糖果亮渐变。
-        return candy;
+        // 盘里没有值或值非法时默认实验室配色；已删的三档
+        // （metal/candy/dark）旧值也回落到这里。
+        return colorlab;
     }
   }
 }
@@ -114,6 +127,8 @@ class CardGradient {
     required this.bottom,
     required this.foreground,
     this.accent,
+    this.stripe,
+    this.bottomForeground,
   });
 
   /// 渐变上档（最亮，卡片左上方；标题文字主要落在这里）。
@@ -133,7 +148,18 @@ class CardGradient {
   /// （HSL 饱和度 ≥ 0.69）——月光白里是右上角图标与顶部细色带的
   /// 颜色，白底大色块里是左侧大色块与右上角图标的颜色；卡面本身
   /// 是近白的，颜色只留在这几处；其他主题为 null，不用。
+  /// 实验室配色也用它：大色块的颜色（右上角图标与设置页色块用它）。
   final Color? accent;
+
+  /// 细色带颜色（只实验室配色用）：上部浅灰与下部大色块之间那条
+  /// 6px 的细色带；其他主题为 null，不用。
+  final Color? stripe;
+
+  /// 下部大色块上的文字颜色（只实验室配色用）：上部浅灰用
+  /// [foreground]（深字），下部大色块上的号码与有效期一行用它
+  /// （白字或深字，按色块对比度定）；其他主题为 null，
+  /// 下部直接用 [foreground]。
+  final Color? bottomForeground;
 
   LinearGradient get gradient => LinearGradient(
         begin: Alignment.topLeft,
@@ -143,18 +169,17 @@ class CardGradient {
       );
 }
 
-/// 内置证件类型的配色（默认糖果亮渐变主题；新版深色鲜明传
-/// [CardColorTheme.vivid]，旧深色传 [CardColorTheme.dark]，
-/// 浅色传 [CardColorTheme.light]，月光白传
+/// 内置证件类型的配色（默认实验室配色主题；新版深色鲜明传
+/// [CardColorTheme.vivid]，浅色传 [CardColorTheme.light]，月光白传
 /// [CardColorTheme.moonwhite]，白底大色块传
-/// [CardColorTheme.colorblock]，金属光泽传 [CardColorTheme.metal]，
-/// 糖果亮渐变传 [CardColorTheme.candy]）。
+/// [CardColorTheme.colorblock]，实验室配色传
+/// [CardColorTheme.colorlab]，纯色传 [CardColorTheme.solid]，
+/// 徽章亮色传 [CardColorTheme.badge]）。
 CardGradient gradientForType(
   String typeId, [
-  CardColorTheme theme = CardColorTheme.candy,
+  CardColorTheme theme = CardColorTheme.colorlab,
 ]) {
   if (theme == CardColorTheme.light) return _lightGradientForType(typeId);
-  if (theme == CardColorTheme.dark) return _darkGradientForType(typeId);
   if (theme == CardColorTheme.vivid) return _vividGradientForType(typeId);
   if (theme == CardColorTheme.moonwhite) {
     return _moonwhiteGradientForType(typeId);
@@ -162,11 +187,14 @@ CardGradient gradientForType(
   if (theme == CardColorTheme.colorblock) {
     return _colorblockGradientForType(typeId);
   }
-  if (theme == CardColorTheme.metal) {
-    return _metalGradientForType(typeId);
+  if (theme == CardColorTheme.colorlab) {
+    return _colorlabGradientForType(typeId);
   }
-  if (theme == CardColorTheme.candy) {
-    return _candyGradientForType(typeId);
+  if (theme == CardColorTheme.solid) {
+    return _solidGradientForType(typeId);
+  }
+  if (theme == CardColorTheme.badge) {
+    return _badgeGradientForType(typeId);
   }
   return _walletGradientForType(typeId);
 }
@@ -319,138 +347,473 @@ CardGradient _colorblockGradientForType(String typeId) {
   }
 }
 
-/// 金属光泽主题（2026-11-25 第五版）：饱和的底色＋细腻拉丝金属光泽
-/// （document_card.dart 的 _BrushedMetalPainter），白字；绿/青/金系
-/// 顶档明度压深过（0.85 副标题对比度 ≥ 4.62），像高端金属银行卡。
-/// 对比度逐档验算 ≥ 4.5（最差 4.62，户口本副标题）。
-CardGradient _metalGradientForType(String typeId) {
+/// 实验室配色主题（2026-11-25 第六版）：按用户发的“实验室配色
+/// Color Lab”参考图（8 款双色方案 01–08，色值从图里取准）——
+/// 上部浅灰 #F2F2F2、下部大色块、中间一条 6px 细色带；上部深字，
+/// 下部按色块对比度定白字或深字（[CardGradient.bottomForeground]）。
+/// 大色块在卡片里是从取准的色块色渐变到下档：6 款下档就是色块色
+/// 本身；蓝（04）与红（08）两款下档压深到 0.75（白字 0.85 才保住
+/// ≥ 4.5，验算见 test/card_color_theme_test.dart）。
+/// 对比度逐档验算 ≥ 4.5（上部深字配浅灰最差 10 以上；下部 0.85
+/// 白字/深字配下档，最差 5.06，红款）。
+CardGradient _colorlabGradientForType(String typeId) {
   switch (typeId) {
     case 'id_card':
-      // 身份证：金属宝蓝。
+      // 身份证：04 款亮蓝大色块＋橙红细带，下部白字。
       return const CardGradient(
-        top: Color(0xFF1D4ED8),
-        mid: Color(0xFF1A45C0),
-        bottom: Color(0xFF153A9E),
-        foreground: Colors.white,
+        top: Color(0xFFF2F2F2),
+        mid: Color(0xFFF2F2F2),
+        bottom: Color(0xFF405EB6),
+        foreground: Color(0xFF141419),
+        accent: Color(0xFF557EF2),
+        stripe: Color(0xFFFE5417),
+        bottomForeground: Colors.white,
       );
     case 'passport':
-      // 护照：金属正红。
+      // 护照：08 款亮红大色块＋浅蓝细带，下部白字。
       return const CardGradient(
-        top: Color(0xFFB91C1C),
-        mid: Color(0xFFA11717),
-        bottom: Color(0xFF871212),
-        foreground: Colors.white,
+        top: Color(0xFFF2F2F2),
+        mid: Color(0xFFF2F2F2),
+        bottom: Color(0xFFB92C21),
+        foreground: Color(0xFF141419),
+        accent: Color(0xFFF73A2C),
+        stripe: Color(0xFFB5DDFF),
+        bottomForeground: Colors.white,
       );
     case 'driver_license':
-      // 驾驶证：金属绿（顶档压深保副标题对比度）。
+      // 驾驶证：03 款荧光黄绿大色块＋绿细带，下部深字。
       return const CardGradient(
-        top: Color(0xFF047354),
-        mid: Color(0xFF03684B),
-        bottom: Color(0xFF02543C),
-        foreground: Colors.white,
+        top: Color(0xFFF2F2F2),
+        mid: Color(0xFFF2F2F2),
+        bottom: Color(0xFFDDF977),
+        foreground: Color(0xFF141419),
+        accent: Color(0xFFDDF977),
+        stripe: Color(0xFF02C062),
+        bottomForeground: Color(0xFF141419),
       );
     case 'bank_card':
-      // 银行卡：金属靛蓝（饱和度提到 0.67，区别于 vivid 的石板蓝）。
+      // 银行卡：01 款紫大色块＋浅粉细带，下部深字。
       return const CardGradient(
-        top: Color(0xFF3B2FD6),
-        mid: Color(0xFF3A31B2),
-        bottom: Color(0xFF2F2792),
-        foreground: Colors.white,
+        top: Color(0xFFF2F2F2),
+        mid: Color(0xFFF2F2F2),
+        bottom: Color(0xFFA785FE),
+        foreground: Color(0xFF141419),
+        accent: Color(0xFFA785FE),
+        stripe: Color(0xFFFAD3EE),
+        bottomForeground: Color(0xFF141419),
       );
     case 'social_security':
-      // 社保卡：金属青（顶档压深保副标题对比度）。
+      // 社保卡：05 款天蓝大色块＋荧光黄绿细带，下部深字。
       return const CardGradient(
-        top: Color(0xFF0D6F8A),
-        mid: Color(0xFF0C647C),
-        bottom: Color(0xFF0A5266),
-        foreground: Colors.white,
+        top: Color(0xFFF2F2F2),
+        mid: Color(0xFFF2F2F2),
+        bottom: Color(0xFF45B4FC),
+        foreground: Color(0xFF141419),
+        accent: Color(0xFF45B4FC),
+        stripe: Color(0xFFE0F978),
+        bottomForeground: Color(0xFF141419),
       );
     case 'household':
-      // 户口本：金属琥珀（顶档压深保副标题对比度）。
+      // 户口本：06 款黄大色块＋橙细带，下部深字。
       return const CardGradient(
-        top: Color(0xFFA64C08),
-        mid: Color(0xFF9C4708),
-        bottom: Color(0xFF7E3906),
-        foreground: Colors.white,
+        top: Color(0xFFF2F2F2),
+        mid: Color(0xFFF2F2F2),
+        bottom: Color(0xFFFEE717),
+        foreground: Color(0xFF141419),
+        accent: Color(0xFFFEE717),
+        stripe: Color(0xFFFFBB01),
+        bottomForeground: Color(0xFF141419),
       );
     case 'insurance':
-      // 保险：金属紫。
+      // 保险：07 款橙大色块＋黄细带，下部深字。
       return const CardGradient(
-        top: Color(0xFF7E22CE),
-        mid: Color(0xFF6D1DB2),
-        bottom: Color(0xFF5B1894),
-        foreground: Colors.white,
+        top: Color(0xFFF2F2F2),
+        mid: Color(0xFFF2F2F2),
+        bottom: Color(0xFFFF7131),
+        foreground: Color(0xFF141419),
+        accent: Color(0xFFFF7131),
+        stripe: Color(0xFFFFE71E),
+        bottomForeground: Color(0xFF141419),
       );
     default:
-      return gradientForCustomType(typeId, CardColorTheme.metal);
+      return gradientForCustomType(typeId, CardColorTheme.colorlab);
   }
 }
 
-/// 糖果亮渐变主题（2026-11-25 第五版）：浅底上的亮色糖果渐变，
-/// 饱和但轻快（上档 HSL 饱和度 ≥ 0.6），深字；与已删的绚彩的区别
-/// 是底子亮、渐变只在浅色带里走，不做深色多色相。下档提亮过，
-/// 底部行在通用 0.067 暗角下也 ≥ 4.6。对比度逐档验算 ≥ 4.5
-/// （最差 4.60，身份证底部行）。
-CardGradient _candyGradientForType(String typeId) {
+/// 纯色主题（2026-11-25 第七版）：实验室配色 8 款的大色块色做
+/// 整张纯色——不要浅灰上部、不要细色带，三档同色（接近徽章的
+/// 实色感）；字色按色块对比度定白字或深字，与实验室配色下部
+/// 字色一致。蓝、红两款用压深后的下档色（取样色 #557EF2/#F73A2C
+/// 做纯色时白字与深字都过不了 4.5，见实验室配色注释），其余
+/// 6 款用取样色。对比度逐档验算 ≥ 4.5（最差 4.65，紫款底部行）。
+CardGradient _solidGradientForType(String typeId) {
   switch (typeId) {
     case 'id_card':
-      // 身份证：天空糖果蓝。
+      // 身份证：04 款亮蓝大色块做纯色（压深后的下档色），白字。
       return const CardGradient(
-        top: Color(0xFFBFDBFE),
-        mid: Color(0xFF93C5FD),
-        bottom: Color(0xFF73B0FB),
-        foreground: Color(0xFF0F2540),
+        top: Color(0xFF405EB6),
+        mid: Color(0xFF405EB6),
+        bottom: Color(0xFF405EB6),
+        foreground: Colors.white,
       );
     case 'passport':
-      // 护照：草莓糖果红。
+      // 护照：08 款亮红大色块做纯色（压深后的下档色），白字。
       return const CardGradient(
-        top: Color(0xFFFECACA),
-        mid: Color(0xFFFCA5A5),
-        bottom: Color(0xFFF97F7F),
-        foreground: Color(0xFF3A0E0E),
+        top: Color(0xFFB92C21),
+        mid: Color(0xFFB92C21),
+        bottom: Color(0xFFB92C21),
+        foreground: Colors.white,
       );
     case 'driver_license':
-      // 驾驶证：薄荷糖果绿。
+      // 驾驶证：03 款荧光黄绿大色块做纯色，深字。
       return const CardGradient(
-        top: Color(0xFFA7F3D0),
-        mid: Color(0xFF6EE7B7),
-        bottom: Color(0xFF34D399),
-        foreground: Color(0xFF06281A),
+        top: Color(0xFFDDF977),
+        mid: Color(0xFFDDF977),
+        bottom: Color(0xFFDDF977),
+        foreground: Color(0xFF141419),
       );
     case 'bank_card':
-      // 银行卡：薰衣草糖果蓝。
+      // 银行卡：01 款紫大色块做纯色，深字。
       return const CardGradient(
-        top: Color(0xFFC7D2FE),
-        mid: Color(0xFFA5B4FC),
-        bottom: Color(0xFF8E98F9),
-        foreground: Color(0xFF141738),
+        top: Color(0xFFA785FE),
+        mid: Color(0xFFA785FE),
+        bottom: Color(0xFFA785FE),
+        foreground: Color(0xFF141419),
       );
     case 'social_security':
-      // 社保卡：冰爽糖果青。
+      // 社保卡：05 款天蓝大色块做纯色，深字。
       return const CardGradient(
-        top: Color(0xFFA5F3FC),
-        mid: Color(0xFF67E8F9),
-        bottom: Color(0xFF22D3EE),
-        foreground: Color(0xFF082A30),
+        top: Color(0xFF45B4FC),
+        mid: Color(0xFF45B4FC),
+        bottom: Color(0xFF45B4FC),
+        foreground: Color(0xFF141419),
       );
     case 'household':
-      // 户口本：柠檬糖果黄。
+      // 户口本：06 款黄大色块做纯色，深字。
       return const CardGradient(
-        top: Color(0xFFFDE68A),
-        mid: Color(0xFFFCD34D),
-        bottom: Color(0xFFFBBF24),
-        foreground: Color(0xFF2E2005),
+        top: Color(0xFFFEE717),
+        mid: Color(0xFFFEE717),
+        bottom: Color(0xFFFEE717),
+        foreground: Color(0xFF141419),
       );
     case 'insurance':
-      // 保险：葡萄糖果紫（下档提亮保底部行对比度）。
+      // 保险：07 款橙大色块做纯色，深字。
       return const CardGradient(
-        top: Color(0xFFDDD6FE),
-        mid: Color(0xFFC4B5FD),
-        bottom: Color(0xFFAE96FB),
-        foreground: Color(0xFF1E1238),
+        top: Color(0xFFFF7131),
+        mid: Color(0xFFFF7131),
+        bottom: Color(0xFFFF7131),
+        foreground: Color(0xFF141419),
       );
     default:
-      return gradientForCustomType(typeId, CardColorTheme.candy);
+      return gradientForCustomType(typeId, CardColorTheme.solid);
+  }
+}
+
+/// 徽章亮色装饰：照片里方形徽章上的装饰根本不是几条长飘带，而是
+/// 撒在整块徽章上的小碎片（2026-11-25 用户看 v3 预览后纠正，
+/// 主代理逐块放大照片核对）：每块徽章约 4–6 个，每个只有徽章宽度
+/// 的百分之几，共四种形状——
+/// - [BadgeConfettiShape.dot] 小实心圆点（红徽章左下白点、黄徽章
+///   左下橙点）；
+/// - [BadgeConfettiShape.tile] 等边正方形实心小方块，略带旋转
+///   （特写照片：绿徽章右边两个浅蓝小方块、石灰徽章顶部黄色小方块）；
+/// - [BadgeConfettiShape.wave] 粗短的竖向胖“S”形：站着的、只有约
+///   两道圆弯、略带斜，笔画粗约条宽的三分之一（特写照片：绿徽章
+///   右边黄色那条、深蓝徽章右边橙色那条、石灰徽章右边蓝色那条）；
+/// - [BadgeConfettiShape.loop] 粗笔画的圈形弯钩：像加粗圆体的小写
+///   e/6（特写照片：绿徽章左下白色那个、深蓝徽章顶部红色那个），
+///   笔画粗约圈直径的四分之一，圈近似圆形、底部闭合，尾巴从圈顶
+///   向外卷出去，个头约等于标题一个字母大。
+/// 位置散布在整张卡上（标题下方、边缘、底部），不压文字；
+/// 颜色沿用已取样的彩带色。
+enum BadgeConfettiShape { dot, tile, wave, loop }
+
+/// 竖向波浪小条的中心线：站着的小“~”，两道弯（1 个完整正弦周期），
+/// 高 [height]、横向振幅 0.18 * height；y 从上到下单调递增，x 在
+/// 0 附近来回摆动、首尾 x 近 0。粗短胖“S”的效果靠画笔描 4.5 粗线
+/// （见 document_card.dart 的 _BadgeConfettiPainter）。纯函数，
+/// 方便单测断言。
+List<Offset> confettiWaveCenterline(double height) {
+  const steps = 16;
+  return [
+    for (var i = 0; i <= steps; i++)
+      Offset(
+        0.18 * height * sin(2 * pi * i / steps),
+        -height / 2 + height * i / steps,
+      ),
+  ];
+}
+
+/// 圈形弯钩的中心线（特写照片核对，2026-11-25 v5）：粗笔画的“6”/
+/// 小麻花形——先绕中心扫 300° 的小圈（半径 0.30 * size，从 -90°
+/// 起顺时针），再从圈终点（210°）沿切线方向向外卷一条尾巴：
+/// 每步 0.12 * size、方向每步转 18°、共 5 步，总长 0.60 * size、
+/// 卷约 90°，像“6”顶上卷出去的尾巴。纯函数，方便单测断言
+/// （路径总长远大于首尾直线距离；尾巴偏离切线直线，不是直的）。
+List<Offset> confettiLoopCenterline(double size) {
+  final r = 0.30 * size;
+  final points = <Offset>[];
+  for (var i = 0; i <= 20; i++) {
+    final a = (-90 + 300 * i / 20) * pi / 180;
+    points.add(Offset(r * cos(a), r * sin(a)));
+  }
+  // 圈终点处的切线方向角（顺时针扫过，终点角 -90°+300°=210°，
+  // 切线方向角 300°，即右上方）；尾巴每步转 18° 向外卷。
+  var tailAngle = 300.0 * pi / 180;
+  var p = points.last;
+  for (var i = 0; i < 5; i++) {
+    p = p + Offset(cos(tailAngle), sin(tailAngle)) * (0.12 * size);
+    points.add(p);
+    tailAngle += 18 * pi / 180;
+  }
+  return points;
+}
+
+/// 徽章亮色专属：卡片上的一枚小碎片装饰（照片里撒在徽章上的
+/// 小圆点/小方块/竖波浪条/圈形弯钩）。
+/// x、y 是碎片中心在卡面上的相对位置（0–1），size 是逻辑像素
+/// （圆点直径/方块长边/波浪条高度/弯钩圈直径），angleDegrees
+/// 是旋转角（顺时针为正；波浪条本身就是竖的，角度只做微调）。
+class BadgeConfetti {
+  const BadgeConfetti({
+    required this.color,
+    required this.x,
+    required this.y,
+    required this.size,
+    required this.angleDegrees,
+    required this.shape,
+  });
+
+  final Color color;
+  final double x;
+  final double y;
+  final double size;
+  final double angleDegrees;
+  final BadgeConfettiShape shape;
+}
+
+/// 徽章亮色每种证件的小碎片组合（2026-11-25：按照片里对应徽章上
+/// 的装饰取色——每块徽章 5 枚，四种形状齐全（一种形状出现两次，
+/// 哪种重复按类型轮换）；位置散布全卡：标题下方（y ≈ 0.30）、
+/// 左右边缘、底部上方（y ≈ 0.72–0.74），不压标题行（y < 0.28）
+/// 与底部号码行（y > 0.78）；大小约卡宽的百分之几（圆点直径 11、
+/// 方块边长 15、波浪条高 26、弯钩圈直径 14；卡宽约 380px，
+/// 最大 26px ≈ 7%；2026-11-25 v5：用户看 v4b 说碎片太小，
+/// 按特写照片放大近一倍）。
+/// 碎片色（从照片里真正的小碎片上取准，2026-11-25 复核过取样）：
+/// 亮蓝 #0095E9、亮黄 #F4DF00、橙红 #E64E25、紫 #82259E、
+/// 绿 #338729、青蓝 #379EFB、橙 #FF7131、粉 #FAD3EE、
+/// 浅蓝 #B5DDFF、白 #FFFFFF。
+/// 取样复核（像素实测）：亮蓝是石灰徽章上蓝波浪条的颜色
+/// （#0095EA），亮黄是绿徽章上黄色碎片的颜色（#F0DB2F）——
+/// 这两个都是照片里真实的小碎片色，用户也点名蓝徽章上有黄碎片、
+/// 绿徽章上有黄碎片，所以留在池子里；真正的问题是配错了卡
+/// （亮蓝碎片配到亮蓝卡、黄碎片配到亮黄卡），已按“每枚与自己
+/// 卡面底色对比度 ≥ 1.5”逐枚重配。黄绿 #B5B300 已拿掉：
+/// 它就是石灰徽章的底色（#B7B500），照片里没有黄绿碎片。
+/// 每枚碎片与自己卡面底色的对比度都 ≥ 1.5（最低 1.55，
+/// 身份证绿碎片）。
+List<BadgeConfetti> badgeConfettiForType(String typeId) {
+  // 五枚碎片的排版（各档共用位置，只换颜色与形状轮换）：
+  // (x, y, angle)——散布全卡：右上、左缘、右缘、左下、右下。
+  const layout = [
+    (0.88, 0.30, 0.0),
+    (0.07, 0.44, 18.0),
+    (0.93, 0.56, -8.0),
+    (0.16, 0.72, 0.0),
+    (0.72, 0.74, 12.0),
+  ];
+  // 四种形状按槽位顺序轮换：槽 0–3 各一种，槽 4 与槽 0 同形
+  // （哪种形状出现两次，由类型决定）。
+  const shapes = [
+    BadgeConfettiShape.dot,
+    BadgeConfettiShape.tile,
+    BadgeConfettiShape.wave,
+    BadgeConfettiShape.loop,
+  ];
+  // 大小跟形状走，不跟槽位走：圆点 11、方块 15、波浪条 26、弯钩 14
+  // （2026-11-25 v5 按特写照片放大近一倍；弯钩 14 是圈直径，
+  // 尾巴另向外卷约 0.60 * size）。
+  const sizes = {
+    BadgeConfettiShape.dot: 11.0,
+    BadgeConfettiShape.tile: 15.0,
+    BadgeConfettiShape.wave: 26.0,
+    BadgeConfettiShape.loop: 14.0,
+  };
+  // 七套内置类型的碎片色（顺序与槽位一一对应；只改了 v3 的形状
+  // 与位置，颜色与 v3 的彩带色完全一致）。
+  const typeOrder = [
+    'id_card',
+    'passport',
+    'driver_license',
+    'bank_card',
+    'social_security',
+    'household_register',
+    'insurance',
+  ];
+  const colorSets = {
+    'id_card': [
+      Color(0xFFFFFFFF), // 白（原亮蓝 #0095E9 与亮蓝底对比度仅 1.11，
+      // 右上角几乎看不见；换成图里取样的白，2.92）
+      Color(0xFFF4DF00), // 亮黄
+      Color(0xFFB5DDFF), // 浅蓝（原橙红 #E64E25 与亮蓝底对比度仅 1.31；
+      // 换成图里取样的浅蓝，2.05）
+      Color(0xFF82259E), // 紫
+      Color(0xFF338729), // 绿
+    ],
+    'passport': [
+      Color(0xFFFAD3EE), // 粉
+      Color(0xFFB5DDFF), // 浅蓝
+      Color(0xFF0095E9), // 亮蓝（原黄绿 #B5B300 就是石灰徽章的底色，
+      // 照片里没有黄绿碎片；换成图里取样的亮蓝，1.96）
+      Color(0xFFFF7131), // 橙
+      Color(0xFFFFFFFF), // 白
+    ],
+    'driver_license': [
+      Color(0xFFF4DF00), // 亮黄
+      Color(0xFFB5DDFF), // 浅蓝
+      Color(0xFFFFFFFF), // 白
+      Color(0xFFF4DF00), // 亮黄
+      Color(0xFF0095E9), // 亮蓝
+    ],
+    'bank_card': [
+      Color(0xFFE64E25), // 橙红
+      Color(0xFF338729), // 绿
+      Color(0xFFFF7131), // 橙
+      Color(0xFFFAD3EE), // 粉（原紫 #82259E 与深蓝底对比度仅 1.31；
+      // 换成图里取样的粉，7.53）
+      Color(0xFFF4DF00), // 亮黄
+    ],
+    'social_security': [
+      Color(0xFF0095E9), // 亮蓝
+      Color(0xFFF4DF00), // 亮黄
+      Color(0xFFFAD3EE), // 粉
+      Color(0xFF379EFB), // 青蓝
+      Color(0xFFFFFFFF), // 白
+    ],
+    'household_register': [
+      Color(0xFF82259E), // 紫
+      Color(0xFF338729), // 绿（原浅蓝 #B5DDFF 与亮黄底对比度仅 1.14，
+      // 几乎看不见；换成图里取样的绿，3.62）
+      Color(0xFF82259E), // 紫
+      Color(0xFFE64E25), // 橙红（原浅蓝 #B5DDFF 与亮黄底对比度仅 1.14；
+      // 换成图里取样的橙红，3.06）
+      Color(0xFF0095E9), // 亮蓝
+    ],
+    'insurance': [
+      Color(0xFFFFFFFF), // 白
+      Color(0xFFB5DDFF), // 浅蓝
+      Color(0xFF379EFB), // 青蓝
+      Color(0xFFFFFFFF), // 白
+      Color(0xFFB5DDFF), // 浅蓝
+    ],
+  };
+  // 户口本的真实 typeId 是 'household'（document.dart 与 OCR 解析器），
+  // 碎片色表沿用 v3 的 'household_register' 键：这里归一化，
+  // 'household_register' 保留以防别处在用。
+  final key = typeId == 'household' ? 'household_register' : typeId;
+  final colors = colorSets[key] ??
+      colorSets.values
+          .elementAt(key.hashCode.abs() % colorSets.length);
+  final shapeOffset = typeOrder.contains(key)
+      ? typeOrder.indexOf(key)
+      : key.hashCode.abs() % shapes.length;
+  return [
+    for (var i = 0; i < layout.length; i++)
+      BadgeConfetti(
+        color: colors[i],
+        x: layout[i].$1,
+        y: layout[i].$2,
+        angleDegrees: layout[i].$3,
+        shape: shapes[(i + shapeOffset) % shapes.length],
+        size: sizes[shapes[(i + shapeOffset) % shapes.length]]!,
+      ),
+  ];
+}
+
+/// 徽章亮色主题（2026-11-25 第六版）：按用户发的彩色方形徽章照片
+/// （“THIS IS OC BAGEE”，色值从图里取准）——12 色扁平亮色，
+/// 渐变极克制（接近徽章的实色感，基本是平色）。
+/// 字色按照片里每块徽章上方“THIS IS OC BAGEE”小字的颜色定
+/// （2026-11-25 用户要求）：亮蓝徽章白字、亮红徽章荧光黄绿字、
+/// 绿徽章白字、深蓝徽章亮黄字、青蓝徽章浅粉字、亮黄徽章绿字、
+/// 紫徽章白字、白/浅蓝灰/浅粉徽章黑字、荧光绿徽章浅蓝字、
+/// 浅黄徽章橙红字。图上字色有 6 档直接用不上（对比度 < 4.5）：
+/// 亮蓝的白字（2.77）只能改深字、与原深字相同；亮红的荧光黄绿字
+/// （2.71）提亮到近白的淡黄绿 #FFFA92；青蓝的浅粉字（4.31）
+/// 微提亮到 #FCF7FE；亮黄的绿字（2.93）压深到墨绿 #364400；
+/// 荧光绿的浅蓝字（1.39）压深到深青灰 #08262F；浅黄的橙红字
+/// （2.77）压深到深棕橙 #6C2E08。调整都只动明度、保色相与饱和度，
+/// 取同色相最接近的达标色。对照：绿与亮红压深过（白字 0.85 才
+/// 保住 ≥ 4.5），亮蓝下档提亮 2%（深字底部行才保住 ≥ 4.5）。
+/// 对比度逐档验算 ≥ 4.5（最差 4.51，青蓝副标题）。
+CardGradient _badgeGradientForType(String typeId) {
+  switch (typeId) {
+    case 'id_card':
+      // 身份证：亮蓝（下档提亮 2% 保底部行对比度）。亮蓝徽章上方
+      // 小字是白字，但白字配亮蓝对比度只有 2.77、怎么调都过不了
+      // 4.5（亮底上浅字无解），只能用深字、与原来一致。
+      return const CardGradient(
+        top: Color(0xFF009DFA),
+        mid: Color(0xFF0AA0FB),
+        bottom: Color(0xFF0FA2FB),
+        foreground: Color(0xFF141419),
+      );
+    case 'passport':
+      // 护照：亮红（压深到 0.9 保白字对比度），字色取亮红徽章
+      // 上方小字的荧光黄绿 #B6AD00——直接用对比度只有 2.71，
+      // 保色相提亮到近白的淡黄绿 #FFFA92。
+      return const CardGradient(
+        top: Color(0xFFBD1625),
+        mid: Color(0xFFBD1625),
+        bottom: Color(0xFFBD1625),
+        foreground: Color(0xFFFFFA92),
+      );
+    case 'driver_license':
+      // 驾驶证：绿（压深到 0.85 保白字对比度），字色取绿徽章上方
+      // 小字的白字，直接用即达标。
+      return const CardGradient(
+        top: Color(0xFF00721F),
+        mid: Color(0xFF00721F),
+        bottom: Color(0xFF00721F),
+        foreground: Colors.white,
+      );
+    case 'bank_card':
+      // 银行卡：深蓝，字色取深蓝徽章上方小字的亮黄 #DED40D。
+      return const CardGradient(
+        top: Color(0xFF2D388F),
+        mid: Color(0xFF2D388F),
+        bottom: Color(0xFF2D388F),
+        foreground: Color(0xFFDED40D),
+      );
+    case 'social_security':
+      // 社保卡：青蓝，字色取青蓝徽章上方小字的浅粉 #E8CCF9——
+      // 直接用对比度只有 4.31，保色相微提亮到 #FCF7FE。
+      return const CardGradient(
+        top: Color(0xFF1A6690),
+        mid: Color(0xFF1A6690),
+        bottom: Color(0xFF1A6690),
+        foreground: Color(0xFFFCF7FE),
+      );
+    case 'household':
+      // 户口本：亮黄，字色取亮黄徽章上方小字的绿 #739000——
+      // 直接用对比度只有 2.93，保色相压深到墨绿 #364400。
+      return const CardGradient(
+        top: Color(0xFFFBE920),
+        mid: Color(0xFFFBE920),
+        bottom: Color(0xFFFBE920),
+        foreground: Color(0xFF364400),
+      );
+    case 'insurance':
+      // 保险：紫，字色取紫徽章上方小字的白字，直接用即达标。
+      return const CardGradient(
+        top: Color(0xFF4C4BDA),
+        mid: Color(0xFF4C4BDA),
+        bottom: Color(0xFF4C4BDA),
+        foreground: Colors.white,
+      );
+    default:
+      return gradientForCustomType(typeId, CardColorTheme.badge);
   }
 }
 
@@ -586,70 +949,6 @@ CardGradient _vividGradientForType(String typeId) {
   }
 }
 
-/// 旧版深色 muted 主题（v1.0.21 第一版原值，保留为可选项）。
-CardGradient _darkGradientForType(String typeId) {
-  switch (typeId) {
-    case 'id_card':
-      // 身份证：深海蓝。
-      return const CardGradient(
-        top: Color(0xFF3D5A80),
-        mid: Color(0xFF2F4A6B),
-        bottom: Color(0xFF22344E),
-        foreground: Colors.white,
-      );
-    case 'passport':
-      // 护照：酒红。
-      return const CardGradient(
-        top: Color(0xFF7D3B3B),
-        mid: Color(0xFF6B2F2F),
-        bottom: Color(0xFF542424),
-        foreground: Colors.white,
-      );
-    case 'driver_license':
-      // 驾驶证：墨绿。
-      return const CardGradient(
-        top: Color(0xFF2F6B4A),
-        mid: Color(0xFF27583D),
-        bottom: Color(0xFF1D4230),
-        foreground: Colors.white,
-      );
-    case 'bank_card':
-      // 银行卡：石墨。
-      return const CardGradient(
-        top: Color(0xFF52525B),
-        mid: Color(0xFF3F3F46),
-        bottom: Color(0xFF2A2A30),
-        foreground: Colors.white,
-      );
-    case 'social_security':
-      // 社保卡：青钢蓝。
-      return const CardGradient(
-        top: Color(0xFF2A6E7E),
-        mid: Color(0xFF225D6B),
-        bottom: Color(0xFF1A4854),
-        foreground: Colors.white,
-      );
-    case 'household':
-      // 户口本：古铜（上档微调，见文件头注释）。
-      return const CardGradient(
-        top: Color(0xFF7E5A33),
-        mid: Color(0xFF6B4A2A),
-        bottom: Color(0xFF523A20),
-        foreground: Colors.white,
-      );
-    case 'insurance':
-      // 保险：烟紫。
-      return const CardGradient(
-        top: Color(0xFF6E4E70),
-        mid: Color(0xFF5A3E5D),
-        bottom: Color(0xFF463047),
-        foreground: Colors.white,
-      );
-    default:
-      return gradientForCustomType(typeId, CardColorTheme.dark);
-  }
-}
-
 /// 浅色主题的内置类型配色（2026-11-25 改亮版原值，全浅底深字）。
 CardGradient _lightGradientForType(String typeId) {
   switch (typeId) {
@@ -714,21 +1013,15 @@ CardGradient _lightGradientForType(String typeId) {
   }
 }
 
-/// 自定义类型的配色池：每套主题 12 色。
+/// 自定义类型的配色池：每套主题 12 色，实验室配色 8 色
+/// （参考图就是 8 款，按 8 款循环）。
 /// moonwhite 池：近白微色底＋深字＋饱和亮色点缀（accent），
 /// 与 vivid 池同色相、同顺序；colorblock 池：近白微色底＋深字＋
 /// 左侧饱和大色块（accent），与 moonwhite 池同色相、同顺序，
-/// 底色微调过（两套浅底主题的自定义卡不撞色）；metal 池：
-/// 饱和中深底色＋白字＋拉丝光泽，与 vivid 池同色相、同顺序，
-/// 绿/青/金系顶档压深过（0.85 副标题对比度 ≥ 4.62）；
-/// candy 池：浅底糖果渐变＋深字，与 vivid 池同色相、同顺序，
-/// 下档提亮过（底部行在通用 0.067 暗角下也 ≥ 4.6）；
+/// 底色微调过（两套浅底主题的自定义卡不撞色）；
 /// wallet 池是真实卡面版：与 vivid 池一一对应色相、同顺序，
 /// 但每档都是接近实色的深色调（同色相、更克制、明度跨度 ≤ 0.08）；
-/// vivid 池是新版深色高饱和版，与旧深色池一一对应色相、同顺序
-/// （暗玫红→鲜玫红……深锈红→鲜锈红）；深色池是 v1.0.21 原版的
-/// 8 色 muted 深色（原值未留档，按同亮度带重建）＋新增 4 色
-/// （深梅紫、深橄榄、深青、深锈红）；浅色池是改亮版的 8 色＋
+/// vivid 池是新版深色高饱和版；浅色池是改亮版的 8 色＋
 /// 新增 4 色（浅蜜桃、浅丁香、浅天蓝、浅柠檬）。
 /// 取色按类型 id 的哈希稳定取模：同一类型颜色固定不变，加删类型
 /// 也不会让已有类型的颜色变掉；池子 12 色，颜色很少重复。
@@ -916,160 +1209,275 @@ List<CardGradient> customColorPalettes(CardColorTheme theme) {
       ), // 锈红
     ];
   }
-  if (theme == CardColorTheme.metal) {
-    // 金属光泽自定义池：饱和中深底色＋白字＋拉丝光泽，与 vivid 池
-    // 同色相、同顺序；绿/青/金系顶档压深过（0.85 副标题 ≥ 4.62）。
+  if (theme == CardColorTheme.colorlab) {
+    // 实验室配色自定义池：参考图的 8 款，按 8 款循环（上部浅灰、
+    // 下部大色块、中间细色带；下部文字颜色按色块对比度定）；
+    // 蓝、红两款下档压深到 0.75（白字 0.85 才保住 ≥ 4.5）。
     return const [
       CardGradient(
-        top: Color(0xFF9F1239),
-        mid: Color(0xFF88102F),
-        bottom: Color(0xFF6E0D26),
-        foreground: Colors.white,
-      ), // 玫红
+        top: Color(0xFFF2F2F2),
+        mid: Color(0xFFF2F2F2),
+        bottom: Color(0xFFA785FE),
+        foreground: Color(0xFF141419),
+        accent: Color(0xFFA785FE),
+        stripe: Color(0xFFFAD3EE),
+        bottomForeground: Color(0xFF141419),
+      ), // 01 紫
       CardGradient(
-        top: Color(0xFF166534),
-        mid: Color(0xFF12542B),
-        bottom: Color(0xFF0E4222),
-        foreground: Colors.white,
-      ), // 草绿
+        top: Color(0xFFF2F2F2),
+        mid: Color(0xFFF2F2F2),
+        bottom: Color(0xFFFF7BB5),
+        foreground: Color(0xFF141419),
+        accent: Color(0xFFFF7BB5),
+        stripe: Color(0xFF179350),
+        bottomForeground: Color(0xFF141419),
+      ), // 02 粉
       CardGradient(
-        top: Color(0xFF1E40AF),
-        mid: Color(0xFF1A3696),
-        bottom: Color(0xFF142C7A),
-        foreground: Colors.white,
-      ), // 石板蓝
+        top: Color(0xFFF2F2F2),
+        mid: Color(0xFFF2F2F2),
+        bottom: Color(0xFFDDF977),
+        foreground: Color(0xFF141419),
+        accent: Color(0xFFDDF977),
+        stripe: Color(0xFF02C062),
+        bottomForeground: Color(0xFF141419),
+      ), // 03 荧光黄绿
       CardGradient(
-        top: Color(0xFF9A3412),
-        mid: Color(0xFF7F2D10),
-        bottom: Color(0xFF65230D),
-        foreground: Colors.white,
-      ), // 陶土
+        top: Color(0xFFF2F2F2),
+        mid: Color(0xFFF2F2F2),
+        bottom: Color(0xFF405EB6),
+        foreground: Color(0xFF141419),
+        accent: Color(0xFF557EF2),
+        stripe: Color(0xFFFE5417),
+        bottomForeground: Colors.white,
+      ), // 04 亮蓝（下档压深）
       CardGradient(
-        top: Color(0xFF0E716A),
-        mid: Color(0xFF0C5F59),
-        bottom: Color(0xFF094A45),
-        foreground: Colors.white,
-      ), // 水绿（顶档压深过）
+        top: Color(0xFFF2F2F2),
+        mid: Color(0xFFF2F2F2),
+        bottom: Color(0xFF45B4FC),
+        foreground: Color(0xFF141419),
+        accent: Color(0xFF45B4FC),
+        stripe: Color(0xFFE0F978),
+        bottomForeground: Color(0xFF141419),
+      ), // 05 天蓝
       CardGradient(
-        top: Color(0xFF92400E),
-        mid: Color(0xFF7C360C),
-        bottom: Color(0xFF622A09),
-        foreground: Colors.white,
-      ), // 暖棕
+        top: Color(0xFFF2F2F2),
+        mid: Color(0xFFF2F2F2),
+        bottom: Color(0xFFFEE717),
+        foreground: Color(0xFF141419),
+        accent: Color(0xFFFEE717),
+        stripe: Color(0xFFFFBB01),
+        bottomForeground: Color(0xFF141419),
+      ), // 06 黄
       CardGradient(
-        top: Color(0xFF2F27B8),
-        mid: Color(0xFF2E2889),
-        bottom: Color(0xFF241F6E),
-        foreground: Colors.white,
-      ), // 靛蓝（饱和度提到 0.65）
+        top: Color(0xFFF2F2F2),
+        mid: Color(0xFFF2F2F2),
+        bottom: Color(0xFFFF7131),
+        foreground: Color(0xFF141419),
+        accent: Color(0xFFFF7131),
+        stripe: Color(0xFFFFE71E),
+        bottomForeground: Color(0xFF141419),
+      ), // 07 橙
       CardGradient(
-        top: Color(0xFF915806),
-        mid: Color(0xFF854D05),
-        bottom: Color(0xFF683D04),
-        foreground: Colors.white,
-      ), // 金（顶档压深过）
-      CardGradient(
-        top: Color(0xFF86198F),
-        mid: Color(0xFF6E1476),
-        bottom: Color(0xFF57105D),
-        foreground: Colors.white,
-      ), // 梅紫
-      CardGradient(
-        top: Color(0xFF47720E),
-        mid: Color(0xFF3F660C),
-        bottom: Color(0xFF31500A),
-        foreground: Colors.white,
-      ), // 橄榄（顶档压深过）
-      CardGradient(
-        top: Color(0xFF155E75),
-        mid: Color(0xFF114C5F),
-        bottom: Color(0xFF0D3B4B),
-        foreground: Colors.white,
-      ), // 青
-      CardGradient(
-        top: Color(0xFF991B1B),
-        mid: Color(0xFF7F1515),
-        bottom: Color(0xFF651111),
-        foreground: Colors.white,
-      ), // 锈红
+        top: Color(0xFFF2F2F2),
+        mid: Color(0xFFF2F2F2),
+        bottom: Color(0xFFB92C21),
+        foreground: Color(0xFF141419),
+        accent: Color(0xFFF73A2C),
+        stripe: Color(0xFFB5DDFF),
+        bottomForeground: Colors.white,
+      ), // 08 红（下档压深）
     ];
   }
-  if (theme == CardColorTheme.candy) {
-    // 糖果亮渐变自定义池：浅底糖果渐变＋深字，与 vivid 池同色相、
-    // 同顺序；下档提亮过（底部行在通用 0.067 暗角下也 ≥ 4.6）。
+  if (theme == CardColorTheme.solid) {
+    // 纯色自定义池：实验室配色 8 款的大色块色做整张纯色
+    // （蓝、红两款用压深后的下档色，其余用取样色；字色与
+    // 实验室配色下部字色一致）。
     return const [
       CardGradient(
-        top: Color(0xFFFBCFE8),
-        mid: Color(0xFFF9A8D4),
-        bottom: Color(0xFFF57DBC),
-        foreground: Color(0xFF3B0F24),
-      ), // 玫红（下档提亮过）
+        top: Color(0xFFA785FE),
+        mid: Color(0xFFA785FE),
+        bottom: Color(0xFFA785FE),
+        foreground: Color(0xFF141419),
+      ), // 01 紫
       CardGradient(
-        top: Color(0xFFBBF7D0),
-        mid: Color(0xFF86EFAC),
-        bottom: Color(0xFF4ADE80),
-        foreground: Color(0xFF0B2E16),
-      ), // 草绿
+        top: Color(0xFFFF7BB5),
+        mid: Color(0xFFFF7BB5),
+        bottom: Color(0xFFFF7BB5),
+        foreground: Color(0xFF141419),
+      ), // 02 粉
       CardGradient(
-        top: Color(0xFFBFDBFE),
-        mid: Color(0xFF93C5FD),
-        bottom: Color(0xFF73B0FB),
-        foreground: Color(0xFF0F2540),
-      ), // 石板蓝（下档提亮过）
+        top: Color(0xFFDDF977),
+        mid: Color(0xFFDDF977),
+        bottom: Color(0xFFDDF977),
+        foreground: Color(0xFF141419),
+      ), // 03 荧光黄绿
       CardGradient(
-        top: Color(0xFFFED7AA),
-        mid: Color(0xFFFDBA74),
-        bottom: Color(0xFFFB923C),
-        foreground: Color(0xFF331A06),
-      ), // 陶土
+        top: Color(0xFF405EB6),
+        mid: Color(0xFF405EB6),
+        bottom: Color(0xFF405EB6),
+        foreground: Colors.white,
+      ), // 04 亮蓝（压深后的下档色）
       CardGradient(
-        top: Color(0xFF99F6E4),
-        mid: Color(0xFF5EEAD4),
-        bottom: Color(0xFF2DD4BF),
-        foreground: Color(0xFF0A2B26),
-      ), // 水绿
+        top: Color(0xFF45B4FC),
+        mid: Color(0xFF45B4FC),
+        bottom: Color(0xFF45B4FC),
+        foreground: Color(0xFF141419),
+      ), // 05 天蓝
       CardGradient(
-        top: Color(0xFFFDE68A),
-        mid: Color(0xFFFCD34D),
-        bottom: Color(0xFFFBBF24),
-        foreground: Color(0xFF2E2005),
-      ), // 暖棕
+        top: Color(0xFFFEE717),
+        mid: Color(0xFFFEE717),
+        bottom: Color(0xFFFEE717),
+        foreground: Color(0xFF141419),
+      ), // 06 黄
       CardGradient(
-        top: Color(0xFFC7D2FE),
-        mid: Color(0xFFA5B4FC),
-        bottom: Color(0xFF8E98F9),
-        foreground: Color(0xFF141738),
-      ), // 靛蓝（下档提亮过）
+        top: Color(0xFFFF7131),
+        mid: Color(0xFFFF7131),
+        bottom: Color(0xFFFF7131),
+        foreground: Color(0xFF141419),
+      ), // 07 橙
       CardGradient(
-        top: Color(0xFFFEF08A),
-        mid: Color(0xFFFDE047),
-        bottom: Color(0xFFFACC15),
-        foreground: Color(0xFF2B2103),
-      ), // 金
+        top: Color(0xFFB92C21),
+        mid: Color(0xFFB92C21),
+        bottom: Color(0xFFB92C21),
+        foreground: Colors.white,
+      ), // 08 红（压深后的下档色）
+    ];
+  }
+  if (theme == CardColorTheme.badge) {
+    // 徽章亮色自定义池：照片里的 12 色扁平亮色（色值从图里取准）；
+    // 字色按照片里对应徽章上方小字的颜色定（亮黄取绿压深到墨绿、
+    // 青蓝取浅粉微提亮、荧光绿取浅蓝压深到深青灰、深蓝取亮黄、
+    // 亮红取荧光黄绿提亮到淡黄绿、浅黄取橙红压深到深棕橙；
+    // 亮蓝的白字用不上、留深字）。绿与亮红压深过
+    // （白字 0.85 才保住 ≥ 4.5），亮蓝下档提亮 2%。
+    return const [
       CardGradient(
-        top: Color(0xFFE9D5FF),
-        mid: Color(0xFFD8B4FE),
-        bottom: Color(0xFFCE93FD),
-        foreground: Color(0xFF2A1038),
-      ), // 梅紫（下档提亮过）
+        top: Color(0xFFEFF0FA),
+        mid: Color(0xFFEFF0FA),
+        bottom: Color(0xFFEFF0FA),
+        foreground: Color(0xFF141419),
+      ), // 白
       CardGradient(
-        top: Color(0xFFD9F99D),
-        mid: Color(0xFFBEF264),
-        bottom: Color(0xFFA3E635),
-        foreground: Color(0xFF1F2A05),
-      ), // 橄榄
+        top: Color(0xFF009DFA),
+        mid: Color(0xFF0AA0FB),
+        bottom: Color(0xFF0FA2FB),
+        foreground: Color(0xFF141419),
+      ), // 亮蓝（下档提亮 2%）
       CardGradient(
-        top: Color(0xFFA5F3FC),
-        mid: Color(0xFF67E8F9),
-        bottom: Color(0xFF22D3EE),
-        foreground: Color(0xFF082A30),
-      ), // 青
+        top: Color(0xFFFBE920),
+        mid: Color(0xFFFBE920),
+        bottom: Color(0xFFFBE920),
+        foreground: Color(0xFF364400),
+      ), // 亮黄（字色取亮黄徽章小字的绿，压深到墨绿）
       CardGradient(
-        top: Color(0xFFFECACA),
-        mid: Color(0xFFFCA5A5),
-        bottom: Color(0xFFF97F7F),
-        foreground: Color(0xFF3A0E0E),
-      ), // 锈红（下档提亮过）
+        top: Color(0xFFC5D6E4),
+        mid: Color(0xFFC5D6E4),
+        bottom: Color(0xFFC5D6E4),
+        foreground: Color(0xFF141419),
+      ), // 浅蓝灰
+      CardGradient(
+        top: Color(0xFF00721F),
+        mid: Color(0xFF00721F),
+        bottom: Color(0xFF00721F),
+        foreground: Colors.white,
+      ), // 绿（压深到 0.85）
+      CardGradient(
+        top: Color(0xFF1A6690),
+        mid: Color(0xFF1A6690),
+        bottom: Color(0xFF1A6690),
+        foreground: Color(0xFFFCF7FE),
+      ), // 青蓝（字色取青蓝徽章小字的浅粉，微提亮）
+      CardGradient(
+        top: Color(0xFFB5B300),
+        mid: Color(0xFFB5B300),
+        bottom: Color(0xFFB5B300),
+        foreground: Color(0xFF08262F),
+      ), // 荧光绿（字色取荧光绿徽章小字的浅蓝，压深到深青灰）
+      CardGradient(
+        top: Color(0xFFE7C6F1),
+        mid: Color(0xFFE7C6F1),
+        bottom: Color(0xFFE7C6F1),
+        foreground: Color(0xFF141419),
+      ), // 浅粉
+      CardGradient(
+        top: Color(0xFF4C4BDA),
+        mid: Color(0xFF4C4BDA),
+        bottom: Color(0xFF4C4BDA),
+        foreground: Colors.white,
+      ), // 紫
+      CardGradient(
+        top: Color(0xFF2D388F),
+        mid: Color(0xFF2D388F),
+        bottom: Color(0xFF2D388F),
+        foreground: Color(0xFFDED40D),
+      ), // 深蓝（字色取深蓝徽章小字的亮黄）
+      CardGradient(
+        top: Color(0xFFBD1625),
+        mid: Color(0xFFBD1625),
+        bottom: Color(0xFFBD1625),
+        foreground: Color(0xFFFFFA92),
+      ), // 亮红（压深到 0.9；字色取亮红徽章小字的荧光黄绿，提亮到淡黄绿）
+      CardGradient(
+        top: Color(0xFFE9E47A),
+        mid: Color(0xFFE9E47A),
+        bottom: Color(0xFFE9E47A),
+        foreground: Color(0xFF6C2E08),
+      ), // 浅黄（字色取浅黄徽章小字的橙红，压深到深棕橙）
+      // 彩带色（照片里各徽章上的彩带装饰色，也进自定义池）：
+      CardGradient(
+        top: Color(0xFF0095E9),
+        mid: Color(0xFF0A9BEB),
+        bottom: Color(0xFF0FA2FB),
+        foreground: Color(0xFF141419),
+      ), // 彩带亮蓝（下档提亮 2%，深字底部行才保住 ≥ 4.5）
+      CardGradient(
+        top: Color(0xFFF4DF00),
+        mid: Color(0xFFF4DF00),
+        bottom: Color(0xFFF4DF00),
+        foreground: Color(0xFF141419),
+      ), // 彩带亮黄
+      CardGradient(
+        top: Color(0xFFAD3A1D),
+        mid: Color(0xFFAD3A1D),
+        bottom: Color(0xFFAD3A1D),
+        foreground: Colors.white,
+      ), // 彩带橙红（取样 #E64E25 压深到 0.75，白字才保住 ≥ 4.5）
+      CardGradient(
+        top: Color(0xFF82259E),
+        mid: Color(0xFF82259E),
+        bottom: Color(0xFF82259E),
+        foreground: Colors.white,
+      ), // 彩带紫
+      CardGradient(
+        top: Color(0xFF276B20),
+        mid: Color(0xFF276B20),
+        bottom: Color(0xFF276B20),
+        foreground: Colors.white,
+      ), // 彩带绿（取样 #338729 压深，白字才保住 ≥ 4.5）
+      CardGradient(
+        top: Color(0xFF379EFB),
+        mid: Color(0xFF379EFB),
+        bottom: Color(0xFF379EFB),
+        foreground: Color(0xFF141419),
+      ), // 彩带青蓝
+      CardGradient(
+        top: Color(0xFFFF7131),
+        mid: Color(0xFFFF7131),
+        bottom: Color(0xFFFF7131),
+        foreground: Color(0xFF141419),
+      ), // 彩带橙
+      CardGradient(
+        top: Color(0xFFFAD3EE),
+        mid: Color(0xFFFAD3EE),
+        bottom: Color(0xFFFAD3EE),
+        foreground: Color(0xFF141419),
+      ), // 彩带粉
+      CardGradient(
+        top: Color(0xFFB5DDFF),
+        mid: Color(0xFFB5DDFF),
+        bottom: Color(0xFFB5DDFF),
+        foreground: Color(0xFF141419),
+      ), // 彩带浅蓝
     ];
   }
   if (theme == CardColorTheme.wallet) {
@@ -1303,86 +1711,13 @@ List<CardGradient> customColorPalettes(CardColorTheme theme) {
       ), // 浅柠檬（新增）
     ];
   }
-  return const [
-    CardGradient(
-      top: Color(0xFF6B2D3D),
-      mid: Color(0xFF5A2533),
-      bottom: Color(0xFF47202B),
-      foreground: Colors.white,
-    ), // 暗玫红
-    CardGradient(
-      top: Color(0xFF3F5A44),
-      mid: Color(0xFF33493A),
-      bottom: Color(0xFF28382E),
-      foreground: Colors.white,
-    ), // 暗鼠尾草绿
-    CardGradient(
-      top: Color(0xFF33455E),
-      mid: Color(0xFF2A3850),
-      bottom: Color(0xFF212C40),
-      foreground: Colors.white,
-    ), // 暗石板蓝
-    CardGradient(
-      top: Color(0xFF7A4A33),
-      mid: Color(0xFF653D2B),
-      bottom: Color(0xFF4F3023),
-      foreground: Colors.white,
-    ), // 暗陶土
-    CardGradient(
-      top: Color(0xFF24565A),
-      mid: Color(0xFF1E484D),
-      bottom: Color(0xFF17393D),
-      foreground: Colors.white,
-    ), // 暗水绿
-    CardGradient(
-      top: Color(0xFF55504A),
-      mid: Color(0xFF46423D),
-      bottom: Color(0xFF38342F),
-      foreground: Colors.white,
-    ), // 暗暖灰
-    CardGradient(
-      top: Color(0xFF3D3F6E),
-      mid: Color(0xFF32345C),
-      bottom: Color(0xFF282A49),
-      foreground: Colors.white,
-    ), // 暗靛蓝
-    CardGradient(
-      top: Color(0xFF755E24),
-      mid: Color(0xFF634E1E),
-      bottom: Color(0xFF4E3D18),
-      foreground: Colors.white,
-    ), // 暗金（上档微调，见文件头注释）
-    CardGradient(
-      top: Color(0xFF5E2F52),
-      mid: Color(0xFF4D2744),
-      bottom: Color(0xFF3C1F36),
-      foreground: Colors.white,
-    ), // 深梅紫（新增）
-    CardGradient(
-      top: Color(0xFF56562A),
-      mid: Color(0xFF474723),
-      bottom: Color(0xFF37371C),
-      foreground: Colors.white,
-    ), // 深橄榄（新增）
-    CardGradient(
-      top: Color(0xFF1F5A66),
-      mid: Color(0xFF1A4A55),
-      bottom: Color(0xFF143A44),
-      foreground: Colors.white,
-    ), // 深青（新增）
-    CardGradient(
-      top: Color(0xFF7C3A22),
-      mid: Color(0xFF66301D),
-      bottom: Color(0xFF4F2617),
-      foreground: Colors.white,
-    ), // 深锈红（新增）
-  ];
+  throw ArgumentError('未知的卡片颜色主题：$theme');
 }
 
 /// 自定义类型：按 id 哈希稳定地从该主题的配色池里选一个。
 CardGradient gradientForCustomType(
   String typeId, [
-  CardColorTheme theme = CardColorTheme.candy,
+  CardColorTheme theme = CardColorTheme.colorlab,
 ]) {
   final palette = customColorPalettes(theme);
   var hash = 7;

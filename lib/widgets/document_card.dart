@@ -1,4 +1,4 @@
-import 'dart:math' show Random;
+import 'dart:math' show Random, pi;
 import 'dart:ui' show PointMode;
 
 import 'package:flutter/material.dart';
@@ -110,7 +110,7 @@ class WalletCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    // 卡片颜色跟随当前主题（2026-11-25：设置里可切换三套主题）：
+    // 卡片颜色跟随当前主题（2026-11-25：设置里可切换八套主题）：
     // 监听 CardColorThemeService 的 notifier，设置页一点即换色，
     // 不用重启；首页卡堆、详情页用的都是同一个 WalletCard，
     // 两处一起换。
@@ -127,46 +127,52 @@ class WalletCard extends StatelessWidget {
     final onCard = gradient.foreground;
     // 点缀色（月光白与白底大色块有）：月光白是右上角图标与顶部细色带，
     // 白底大色块是左侧大色块与右上角图标；其他元素仍用前景色。
+    // 实验室配色也用点缀色：大色块的颜色（右上角图标用它）。
     final accent = gradient.accent;
+    // 实验室配色专属：下部大色块上的文字颜色（白字或深字，按色块
+    // 对比度定）；其他主题为 null，下部直接用前景色。
+    final bottomOnCard = gradient.bottomForeground ?? onCard;
     final subtitle = cardSubtitleFor(doc);
     // 分层材质的强度按主题走（2026-11-25 第二版）：
-    // vivid（新版深色）与 metal（金属光泽）质感更浓——光源更亮、
-    // 斜光更明显、暗角更收、高光更清晰；metal 另加一层拉丝细线
-    // （_BrushedMetalPainter，横向细线，像金属银行卡的拉丝面）。
-    // 旧深色 muted 与浅色保留旧参数（它们是“存起来”的版本，质感不动）。
+    // vivid（新版深色）质感更浓——光源更亮、斜光更明显、暗角更收、
+    // 高光更清晰。浅色保留旧参数（它是“存起来”的版本，质感不动）。
     // wallet（真实卡面，2026-11-25 第三版）走另一套做法：
     // 顶部微光＋细腻颗粒＋底部内阴影＋顶部 1px 高光边，
     // 像光落在实体卡面上，不要“设计感渐变卡片”的味道。
-    // moonwhite（月光白）、colorblock（白底大色块）、candy（糖果亮渐变）
-    // 质感最轻：光源与斜光都很淡、暗角只 0.04，近白/浅底经不起强光；
+    // moonwhite（月光白）、colorblock（白底大色块）质感最轻：
+    // 光源与斜光都很淡、暗角只 0.04，近白/浅底经不起强光；
     // 月光白顶部高光边不要（白底上看不见），改由点缀色细带来收边；
-    // 白底大色块也不要高光边（左侧色块收边），内容左移让出色块；
-    // 糖果亮渐变保留 1px 高光边。
-    final richTexture = theme == CardColorTheme.vivid ||
-        theme == CardColorTheme.metal;
+    // 白底大色块也不要高光边（左侧色块收边），内容左移让出色块。
+    // colorlab（实验室配色）与 badge（徽章亮色）也走轻质感：
+    // 实验室配色上部是浅灰、下部是大色块，暗角只 0.04（下部 0.85
+    // 白字/深字配下档要保住 ≥ 4.5）；徽章亮色是扁平实色，
+    // 暗角 0.04、顶部保留 1px 高光边。
+    final richTexture = theme == CardColorTheme.vivid;
     final walletTexture = theme == CardColorTheme.wallet;
     final moonwhiteTexture = theme == CardColorTheme.moonwhite;
     final colorblockTexture = theme == CardColorTheme.colorblock;
-    final metalTexture = theme == CardColorTheme.metal;
-    final candyTexture = theme == CardColorTheme.candy;
-    // 浅底三套（月光白、白底大色块、糖果亮渐变）共用轻质感参数。
-    final lightTexture =
-        moonwhiteTexture || colorblockTexture || candyTexture;
+    final colorlabTexture = theme == CardColorTheme.colorlab;
+    final badgeTexture = theme == CardColorTheme.badge;
+    // 浅底四套（月光白、白底大色块、实验室配色、徽章亮色）
+    // 共用轻质感参数。
+    final lightTexture = moonwhiteTexture ||
+        colorblockTexture ||
+        colorlabTexture ||
+        badgeTexture;
     final card = Container(
       height: 200,
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(kWalletCardRadius),
-        gradient: gradient.gradient,
+        // 实验室配色：背景不是对角渐变，是上部浅灰的纯色底，
+        // 下部大色块与细色带由下面两层 Positioned 画（见 ⑨⑩），
+        // 所以这里只给纯色，不挂渐变。
+        color: colorlabTexture ? gradient.top : null,
+        gradient: colorlabTexture ? null : gradient.gradient,
         // 细边：前景色低透明度描边，比白边更贴合底色（浅底不刺眼）；
-        // 月光白与白底大色块再淡一档（0.12），近白卡面只要一道很轻的边；
-        // 糖果亮渐变 0.18，浅底够看又不抢。
+        // 月光白与白底大色块再淡一档（0.12），近白卡面只要一道很轻的边。
         border: Border.all(
           color: onCard.withValues(
-              alpha: moonwhiteTexture || colorblockTexture
-                  ? 0.12
-                  : candyTexture
-                      ? 0.18
-                      : 0.28),
+              alpha: moonwhiteTexture || colorblockTexture ? 0.12 : 0.28),
         ),
       ),
       // 圆角裁剪（第 9 条 v1.0.21）：光影层与右下角大图标都收进圆角内，
@@ -175,13 +181,44 @@ class WalletCard extends StatelessWidget {
         borderRadius: BorderRadius.circular(kWalletCardRadius),
         child: Stack(
           children: [
+            // ⑨ 实验室配色专属：下部大色块（高 78px，约占卡面 39%），
+            // 从取准的大色块色（accent）渐变到下档（bottom；蓝、红两款
+            // 下档压深到 0.75，白字 0.85 才保住 ≥ 4.5）。
+            // 画在质感层下面，质感层统一盖在上面。
+            if (colorlabTexture && accent != null)
+              Positioned(
+                left: 0,
+                right: 0,
+                bottom: 0,
+                height: 78,
+                child: Container(
+                  height: 78,
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      colors: [accent, gradient.bottom],
+                    ),
+                  ),
+                ),
+              ),
+            // ⑩ 实验室配色专属：上部浅灰与下部大色块之间一条 6px 细色带
+            // （stripe），按参考图的结构画在色块顶沿。
+            if (colorlabTexture && gradient.stripe != null)
+              Positioned(
+                left: 0,
+                right: 0,
+                bottom: 78,
+                height: 6,
+                child: Container(height: 6, color: gradient.stripe),
+              ),
             // 分层材质（第 8 条 v1.0.21，全套统一做法；都是纯渐变容器，
             // 不用 BackdropFilter/Opacity，卡片光栅已缓存、代价低）：
             // ① 左上柔和光源（径向高光，像光从左上方照在卡面上）；
-            // vivid 与金属版更亮、覆盖更广，光源更有存在感。
+            // vivid 版更亮、覆盖更广，光源更有存在感。
             // 真实卡面版：改成顶部微光（竖向、像光从上方落在实体卡上），
             // 不做左上径向光源。
-            // 浅底三套：光源很淡（0.10），近白/浅底经不起强光。
+            // 浅底五套：光源很淡（0.10），近白/浅底经不起强光。
             Positioned.fill(
               child: Container(
                 decoration: BoxDecoration(
@@ -215,9 +252,9 @@ class WalletCard extends StatelessWidget {
               ),
             ),
             // ② 斜向微光（液态玻璃高光，左上到右下逐渐消失）；
-            // vivid 与金属版更明显，但峰值 0.30 不过曝。
+            // vivid 版更明显，但峰值 0.30 不过曝。
             // 真实卡面版：不要斜向微光（实体卡没有这道光）。
-            // 浅底三套：只留 0.08 的淡光，浅底上太亮会发灰。
+            // 浅底五套：只留 0.08 的淡光，浅底上太亮会发灰。
             Positioned.fill(
               child: Container(
                 decoration: BoxDecoration(
@@ -243,10 +280,10 @@ class WalletCard extends StatelessWidget {
               ),
             ),
             // ③ 底部暗角（下方压暗一档，卡面有前后纵深）；
-            // vivid 与金属版收一点（0.10→0.06、从 0.62 起），不抢底色。
+            // vivid 版收一点（0.10→0.06、从 0.62 起），不抢底色。
             // 真实卡面版：底部内阴影（只压最下面一小段、0.14），
             // 像实体卡底沿的阴影。
-            // 浅底三套：只压 0.04——亮底配深字，暗角太深
+            // 浅底五套：只压 0.04——亮底配深字，暗角太深
             // 会吃掉底部一行（号码与有效期）的对比度。
             Positioned.fill(
               child: Container(
@@ -277,11 +314,12 @@ class WalletCard extends StatelessWidget {
               ),
             ),
             // ④ 顶部 1px 高光边（光线掠过卡片顶沿，材质感的点睛）；
-            // vivid 与金属版更清晰：更亮（0.55）、更粗（1.5px）。
+            // vivid 版更清晰：更亮（0.55）、更粗（1.5px）。
             // 真实卡面版：1px、0.5（实体卡顶沿的一道亮边）。
             // 月光白与白底大色块：不要高光边（白底上看不见；
-            // 色块主题由左侧色块收边）；糖果亮渐变保留。
-            if (!moonwhiteTexture && !colorblockTexture)
+            // 色块主题由左侧色块收边）；实验室配色也不要高光边
+            // （上部是浅灰，参考图里没有这道边）；徽章亮色保留。
+            if (!moonwhiteTexture && !colorblockTexture && !colorlabTexture)
               Positioned(
                 top: 0,
                 left: 16,
@@ -311,12 +349,6 @@ class WalletCard extends StatelessWidget {
               Positioned.fill(
                 child: CustomPaint(painter: _GrainPainter()),
               ),
-            // ⑥ 拉丝金属（只金属光泽有）：横向细线，像金属银行卡的
-            // 拉丝面；透明度很低，只做质感，不影响文字清晰度。
-            if (metalTexture)
-              Positioned.fill(
-                child: CustomPaint(painter: _BrushedMetalPainter()),
-              ),
             // ⑦ 月光白专属：顶部一条 5px 细色带（点缀色），卡面是近白的，
             // 颜色只留在这里与右上角图标上；ClipRRect 已把顶部两角
             // 收进卡片圆角，不用再单独处理。
@@ -337,14 +369,31 @@ class WalletCard extends StatelessWidget {
                 left: 0,
                 child: Container(width: 84, color: accent),
               ),
-            // 右下角淡淡的大图标装饰，保持克制。
+            // ⑪ 徽章亮色专属：四种形状的小碎片（小实心圆点、方正小
+            // 方块、竖向短波浪条、细小圈形弯钩，见 card_colors.dart
+            // 的 BadgeConfettiShape——照片里方形徽章上的装饰就是这
+            // 些撒在整块徽章上的小碎片），散布全卡，不压文字；画在
+            // 质感层之上、文字之下，颜色见 card_colors.dart 的
+            // badgeConfettiForType。
+            if (badgeTexture)
+              Positioned.fill(
+                child: CustomPaint(
+                  key: const ValueKey('badge-confetti'),
+                  painter: _BadgeConfettiPainter(
+                    badgeConfettiForType(doc.typeId),
+                    gradient.top,
+                  ),
+                ),
+              ),
+            // 右下角淡淡的大图标装饰，保持克制；落在下部大色块上时
+            // （实验室配色）用下部文字色，只做装饰，不参与对比度。
             Positioned(
               right: -12,
               bottom: -18,
               child: Icon(
                 iconForType(typeIcon),
                 size: 120,
-                color: onCard.withValues(alpha: 0.07),
+                color: bottomOnCard.withValues(alpha: 0.07),
               ),
             ),
           Padding(
@@ -406,8 +455,9 @@ class WalletCard extends StatelessWidget {
                       children: [
                         Icon(
                           iconForType(typeIcon),
-                          // 月光白与白底大色块：图标用点缀色（卡面近白，
-                          // 颜色只留在这里与色带/色块上）；
+                          // 月光白、白底大色块与实验室配色：图标用点缀色
+                          // （卡面近白或上部浅灰，颜色只留在这里与
+                          // 色带/色块/大色块上）；
                           // 其他主题用前景色。
                           color: accent ?? onCard.withValues(alpha: 0.9),
                           size: 20,
@@ -444,6 +494,9 @@ class WalletCard extends StatelessWidget {
                   ],
                 ),
                 const Spacer(),
+                // 底部一行（号码与有效期）：落在下部大色块上时
+                // （实验室配色）用下部文字色（白字或深字，按色块
+                // 对比度定）；其他主题与前景色一致。
                 Row(
                   crossAxisAlignment: CrossAxisAlignment.end,
                   children: [
@@ -453,7 +506,7 @@ class WalletCard extends StatelessWidget {
                             ? (doc.number.isEmpty ? '未填写号码' : doc.number)
                             : maskNumber(doc.number),
                         style: TextStyle(
-                          color: onCard.withValues(alpha: 0.85),
+                          color: bottomOnCard.withValues(alpha: 0.85),
                           fontSize: 15,
                           letterSpacing: 1.2,
                         ),
@@ -465,7 +518,7 @@ class WalletCard extends StatelessWidget {
                       Text(
                         '有效期至 ${formatDate(doc.expiryDate)}',
                         style: TextStyle(
-                          color: onCard.withValues(alpha: 0.85),
+                          color: bottomOnCard.withValues(alpha: 0.85),
                           fontSize: 12,
                         ),
                       ),
@@ -535,32 +588,100 @@ class _GrainPainter extends CustomPainter {
   bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
 }
 
-/// 金属光泽拉丝：横向细线，像金属银行卡的拉丝面。
-/// 每 3px 一条 1px 细线，白黑交替、透明度很低（白 0.05 / 黑 0.03），
-/// 只做质感，不影响文字清晰度。画在卡片的 RepaintBoundary 缓存层里，
-/// 只录一次，不随滚动重画。线位是规则的等距排布，不用随机种子。
-class _BrushedMetalPainter extends CustomPainter {
+/// 徽章亮色小碎片：照片里撒在方形徽章上的小圆点/小方块/竖波浪条/
+/// 圈形弯钩（见 card_colors.dart 的 BadgeConfettiShape），散布
+/// 全卡，不压文字。画法按形状走：圆点填实心圆、方块填旋转等边
+/// 正方形（四角 90° 直角、无圆角；特写照片里的方块就是方正的）、
+/// 波浪条与弯钩沿各自中心线（confettiWaveCenterline /
+/// confettiLoopCenterline）描粗线（波浪条 4.5、弯钩 4.0；特写
+/// 照片里笔画很粗，约等于圈直径的四分之一），端头平切
+/// （butt cap / miter join：断面与笔画方向成直角，不是圆头；
+/// 中心线采样密，miter join 在弯曲处不出尖刺）。
+/// 只徽章亮色主题画，画在卡片的 RepaintBoundary 缓存层里，只录一次，
+/// 不随滚动重画。与底色太接近（对比度 < 1.10）的碎片跳过，
+/// 自定义类型轮用的组合里万一撞色也不会出现一枚看不见的碎片。
+class _BadgeConfettiPainter extends CustomPainter {
+  _BadgeConfettiPainter(this.confetti, this.background);
+
+  final List<BadgeConfetti> confetti;
+  final Color background;
+
   @override
   void paint(Canvas canvas, Size size) {
-    final whitePaint = Paint()
-      ..color = const Color.fromRGBO(255, 255, 255, 0.05)
-      ..strokeWidth = 1.0;
-    final blackPaint = Paint()
-      ..color = const Color.fromRGBO(0, 0, 0, 0.03)
-      ..strokeWidth = 1.0;
-    var y = 1.0;
-    var white = true;
-    while (y < size.height) {
-      canvas.drawLine(
-        Offset(0, y),
-        Offset(size.width, y),
-        white ? whitePaint : blackPaint,
+    for (final piece in confetti) {
+      if (_contrast(piece.color, background) < 1.10) continue;
+      canvas.save();
+      canvas.translate(
+        piece.x * size.width,
+        piece.y * size.height,
       );
-      white = !white;
-      y += 3;
+      canvas.rotate(piece.angleDegrees * pi / 180);
+      switch (piece.shape) {
+        case BadgeConfettiShape.dot:
+          canvas.drawCircle(
+            Offset.zero,
+            piece.size / 2,
+            Paint()..color = piece.color,
+          );
+        case BadgeConfettiShape.tile:
+          // 方正的正方形：四角 90° 直角、无圆角（特写照片核对，
+          // 2026-11-25 v6：之前 0.2×边长的圆角是错的）。
+          canvas.drawRect(
+            Rect.fromCenter(
+              center: Offset.zero,
+              width: piece.size,
+              height: piece.size,
+            ),
+            Paint()..color = piece.color,
+          );
+        case BadgeConfettiShape.wave:
+          _strokePath(
+            canvas,
+            confettiWaveCenterline(piece.size),
+            piece.color,
+            4.5,
+          );
+        case BadgeConfettiShape.loop:
+          _strokePath(
+            canvas,
+            confettiLoopCenterline(piece.size),
+            piece.color,
+            4.0,
+          );
+      }
+      canvas.restore();
     }
   }
 
+  void _strokePath(
+    Canvas canvas,
+    List<Offset> points,
+    Color color,
+    double width,
+  ) {
+    final paint = Paint()
+      ..color = color
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = width
+      ..strokeCap = StrokeCap.butt
+      ..strokeJoin = StrokeJoin.miter;
+    final path = Path()..moveTo(points.first.dx, points.first.dy);
+    for (final p in points.skip(1)) {
+      path.lineTo(p.dx, p.dy);
+    }
+    canvas.drawPath(path, paint);
+  }
+
+  double _contrast(Color a, Color b) {
+    final l1 = a.computeLuminance();
+    final l2 = b.computeLuminance();
+    final hi = l1 > l2 ? l1 : l2;
+    final lo = l1 > l2 ? l2 : l1;
+    return (hi + 0.05) / (lo + 0.05);
+  }
+
   @override
-  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
+  bool shouldRepaint(_BadgeConfettiPainter oldDelegate) =>
+      oldDelegate.confetti != confetti ||
+      oldDelegate.background != background;
 }

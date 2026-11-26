@@ -1,4 +1,7 @@
+import 'dart:ui' as ui;
+
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:id_wallet/models/document.dart';
 import 'package:id_wallet/services/card_color_theme_service.dart';
@@ -199,7 +202,7 @@ void main() {
       return (hi + 0.05) / (lo + 0.05);
     }
 
-    test('内置类型：三段同色系渐变、前景色对比度 ≥ 4.5（八套主题）', () {
+    test('内置类型：三段同色系渐变、前景色对比度 ≥ 4.5（除实验室配色与徽章亮色外）', () {
       const types = [
         'id_card',
         'passport',
@@ -209,7 +212,16 @@ void main() {
         'household',
         'insurance',
       ];
+      // 实验室配色上部是纯浅灰、下部是大色块（不是三段同色系渐变，
+      // 上下两区用不同的前景色）；徽章亮色是扁平实色（三档基本
+      // 相同、不分上下深浅）；纯色也是整张平色（三档同色）。
+      // 三档各有专用测试，不走这条通用断言。
       for (final theme in CardColorTheme.values) {
+        if (theme == CardColorTheme.colorlab ||
+            theme == CardColorTheme.badge ||
+            theme == CardColorTheme.solid) {
+          continue;
+        }
         final tops = <Color>{};
         for (final typeId in types) {
           final g = gradientForType(typeId, theme);
@@ -232,18 +244,74 @@ void main() {
       }
     });
 
+    test('实验室配色：上部浅灰、下部大色块、细色带与下部文字色齐全', () {
+      const types = [
+        'id_card',
+        'passport',
+        'driver_license',
+        'bank_card',
+        'social_security',
+        'household',
+        'insurance',
+      ];
+      final accents = <Color>{};
+      for (final typeId in types) {
+        final g = gradientForType(typeId, CardColorTheme.colorlab);
+        expect(g.top, const Color(0xFFF2F2F2));
+        expect(g.mid, const Color(0xFFF2F2F2));
+        expect(g.foreground, const Color(0xFF141419));
+        expect(g.accent, isNotNull);
+        expect(g.stripe, isNotNull);
+        expect(g.bottomForeground, isNotNull);
+        accents.add(g.accent!);
+      }
+      // 7 个内置类型的大色块各不相同。
+      expect(accents.length, types.length);
+      // 自定义池是参考图的 8 款，细色带与下部文字色也齐全。
+      final pool = customColorPalettes(CardColorTheme.colorlab);
+      expect(pool.length, 8);
+      for (final g in pool) {
+        expect(g.top, const Color(0xFFF2F2F2));
+        expect(g.stripe, isNotNull);
+        expect(g.bottomForeground, isNotNull);
+      }
+      expect(pool.map((g) => g.accent).toSet().length, 8);
+    });
+
+    test('徽章亮色：扁平实色（三档基本相同）、前景色对比度 ≥ 4.5', () {
+      const types = [
+        'id_card',
+        'passport',
+        'driver_license',
+        'bank_card',
+        'social_security',
+        'household',
+        'insurance',
+      ];
+      final tops = <Color>{};
+      for (final typeId in types) {
+        final g = gradientForType(typeId, CardColorTheme.badge);
+        // 实色感：三档明度跨度 ≤ 0.04（亮蓝下档提亮 2%，明度差约
+        // 0.031，肉眼仍是平色）。
+        final topLight = HSLColor.fromColor(g.top).lightness;
+        final bottomLight = HSLColor.fromColor(g.bottom).lightness;
+        expect((topLight - bottomLight).abs(), lessThanOrEqualTo(0.04));
+        for (final bg in [g.top, g.mid, g.bottom]) {
+          expect(contrast(g.foreground, bg), greaterThanOrEqualTo(4.5));
+        }
+        tops.add(g.top);
+      }
+      expect(tops.length, types.length);
+      final pool = customColorPalettes(CardColorTheme.badge);
+      expect(pool.length, 21);
+      expect(pool.map((g) => g.top).toSet().length, 21);
+    });
+
     test('保险不再是旧版亮紫/烟紫：淡紫、浅底深字（2026-11-25 改亮版）', () {
       final g = gradientForType('insurance', CardColorTheme.light);
       expect(g.top, const Color(0xFFE7D2F6));
       expect(g.bottom, const Color(0xFFCEA2E4));
       expect(g.foreground, const Color(0xFF2C1E3A));
-    });
-
-    test('保险深色版：烟紫、深底白字（旧版深色，保留）', () {
-      final g = gradientForType('insurance', CardColorTheme.dark);
-      expect(g.top, const Color(0xFF6E4E70));
-      expect(g.bottom, const Color(0xFF463047));
-      expect(g.foreground, Colors.white);
     });
 
     test('保险新版深色鲜明：艳紫、深底白字', () {
@@ -253,10 +321,10 @@ void main() {
       expect(g.foreground, Colors.white);
     });
 
-    test('保险糖果亮渐变默认：不传主题取到 candy 版', () {
+    test('保险实验室配色默认：不传主题取到 colorlab 版', () {
       final g = gradientForType('insurance');
-      expect(g.top, const Color(0xFFDDD6FE));
-      expect(g.foreground, const Color(0xFF1E1238));
+      expect(g.top, const Color(0xFFF2F2F2));
+      expect(g.foreground, const Color(0xFF141419));
     });
 
     test('自定义类型：配色稳定、浅底深字', () {
@@ -281,11 +349,11 @@ void main() {
     test('自定义类型深色版：配色稳定、深底白字', () {
       final first = gradientForCustomType(
         'my-custom-id',
-        CardColorTheme.dark,
+        CardColorTheme.vivid,
       );
       final second = gradientForCustomType(
         'my-custom-id',
-        CardColorTheme.dark,
+        CardColorTheme.vivid,
       );
       expect(first.top, second.top);
       expect(first.foreground, Colors.white);
@@ -319,8 +387,11 @@ void main() {
           Colors.black.withValues(alpha: 0.067),
           g.bottom,
         );
+        // 实验室配色下部大色块用另一套前景色（bottomForeground，
+        // 白字或深字）；其他主题与上部前景色一致。
+        final bottomFg = g.bottomForeground ?? g.foreground;
         final bottomText = Color.alphaBlend(
-          g.foreground.withValues(alpha: 0.85),
+          bottomFg.withValues(alpha: 0.85),
           dimmedBottom,
         );
         expect(contrast(bottomText, dimmedBottom),
@@ -331,16 +402,23 @@ void main() {
         for (final typeId in types) {
           checkRealRender(gradientForType(typeId, theme));
         }
-        // 自定义池 12 色同样逐档验算。
-        for (var i = 0; i < 12; i++) {
-          checkRealRender(
-            gradientForCustomType('custom-seed-$i', theme),
-          );
+        // 自定义池逐档验算（各套池子长度不同：实验室/纯色 8 色、
+        // 徽章 21 色、其余 12 色）。
+        for (final g in customColorPalettes(theme)) {
+          checkRealRender(g);
         }
       }
     });
 
     testWidgets('卡片圆角 24：外层容器与 InkWell 同圆角', (tester) async {
+      // 默认是实验室配色：外层容器是纯色底、没有渐变，定位器按
+      // “带圆角装饰与渐变”找会找不到；先切到真实卡面再测圆角。
+      addTearDown(() {
+        CardColorThemeService.instance.notifier.value =
+            CardColorTheme.wallet;
+      });
+      CardColorThemeService.instance.notifier.value =
+          CardColorTheme.wallet;
       await tester.pumpWidget(
         MaterialApp(
           home: Scaffold(
@@ -396,11 +474,14 @@ void main() {
           CardColorTheme.vivid;
       await tester.pump();
       expect(titleText().style?.color, Colors.white);
-      // 切到旧版深色 muted：仍是白字，卡面变回深海蓝。
+      // 切到实验室配色：标题变深字，卡面变浅灰＋大色块。
       CardColorThemeService.instance.notifier.value =
-          CardColorTheme.dark;
+          CardColorTheme.colorlab;
       await tester.pump();
-      expect(titleText().style?.color, Colors.white);
+      expect(
+        titleText().style?.color,
+        const Color(0xFF141419),
+      );
       // 切到浅色：不重建页面，只改 notifier，标题应立刻变深字。
       CardColorThemeService.instance.notifier.value =
           CardColorTheme.light;
@@ -456,7 +537,7 @@ void main() {
       expect(strip, findsNothing);
     });
 
-    testWidgets('新版深色质感更浓：顶部高光 1.5px，旧版 1px', (tester) async {
+    testWidgets('新版深色质感更浓：顶部高光 1.5px，其他主题 1px', (tester) async {
       addTearDown(() {
         CardColorThemeService.instance.notifier.value =
             CardColorTheme.wallet;
@@ -488,7 +569,7 @@ void main() {
       );
       expect(highlight(1.5), findsOneWidget);
       CardColorThemeService.instance.notifier.value =
-          CardColorTheme.dark;
+          CardColorTheme.light;
       await tester.pump();
       expect(highlight(1.5), findsNothing);
       expect(highlight(1), findsOneWidget);
@@ -528,52 +609,9 @@ void main() {
       await tester.pump();
       expect(grain(), findsNothing);
       CardColorThemeService.instance.notifier.value =
-          CardColorTheme.dark;
+          CardColorTheme.light;
       await tester.pump();
       expect(grain(), findsNothing);
-    });
-
-    testWidgets('金属光泽有拉丝层、其他主题没有', (tester) async {
-      addTearDown(() {
-        CardColorThemeService.instance.notifier.value =
-            CardColorTheme.wallet;
-      });
-      // 拉丝层是卡片里唯一的 CustomPaint（_BrushedMetalPainter 是私有类，
-      // 这里按类型找）：拉丝层没有 child，InkWell 的水波纹 CustomPaint
-      // 带 child，用 child == null 区分（与颗粒层测试同法）。
-      Finder brushed() => find.byWidgetPredicate(
-            (w) => w is CustomPaint && w.child == null && w.painter != null,
-          );
-      Future<void> pumpCard() async {
-        await tester.pumpWidget(
-          MaterialApp(
-            home: Scaffold(
-              body: WalletCard(
-                doc: fakeDoc(),
-                typeName: '身份证',
-                typeIcon: 'id_card',
-              ),
-            ),
-          ),
-        );
-      }
-
-      CardColorThemeService.instance.notifier.value =
-          CardColorTheme.metal;
-      await pumpCard();
-      expect(brushed(), findsOneWidget);
-      CardColorThemeService.instance.notifier.value =
-          CardColorTheme.vivid;
-      await tester.pump();
-      expect(brushed(), findsNothing);
-      CardColorThemeService.instance.notifier.value =
-          CardColorTheme.wallet;
-      await tester.pump();
-      expect(brushed(), findsOneWidget); // 真实卡面是颗粒层，也是 CustomPaint
-      CardColorThemeService.instance.notifier.value =
-          CardColorTheme.moonwhite;
-      await tester.pump();
-      expect(brushed(), findsNothing);
     });
 
     testWidgets('白底大色块：左侧 84px 饱和色块＋内容左移', (tester) async {
@@ -624,6 +662,277 @@ void main() {
       expect(block, findsNothing);
       final titleLeftWallet = tester.getTopLeft(find.text('身份证')).dx;
       expect(titleLeftWallet, lessThan(100));
+    });
+
+    testWidgets('实验室配色：下部大色块＋6px 细色带＋下部白字', (tester) async {
+      addTearDown(() {
+        CardColorThemeService.instance.notifier.value =
+            CardColorTheme.wallet;
+      });
+      CardColorThemeService.instance.notifier.value =
+          CardColorTheme.colorlab;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: WalletCard(
+              doc: fakeDoc(
+                number: '6225880123451002',
+                expiryDate: DateTime(2028, 9, 8),
+              ),
+              typeName: '身份证',
+              typeIcon: 'id_card',
+            ),
+          ),
+        ),
+      );
+      // 细色带：唯一高 6px、纯橙红色带的容器（身份证是 04 款）。
+      final stripe = find.byWidgetPredicate(
+        (w) =>
+            w is Container &&
+            w.constraints?.maxHeight == 6 &&
+            w.color == const Color(0xFFFE5417),
+      );
+      expect(stripe, findsOneWidget);
+      // 下部大色块区：高 78px、从取准的亮蓝渐变到压深后的下档。
+      final zone = find.byWidgetPredicate(
+        (w) {
+          if (w is! Container) return false;
+          if (w.constraints?.maxHeight != 78) return false;
+          final decoration = w.decoration;
+          if (decoration is! BoxDecoration) return false;
+          final gradient = decoration.gradient;
+          if (gradient is! LinearGradient) return false;
+          return gradient.colors.length == 2 &&
+              gradient.colors.first == const Color(0xFF557EF2) &&
+              gradient.colors.last == const Color(0xFF405EB6);
+        },
+      );
+      expect(zone, findsOneWidget);
+      // 下部一行（号码）在大色块上，用白字 0.85，不是上部深字。
+      final number = find.text('622•••••••••1002');
+      expect(number, findsOneWidget);
+      expect(
+        tester.widget<Text>(number).style?.color,
+        Colors.white.withValues(alpha: 0.85),
+      );
+      // 上部标题仍是深字。
+      expect(
+        tester.widget<Text>(find.text('身份证')).style?.color,
+        const Color(0xFF141419),
+      );
+      // 切回真实卡面：细色带与色块区消失。
+      CardColorThemeService.instance.notifier.value =
+          CardColorTheme.wallet;
+      await tester.pump();
+      expect(stripe, findsNothing);
+      expect(zone, findsNothing);
+    });
+
+    testWidgets('徽章亮色：扁平实色卡面，标题用深字', (tester) async {
+      addTearDown(() {
+        CardColorThemeService.instance.notifier.value =
+            CardColorTheme.wallet;
+      });
+      CardColorThemeService.instance.notifier.value =
+          CardColorTheme.badge;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: WalletCard(
+              doc: fakeDoc(),
+              typeName: '身份证',
+              typeIcon: 'id_card',
+            ),
+          ),
+        ),
+      );
+      // 卡面是亮蓝实色（上档取准的 #009DFA）：外层容器的三段渐变
+      // 颜色就是三档实色值。
+      final card = find.byWidgetPredicate(
+        (w) {
+          if (w is! Container) return false;
+          final decoration = w.decoration;
+          if (decoration is! BoxDecoration) return false;
+          final gradient = decoration.gradient;
+          if (gradient is! LinearGradient) return false;
+          return gradient.colors.first == const Color(0xFF009DFA);
+        },
+      );
+      expect(card, findsOneWidget);
+      // 标题用深字（亮蓝配深字）。
+      expect(
+        tester.widget<Text>(find.text('身份证')).style?.color,
+        const Color(0xFF141419),
+      );
+    });
+
+    testWidgets('徽章亮色：卡面上有 5 枚小碎片，换主题后消失', (tester) async {
+      addTearDown(() {
+        CardColorThemeService.instance.notifier.value =
+            CardColorTheme.wallet;
+      });
+      CardColorThemeService.instance.notifier.value =
+          CardColorTheme.badge;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: WalletCard(
+              doc: fakeDoc(),
+              typeName: '身份证',
+              typeIcon: 'id_card',
+            ),
+          ),
+        ),
+      );
+      // 小碎片层在，画的是身份证那套（5 枚，四种形状齐全）。
+      final confetti = find.byKey(const ValueKey('badge-confetti'));
+      expect(confetti, findsOneWidget);
+      final painter =
+          tester.widget<CustomPaint>(confetti).painter;
+      expect(painter, isNotNull);
+      // 小碎片不压文字：标题与号码都在碎片层之上（后出现的兄弟节点）。
+      expect(find.text('身份证'), findsOneWidget);
+      // 切回真实卡面：碎片层消失。
+      CardColorThemeService.instance.notifier.value =
+          CardColorTheme.wallet;
+      await tester.pump();
+      expect(confetti, findsNothing);
+    });
+
+    testWidgets('徽章亮色：方块是方正直角、波浪条端头平切（像素级，v6）',
+        (tester) async {
+      addTearDown(() {
+        CardColorThemeService.instance.notifier.value =
+            CardColorTheme.wallet;
+      });
+      CardColorThemeService.instance.notifier.value =
+          CardColorTheme.badge;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: RepaintBoundary(
+              key: const ValueKey('capture'),
+              child: WalletCard(
+                doc: fakeDoc(),
+                typeName: '身份证',
+                typeIcon: 'id_card',
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      // 碎片层基本盖满整张卡（卡 800×200，层有 1px 内缩）；像素坐标
+      // 按实测尺寸与左上角换算。
+      final confettiSize =
+          tester.getSize(find.byKey(const ValueKey('badge-confetti')));
+      expect(confettiSize.width, closeTo(800, 2));
+      expect(confettiSize.height, closeTo(200, 2));
+      final confettiTopLeft =
+          tester.getTopLeft(find.byKey(const ValueKey('badge-confetti')));
+      final origin =
+          tester.getTopLeft(find.byKey(const ValueKey('capture')));
+
+      final boundary = tester.renderObject<RenderRepaintBoundary>(
+        find.byKey(const ValueKey('capture')),
+      );
+      final image =
+          await tester.runAsync(() => boundary.toImage(pixelRatio: 1.0));
+      expect(image, isNotNull);
+      final bytes = await tester.runAsync(
+        () => image!.toByteData(format: ui.ImageByteFormat.rawRgba),
+      );
+      expect(bytes, isNotNull);
+      final data = bytes!;
+      // 入参是碎片层内坐标（左上角为原点）；向下取整取像素格，
+      // 调用方按像素中心（.5 坐标）给值以精确命中目标像素。
+      // Color.red 已弃用，用 .r 换算。
+      int redOf(Color c) => (c.r * 255.0).round().clamp(0, 255);
+      Color pixelAt(double lx, double ly) {
+        final x = (confettiTopLeft.dx + lx - origin.dx).floor();
+        final y = (confettiTopLeft.dy + ly - origin.dy).floor();
+        final offset = (y * image!.width + x) * 4;
+        return Color.fromARGB(
+          data.getUint8(offset + 3),
+          data.getUint8(offset),
+          data.getUint8(offset + 1),
+          data.getUint8(offset + 2),
+        );
+      }
+
+      // 身份证这套碎片（badgeConfettiForType('id_card')）：
+      // 槽 1 是亮黄方块（中心 0.07w, 0.44h，边长 15，转 18°）；
+      // 槽 2 是浅蓝波浪条（中心 0.93w, 0.56h，高 26，转 -8°）。
+      final w = confettiSize.width;
+      final h = confettiSize.height;
+      // ① 方块右上角顶点 = 中心 + (9.45, -4.81)：取顶点沿指向
+      // 方块中心的对角线（方向约 (-0.89, 0.45)）向内 0.8px 处的
+      // 像素中心——直角时该像素约 85% 被亮黄覆盖（r≈208），旧
+      // 0.2×边长圆角会把顶点附近 0.88px 都切掉、只剩约 15%
+      // 覆盖（r≈41）。
+      final tileCx = 0.07 * w;
+      final tileCy = 0.44 * h;
+      final cornerX = tileCx + 9.45;
+      final cornerY = tileCy - 4.81;
+      expect(redOf(pixelAt(cornerX - 0.89 * 0.8, cornerY + 0.45 * 0.8)),
+          greaterThan(150));
+      // 顶点外 2px 是底色（确认取到了真正的角，不是整片黄）。
+      expect(redOf(pixelAt(tileCx + 11.23, tileCy - 5.71)), lessThan(60));
+      // ② 波浪条顶端起点 = 中心 + (-1.81, -12.87)，切线方向
+      // (0.827, 0.561)：沿切线向外 1.5px 处，平切时是底色；
+      // 圆头会多出一个半径 2.25 的半圆、是浅蓝。
+      final waveCx = 0.93 * w;
+      final waveCy = 0.56 * h;
+      final endX = waveCx - 1.81;
+      final endY = waveCy - 12.87;
+      expect(redOf(pixelAt(endX - 0.827 * 1.5, endY - 0.561 * 1.5)),
+          lessThan(60));
+      // 对照：起点向内 1px 在笔画内，两种帽都是浅蓝（r≈181）。
+      expect(redOf(pixelAt(endX + 0.827, endY + 0.561)), greaterThan(100));
+    });
+
+    testWidgets('纯色：整张平色卡面，标题用白字', (tester) async {
+      addTearDown(() {
+        CardColorThemeService.instance.notifier.value =
+            CardColorTheme.wallet;
+      });
+      CardColorThemeService.instance.notifier.value =
+          CardColorTheme.solid;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: WalletCard(
+              doc: fakeDoc(),
+              typeName: '身份证',
+              typeIcon: 'id_card',
+            ),
+          ),
+        ),
+      );
+      // 卡面是压深后的亮蓝纯色：三段同色。
+      final card = find.byWidgetPredicate(
+        (w) {
+          if (w is! Container) return false;
+          final decoration = w.decoration;
+          if (decoration is! BoxDecoration) return false;
+          final gradient = decoration.gradient;
+          if (gradient is! LinearGradient) return false;
+          return gradient.colors.every(
+              (c) => c == const Color(0xFF405EB6));
+        },
+      );
+      expect(card, findsOneWidget);
+      // 标题用白字。
+      expect(
+        tester.widget<Text>(find.text('身份证')).style?.color,
+        Colors.white,
+      );
+      // 纯色没有小碎片层（碎片只徽章亮色有）。
+      expect(
+        find.byKey(const ValueKey('badge-confetti')),
+        findsNothing,
+      );
     });
   });
 }

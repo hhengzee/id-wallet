@@ -4,14 +4,16 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../utils/card_colors.dart';
 
 /// 卡片颜色主题设置（2026-11-25：设置里加“卡片颜色”选项，
-/// 八套保留、可切换：糖果亮渐变（默认）、月光白、白底大色块、
-/// 金属光泽、真实卡面、新版深色鲜明、旧版深色 muted、浅色 pastel；
-/// 绚彩与浓彩亮色已于 2026-11-25 14:01 按用户要求删掉）。
+/// 八套保留、可切换：实验室配色（默认）、月光白、白底大色块、
+/// 真实卡面、新版深色鲜明、浅色 pastel、纯色、徽章亮色；
+/// 绚彩与浓彩亮色已于 2026-11-25 14:01 按用户要求删掉；
+/// 金属光泽、糖果亮渐变、深色·柔和已于 2026-11-25 17:18
+/// 按用户要求删掉，默认改成实验室配色）。
 ///
 /// 存储跟 SettingsService 同一套做法：SharedPreferences；
 /// 另加一个 [ValueNotifier]，设置页一点即切换、首页卡堆
 /// 立即换色，不用重启。启动时 main.dart 先调 [load] 读盘，
-/// 读不到或值非法时默认糖果亮渐变。
+/// 读不到或值非法时默认实验室配色。
 class CardColorThemeService {
   CardColorThemeService._();
 
@@ -21,7 +23,7 @@ class CardColorThemeService {
 
   /// 当前主题（ValueListenableBuilder 监听它换色）。
   final ValueNotifier<CardColorTheme> notifier =
-      ValueNotifier(CardColorTheme.candy);
+      ValueNotifier(CardColorTheme.colorlab);
 
   CardColorTheme get current => notifier.value;
 
