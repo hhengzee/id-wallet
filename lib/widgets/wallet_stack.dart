@@ -89,8 +89,7 @@ double carouselReleaseVelocity({
     overshoot = preRubberband - maxIndex;
   }
   if (overshoot <= 0) return raw;
-  final slope =
-      0.55 / ((1 + 0.55 * overshoot) * (1 + 0.55 * overshoot));
+  final slope = 0.55 / ((1 + 0.55 * overshoot) * (1 + 0.55 * overshoot));
   return raw * slope;
 }
 
@@ -394,6 +393,12 @@ class _WalletStackState extends State<WalletStack>
       // 布局仍按这张卡展开、直到展开进度回到 0（第 3 条）。
       if (widget.expandedDocId != null) {
         _lastExpandedDocId = widget.expandedDocId;
+        // v1.0.24：一次新的展开开始，之前上滑前进手势的残留标记清掉——
+        // 松手取消后标记故意保留到回弹弹簧跑完（面板顺序见
+        // [_panelUnderCards]），但新展开与它无关，必须清，否则面板
+        // 会在展开中途沉到卡片之下。
+        _advanceTarget = null;
+        _advanceCollapseOnly = false;
       }
     }
     if (widget.infoHeight != oldWidget.infoHeight) layoutChanged = true;
@@ -559,15 +564,16 @@ class _WalletStackState extends State<WalletStack>
   double _swipeRevealOffset(String id) {
     final reveal = _swipeReveal;
     if (reveal <= 0) return 0;
-    final swipedIndex =
-        _displayDocs.indexWhere((d) => d.id == _swipeDocId);
+    final swipedIndex = _displayDocs.indexWhere((d) => d.id == _swipeDocId);
     final index = _displayDocs.indexWhere((d) => d.id == id);
     if (swipedIndex < 0 || index <= swipedIndex) return 0;
     if (swipedIndex + 1 >= _displayDocs.length) return 0;
     final swipedTop = _layoutTop(_swipeDocId!);
     final nextTop = _layoutTop(_displayDocs[swipedIndex + 1].id);
-    final amount =
-        (widget.cardHeight - (nextTop - swipedTop)).clamp(0.0, widget.cardHeight);
+    final amount = (widget.cardHeight - (nextTop - swipedTop)).clamp(
+      0.0,
+      widget.cardHeight,
+    );
     return reveal * amount;
   }
 
@@ -584,6 +590,41 @@ class _WalletStackState extends State<WalletStack>
   double get _collapsedAreaTop =>
       widget.topOffset + widget.cardHeight + widget.gap + _currentInfoHeight;
 
+  /// 面板画在卡片之上还是之下（v1.0.24，收起白带 bug 的根因）：
+  ///
+  /// 面板顶边贴着展开卡底边、底边伸进卡堆——收起/展开中途，
+  /// 面板矩形与下方正滑回槽位的卡片必然重叠（e≈0.5 时面板
+  /// 240..372、下一张卡 244..444，重叠 128px）。静态顺序
+  /// 两头只能保一头：面板恒在上，展开好看、收起时白底像纸片
+  /// 盖在卡片上（v1.0.23 用户录屏 f_055）；面板恒在下，收起
+  /// 干净、展开中途面板却被下方卡片盖掉大半、标题出现晚约 0.1s。
+  /// 两者是同一组帧的时间反演，静态顺序无法同时满足——
+  /// 所以顺序按“正在打开还是正在收起”分：
+  /// - 打开（expandedDocId 非空、无收起手势）：面板在最上，
+  ///   展开中途完整可见（与 v1.0.23 之前一致）；
+  /// - 收起（expandedDocId 已空、e 还没回 0；或下滑/上滑收起
+  ///   手势进行中）：面板沉到所有卡片之下，往上滑的卡片盖住
+  ///   它、像被卡堆收进去一样消失，绝不出现白带子盖卡。
+  /// 切换点都没有重叠：打开→收起的切换发生在 e=1（面板与下
+  /// 方卡无重叠）；收起手势的切换发生在位移为 0（重叠从 12px
+  /// 位移后才开始）；收起到位后 e→0、面板高度归零——切换
+  /// 本身不可见，不会闪一下。
+  /// 上滑前进手势的残留标记（_advanceTarget/_advanceCollapseOnly）
+  /// 在松手取消后故意不清（见 _onVerticalDragEnd）：回弹回展开
+  /// 态的弹簧进行中面板仍沉在下面、平滑露出；一次新的展开
+  /// （didUpdateWidget）或下一次拖动开始时再清——残留标记
+  /// 只影响面板顺序，不影响手势判定（手势只在拖动进行中读它，
+  /// 拖动开始时一定先重设）。
+  bool get _panelUnderCards {
+    // 收起弹簧进行中：expandedDocId 已空、e 还没回 0。
+    if (widget.expandedDocId == null) return _visuallyExpanded;
+    // 下滑收起手势：卡片被往下拉、面板应沉进卡堆。
+    if (_downController.value > 0) return true;
+    // 上滑前进手势：下一张卡升起时面板沉在它之下。
+    if (_advanceTarget != null || _advanceCollapseOnly) return true;
+    return false;
+  }
+
   /// 展开信息面板的揭示系数（0..1，第 1、4 条 v1.0.20）：
   /// 展开与收起都跟 e 走——面板与卡片共用同一根弹簧、同一条曲线，
   /// 是一个连续动作，不是两段先后接起来的。v1.0.21 的两段式
@@ -595,8 +636,7 @@ class _WalletStackState extends State<WalletStack>
   /// 同时达到峰值、一起衰减），面板底边与折叠卡顶边的间隙从 -12
   /// 单调变到 +156、无反转、无速度跳变；展开与收起互为时间反演。
   /// 面板从第一帧起不透光、只用裁剪高度揭示（第 1 条 v1.0.20）。
-  double get _panelRevealFactor =>
-      _expandController.value.clamp(0.0, 1.0);
+  double get _panelRevealFactor => _expandController.value.clamp(0.0, 1.0);
 
   /// 卡片位置的展开插值系数（0 轮播 → 1 展开）：
   /// 与 [_panelRevealFactor] 同一条 e 曲线——收起时面板回收的
@@ -631,10 +671,10 @@ class _WalletStackState extends State<WalletStack>
       // 第 6 条：记下本次拖动是否从下方折叠区开始，以及前进目标
       // （展开卡的下一张到顶部；已是最后一张则只折叠不前进，
       // 第 6 条 v1.0.19：上滑也要回全览，只是停在原地不再滚动）。
-      _upSwipeFromCollapsed =
-          details.localPosition.dy >= _collapsedAreaTop;
-      final index =
-          _displayDocs.indexWhere((d) => d.id == widget.expandedDocId);
+      _upSwipeFromCollapsed = details.localPosition.dy >= _collapsedAreaTop;
+      final index = _displayDocs.indexWhere(
+        (d) => d.id == widget.expandedDocId,
+      );
       if (_upSwipeFromCollapsed &&
           index >= 0 &&
           index < _displayDocs.length - 1) {
@@ -661,8 +701,7 @@ class _WalletStackState extends State<WalletStack>
     if (_reorderDocId != null) return;
     _dragDy += details.delta.dy;
     if (_expanded) {
-      if (_dragDy <= 0 &&
-          (_advanceTarget != null || _advanceCollapseOnly)) {
+      if (_dragDy <= 0 && (_advanceTarget != null || _advanceCollapseOnly)) {
         // 第 6 条：上滑前进——拖动实时驱动进度（跟手）：展开进度
         // 从起点向 0 走、轮播偏移从起点向目标走，两者都按手指位置
         // 直接给控制器赋值，AnimatedBuilder 每帧重建，60fps 不跳变。
@@ -672,8 +711,7 @@ class _WalletStackState extends State<WalletStack>
         _expandController.value = _advanceStartExpand * (1 - p);
         if (_advanceTarget != null) {
           _offsetController.value =
-              _advanceStartOffset +
-              p * (_advanceTarget! - _advanceStartOffset);
+              _advanceStartOffset + p * (_advanceTarget! - _advanceStartOffset);
         }
         _downController.value = 0;
         return;
@@ -778,8 +816,12 @@ class _WalletStackState extends State<WalletStack>
             );
           }
         }
-        _advanceTarget = null;
-        _advanceCollapseOnly = false;
+        // v1.0.24：松手后 _advanceTarget/_advanceCollapseOnly 故意不清——
+        // 没过判定的回弹（弹回展开态）进行中面板仍沉在卡片之下、
+        // 平滑露出；清掉它面板会一帧跳到卡片之上（白面板闪现）。
+        // 下一次拖动开始（_onVerticalDragStart）或一次新的展开
+        // （didUpdateWidget）时再清；手势判定只在拖动进行中读它，
+        // 残留不影响判定。
         return;
       }
       final dy = _downController.value;
@@ -850,8 +892,7 @@ class _WalletStackState extends State<WalletStack>
     if (_expanded) {
       // 第 6 条：上滑前进被打断时弹回展开态（最后一张卡只折叠时
       // 也一样：轮播偏移没动过，只弹回展开进度）。
-      if ((_advanceTarget != null || _advanceCollapseOnly) &&
-          _dragDy < 0) {
+      if ((_advanceTarget != null || _advanceCollapseOnly) && _dragDy < 0) {
         _expandController.springTo(
           1,
           dampingRatio: 1.0,
@@ -866,8 +907,8 @@ class _WalletStackState extends State<WalletStack>
             instant: reduceMotion(context),
           );
         }
-        _advanceTarget = null;
-        _advanceCollapseOnly = false;
+        // v1.0.24：同 _onVerticalDragEnd——取消后标记不清，
+        // 回弹弹簧进行中面板仍沉在下面；下次拖动或新展开时再清。
       }
       _downController.springTo(
         0,
@@ -956,8 +997,7 @@ class _WalletStackState extends State<WalletStack>
     }
     // 阈值状态按保留下来的初值初始化：已过阈值就从 true 开始，
     // 否则拖动中第一次过阈值时才震动提示（见 update）。
-    _swipePastThreshold =
-        _swipeController.value < -kSwipeActionsThreshold;
+    _swipePastThreshold = _swipeController.value < -kSwipeActionsThreshold;
   }
 
   void _onHorizontalDragUpdate(DragUpdateDetails details, DocumentRecord doc) {
@@ -1034,8 +1074,7 @@ class _WalletStackState extends State<WalletStack>
       context: context,
       builder: (context) => AlertDialog(
         title: Text('删除「${widget.typeName(doc.typeId)}」？'),
-        content:
-            const Text('删除后不会立即销毁，可在 30 天内在设置－最近删除中恢复。'),
+        content: const Text('删除后不会立即销毁，可在 30 天内在设置－最近删除中恢复。'),
         actions: [
           TextButton(
             onPressed: () => Navigator.of(context).pop(false),
@@ -1173,6 +1212,75 @@ class _WalletStackState extends State<WalletStack>
     });
   }
 
+  // 展开信息面板（第 1 条 v1.0.20 注释见原处，已随方法移过来）。
+  // v1.0.24：这里只负责面板的位置与揭示；它在 Stack 孩子中的
+  // 绘制顺序（收起时在卡片之下、打开时在最上）由 build 里放它的
+  // 位置决定，见 [_panelUnderCards]。key 供测试按 Stack 孩子顺序断言。
+  Widget? _panelWidget({
+    required _WalletStackStatic static,
+    required DocumentRecord? expandedDoc,
+    required double e,
+  }) {
+    // 展开信息面板（第 1 条 v1.0.20）：绝不用 Opacity 淡入淡出——
+    // Opacity 每帧强制 saveLayer 离屏合成（见 skill
+    // performance-expensive-operations 第 3 节，反模式），
+    // 半透明面板盖在移动的卡堆上还会重影、看着就是“卡”。
+    // 面板从第一帧起不透光（底色见 _ExpandedInfo 的 baseColor），
+    // 只用裁剪高度揭示：展开时从展开卡片下方滑出，收起时
+    // 滑回卡片下方再消失；Clip.hardEdge 直切、无 saveLayer。
+    // 揭示系数 = e、与卡片同一根弹簧（v1.0.22）：面板回收的
+    // 同时卡片就开始滑进槽位，插入全程看得见；v1.0.21 的
+    // 两段式（面板先退场、卡片后动）已删，见 _panelRevealFactor。
+    // 注意：高度约束（SizedBox）必须放在 Align 里面——
+    // 放在 ClipRect 外面会给整条链紧约束，ClipRect 永远满高、
+    // 根本裁不到内容。
+    final layoutExpandedId = _layoutExpandedDocId;
+    if (expandedDoc == null ||
+        static.panel == null ||
+        layoutExpandedId == null) {
+      return null;
+    }
+    return Transform.translate(
+      key: const ValueKey('expanded-panel'),
+      offset: Offset(
+        0,
+        // v1.0.23：面板顶边锚到展开卡当前动画位置的下沿——
+        // 卡片的屏上 top 就是 _visualTop(展开卡) +
+        // _downController.value（见 _positionedCard），
+        // 面板用同一份量：收起时面板全程贴着卡片走、
+        // 一起插进槽位。v1.0.22 之前面板顶边写死在
+        // topOffset + 卡高 + 间距、只靠 heightFactor
+        // 原地缩：收起时卡片滑回槽位、面板却独自留在
+        // 卡堆中间、像一张单独的纸片（用户录屏反馈）。
+        // 下滑位移只加一次：_visualTop 不含
+        // _downController，卡片那边也是 _visualTop +
+        // _downController，不重复计；下滑拖动时 e 仍是 1、
+        // 卡片与面板本来就贴着，改后数值与原来一致。
+        _visualTop(layoutExpandedId) +
+            _downController.value +
+            widget.cardHeight +
+            widget.gap,
+      ),
+      child: RepaintBoundary(
+        child: IgnorePointer(
+          ignoring: e < 0.5,
+          child: ClipRect(
+            clipBehavior: Clip.hardEdge,
+            child: Align(
+              alignment: Alignment.topCenter,
+              heightFactor: _panelRevealFactor,
+              child: SizedBox(
+                width: double.infinity,
+                height: _currentInfoHeight,
+                child: static.panel!,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return LayoutBuilder(
@@ -1218,11 +1326,11 @@ class _WalletStackState extends State<WalletStack>
             final layoutExpandedId = _layoutExpandedDocId;
             final expandedDoc =
                 layoutExpandedId != null &&
-                        _expandController.value > kExpandSettledEpsilon
-                    ? _displayDocs
-                          .where((d) => d.id == layoutExpandedId)
-                          .firstOrNull
-                    : null;
+                    _expandController.value > kExpandSettledEpsilon
+                ? _displayDocs
+                      .where((d) => d.id == layoutExpandedId)
+                      .firstOrNull
+                : null;
             // 绘制顺序（对照用户给的卡夹参考图）：静止层叠时后一张卡盖
             // 在前一张之上——top 大的（靠下/靠后）后画，在上面；top 小
             // 的（靠前）先画，在下面；最底下那张完整露出来。展开的那张
@@ -1261,6 +1369,11 @@ class _WalletStackState extends State<WalletStack>
             // 被滑卡仍被下一张卡按重叠关系正常遮挡。
             final e = _expandController.value;
             final static = staticChild as _WalletStackStatic;
+            final panelWidget = _panelWidget(
+              static: static,
+              expandedDoc: expandedDoc,
+              e: e,
+            );
             // 内层 Stack 不裁剪（Clip.none）：卡片上滑时可以越过堆叠顶边、
             // 进入顶部悬浮按钮的区域、从按钮后面经过；裁掉它就永远到不了
             // 按钮区，顶部的“悬浮”就是假的。超出顶边的部分由外层
@@ -1274,60 +1387,12 @@ class _WalletStackState extends State<WalletStack>
               child: Stack(
                 clipBehavior: Clip.none,
                 children: [
+                  // v1.0.24：面板的绘制顺序见 [_panelUnderCards]——收起时
+                  // 面板在所有卡片之下（沉进卡堆），打开时在最上。
+                  if (_panelUnderCards && panelWidget != null) panelWidget,
                   for (final doc in drawOrder)
                     _positionedCard(doc, child: static.cardFor(doc.id)),
-                  // 展开信息面板（第 1 条 v1.0.20）：绝不用 Opacity 淡入淡出——
-                  // Opacity 每帧强制 saveLayer 离屏合成（见 skill
-                  // performance-expensive-operations 第 3 节，反模式），
-                  // 半透明面板盖在移动的卡堆上还会重影、看着就是“卡”。
-                  // 面板从第一帧起不透光（底色见 _ExpandedInfo 的 baseColor），
-                  // 只用裁剪高度揭示：展开时从展开卡片下方滑出，收起时
-                  // 滑回卡片下方再消失；Clip.hardEdge 直切、无 saveLayer。
-                  // 揭示系数 = e、与卡片同一根弹簧（v1.0.22）：面板回收的
-                  // 同时卡片就开始滑进槽位，插入全程看得见；v1.0.21 的
-                  // 两段式（面板先退场、卡片后动）已删，见 _panelRevealFactor。
-                  // 注意：高度约束（SizedBox）必须放在 Align 里面——
-                  // 放在 ClipRect 外面会给整条链紧约束，ClipRect 永远满高、
-                  // 根本裁不到内容。
-                  if (expandedDoc != null && static.panel != null)
-                    Transform.translate(
-                      offset: Offset(
-                        0,
-                        // v1.0.23：面板顶边锚到展开卡当前动画位置的下沿——
-                        // 卡片的屏上 top 就是 _visualTop(展开卡) +
-                        // _downController.value（见 _positionedCard），
-                        // 面板用同一份量：收起时面板全程贴着卡片走、
-                        // 一起插进槽位。v1.0.22 之前面板顶边写死在
-                        // topOffset + 卡高 + 间距、只靠 heightFactor
-                        // 原地缩：收起时卡片滑回槽位、面板却独自留在
-                        // 卡堆中间、像一张单独的纸片（用户录屏反馈）。
-                        // 下滑位移只加一次：_visualTop 不含
-                        // _downController，卡片那边也是 _visualTop +
-                        // _downController，不重复计；下滑拖动时 e 仍是 1、
-                        // 卡片与面板本来就贴着，改后数值与原来一致。
-                        _visualTop(layoutExpandedId!) +
-                            _downController.value +
-                            widget.cardHeight +
-                            widget.gap,
-                      ),
-                      child: RepaintBoundary(
-                        child: IgnorePointer(
-                          ignoring: e < 0.5,
-                          child: ClipRect(
-                            clipBehavior: Clip.hardEdge,
-                            child: Align(
-                              alignment: Alignment.topCenter,
-                              heightFactor: _panelRevealFactor,
-                              child: SizedBox(
-                                width: double.infinity,
-                                height: _currentInfoHeight,
-                                child: static.panel!,
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
+                  if (!_panelUnderCards && panelWidget != null) panelWidget,
                 ],
               ),
             );
@@ -1346,13 +1411,9 @@ class _WalletStackState extends State<WalletStack>
     final layoutExpandedId = _layoutExpandedDocId;
     final expandedDoc = layoutExpandedId == null
         ? null
-        : _displayDocs
-              .where((d) => d.id == layoutExpandedId)
-              .firstOrNull;
+        : _displayDocs.where((d) => d.id == layoutExpandedId).firstOrNull;
     return _WalletStackStatic(
-      cards: {
-        for (final doc in _displayDocs) doc.id: _cardContent(doc),
-      },
+      cards: {for (final doc in _displayDocs) doc.id: _cardContent(doc)},
       panel: expandedDoc == null
           ? null
           : _ExpandedInfo(
@@ -1448,9 +1509,7 @@ class _WalletStackState extends State<WalletStack>
                   child: ClipRRect(
                     borderRadius: BorderRadius.circular(kWalletCardRadius),
                     child: Container(
-                      color: Theme.of(
-                        context,
-                      ).colorScheme.surfaceContainerHigh,
+                      color: Theme.of(context).colorScheme.surfaceContainerHigh,
                       alignment: Alignment.centerRight,
                       child: Row(
                         mainAxisSize: MainAxisSize.min,
@@ -1474,10 +1533,7 @@ class _WalletStackState extends State<WalletStack>
                     ),
                   ),
                 ),
-              Transform.translate(
-                offset: Offset(swipeDx, 0),
-                child: child,
-              ),
+              Transform.translate(offset: Offset(swipeDx, 0), child: child),
             ],
           ),
         ),
@@ -1593,8 +1649,7 @@ class _ExpandedInfoState extends State<_ExpandedInfo> {
   /// 条带里的一张照片（第 2 条：每页两张的其中一张；点进全屏放大预览）。
   /// 按显示宽度解码（第 1 条 v1.0.19）：条带宽 × 屏幕像素比取整。
   Widget _photoItem(DocumentPhoto photo, int index, double width) {
-    final cacheWidth =
-        (width * MediaQuery.of(context).devicePixelRatio).ceil();
+    final cacheWidth = (width * MediaQuery.of(context).devicePixelRatio).ceil();
     return SizedBox(
       width: width,
       child: GestureDetector(
@@ -1622,10 +1677,7 @@ class _ExpandedInfoState extends State<_ExpandedInfo> {
                     color: Colors.black54,
                     child: Text(
                       photo.label,
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontSize: 12,
-                      ),
+                      style: const TextStyle(color: Colors.white, fontSize: 12),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                     ),
@@ -1724,8 +1776,7 @@ class _ExpandedInfoState extends State<_ExpandedInfo> {
   /// 仍复制全部字段。
   Future<void> _copyKeyInfo() async {
     final doc = widget.doc;
-    final keys =
-        keyCopyFieldKeysByType[doc.typeId] ?? keyCopyFieldKeysGeneric;
+    final keys = keyCopyFieldKeysByType[doc.typeId] ?? keyCopyFieldKeysGeneric;
     final rows = _dedupedRows();
     final byKey = {for (final r in rows) r.key: r};
     final lines = <String>[];
@@ -1751,8 +1802,7 @@ class _ExpandedInfoState extends State<_ExpandedInfo> {
         if (row != null) {
           label = row.label;
           value = row.value;
-        } else if (numberFieldKeys.contains(key) &&
-            doc.number.isNotEmpty) {
+        } else if (numberFieldKeys.contains(key) && doc.number.isNotEmpty) {
           // 通用类型的号码字段：结构化行被核心号码去重掉时退到核心号码。
           label = defOf(doc.typeId, key).label;
           value = doc.number;
@@ -1833,8 +1883,7 @@ class _ExpandedInfoState extends State<_ExpandedInfo> {
                         child: PageView.builder(
                           controller: _photoController,
                           itemCount: _photoPageCount,
-                          onPageChanged: (i) =>
-                              setState(() => _photoPage = i),
+                          onPageChanged: (i) => setState(() => _photoPage = i),
                           itemBuilder: (context, page) {
                             final first = page * 2;
                             final second = first + 1;
@@ -1842,8 +1891,7 @@ class _ExpandedInfoState extends State<_ExpandedInfo> {
                               _photoItem(_photos[first], first, itemWidth),
                               if (second < _photos.length) ...[
                                 const SizedBox(width: 10),
-                                _photoItem(
-                                    _photos[second], second, itemWidth),
+                                _photoItem(_photos[second], second, itemWidth),
                               ],
                             ];
                             // 只有一张照片时居中；两张及以上时首张靠左、
@@ -1870,8 +1918,9 @@ class _ExpandedInfoState extends State<_ExpandedInfo> {
                           decoration: BoxDecoration(
                             color: i == _photoPage
                                 ? theme.colorScheme.primary
-                                : theme.colorScheme.outline
-                                    .withValues(alpha: 0.4),
+                                : theme.colorScheme.outline.withValues(
+                                    alpha: 0.4,
+                                  ),
                             shape: BoxShape.circle,
                           ),
                         ),
@@ -1944,13 +1993,13 @@ class _ExpandedInfoState extends State<_ExpandedInfo> {
                           : '•' * row.value.length,
                       onCopy: () => _copy(row.value),
                       trailing: FieldRow.compactIconButton(
-                        tooltip:
-                            _showSecurityCode ? '隐藏安全码' : '显示安全码',
+                        tooltip: _showSecurityCode ? '隐藏安全码' : '显示安全码',
                         icon: _showSecurityCode
                             ? Icons.visibility_off_outlined
                             : Icons.visibility_outlined,
                         onPressed: () => setState(
-                            () => _showSecurityCode = !_showSecurityCode),
+                          () => _showSecurityCode = !_showSecurityCode,
+                        ),
                       ),
                     )
                   else
