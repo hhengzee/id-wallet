@@ -505,9 +505,13 @@ class _WalletStackState extends State<WalletStack>
     // 轮播位；否则收起瞬间所有卡跳回轮播位、面板也立刻消失（卡顿感的
     // 另一半来源）。展开卡 id 取布局用的那张（收起中是上张展开卡）。
     final layoutExpandedId = _layoutExpandedDocId;
-    final visuallyExpanded =
-        layoutExpandedId != null &&
-        _expandController.value > kExpandSettledEpsilon;
+    // v1.0.25：这里不用 kExpandSettledEpsilon 门限——e 直接进下面
+    // 的 lerp，top 随 e 连续回到轮播位；用门限会在 e 跌破 0.01 的
+    // 那一帧把 top 从 lerp 值瞬间切到轮播值（探针：点按收起收尾
+    // f23→f24 全卡跳约 4~5px）。门限只留在 _visuallyExpanded
+    // （手势守卫）与 build 的面板显隐里，那两处切的是布尔状态、
+    // 不产生位置跳变。
+    final visuallyExpanded = layoutExpandedId != null;
     double expandedTop;
     if (!visuallyExpanded) {
       expandedTop = carouselTop;
@@ -1335,22 +1339,40 @@ class _WalletStackState extends State<WalletStack>
             // 在前一张之上——top 大的（靠下/靠后）后画，在上面；top 小
             // 的（靠前）先画，在下面；最底下那张完整露出来。展开的那张
             // 与长按拖动的卡永远在最上层。
+            // v1.0.25：收起弹簧进行中（expandedDocId 已空、e 还没回 0）
+            // 时绘制顺序冻结为槽位顺序（_displayDocs 的顺序），
+            // 不按实时 top 重排——收起卡从展开位滑回槽位途中会
+            // 越过上升卡片的顶边，按实时 top 排序会在越过瞬间
+            // 互换两者上下关系：探针实测点按收起时 a-c 在 f11、
+            // b-c 在 f14 各翻转一次，两次翻转之间一段卡面在约
+            // 两帧内换了两次颜色——就是用户录屏里收起末尾那一下
+            // 亮闪（行 370~400 亮度 89~99 → 152 → 106）。
+            // 槽位顺序在收起起点与终点都与可见图像一致：
+            // 起点收起卡不与其他卡重叠（展开位上下只有面板与折叠卡，
+            // 互不重叠）；终点 top 按槽位单调、槽位顺序即 top 升序——
+            // 中间连续、无翻转。
+            // 展开/拖动收起手势进行中（expandedDocId 非空）仍走旧路：
+            // 展开卡置顶、其余按 top 排。
             final drawOrder = List<DocumentRecord>.of(_displayDocs);
-            drawOrder.sort(
-              (a, b) => _visualTop(a.id).compareTo(_visualTop(b.id)),
-            );
-            // 展开的卡：展开态它在最上方 top=0，升序会把它排到最底下，
-            // 须显式置顶。只在真正展开时（expandedDocId 非空）置顶；
-            // 收起时（第 4 条 v1.0.20）改回自然顺序：卡片从展开位连续
-            // 滑回轮播槽位、插进上下两张卡之间，不再一直盖在卡堆上面、
-            // 到落位瞬间才突然被盖住（跳变）。
-            if (widget.expandedDocId != null) {
-              final expanded = drawOrder
-                  .where((d) => d.id == widget.expandedDocId)
-                  .firstOrNull;
-              if (expanded != null) {
-                drawOrder.remove(expanded);
-                drawOrder.add(expanded);
+            final collapsing =
+                widget.expandedDocId == null && _visuallyExpanded;
+            if (!collapsing) {
+              drawOrder.sort(
+                (a, b) => _visualTop(a.id).compareTo(_visualTop(b.id)),
+              );
+              // 展开的卡：展开态它在最上方 top=0，升序会把它排到最底下，
+              // 须显式置顶。只在真正展开时（expandedDocId 非空）置顶；
+              // 收起时（第 4 条 v1.0.20）改回自然顺序：卡片从展开位连续
+              // 滑回轮播槽位、插进上下两张卡之间，不再一直盖在卡堆上面、
+              // 到落位瞬间才突然被盖住（跳变）。
+              if (widget.expandedDocId != null) {
+                final expanded = drawOrder
+                    .where((d) => d.id == widget.expandedDocId)
+                    .firstOrNull;
+                if (expanded != null) {
+                  drawOrder.remove(expanded);
+                  drawOrder.add(expanded);
+                }
               }
             }
             if (_reorderDocId != null) {

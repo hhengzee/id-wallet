@@ -1462,6 +1462,201 @@ void main() {
         expect(find.text('复制信息').hitTestable(), findsOneWidget);
       });
     });
+    group('v1.0.25 收起不闪一下', () {
+      /// 外层 Stack（Clip.none）的孩子列表。
+      List<Widget> stackChildren(WidgetTester tester) {
+        final stack = tester.widget<Stack>(
+          find.descendant(
+            of: find.byType(WalletStack),
+            matching: find.byWidgetPredicate(
+              (w) => w is Stack && w.clipBehavior == Clip.none,
+            ),
+          ),
+        );
+        return stack.children;
+      }
+
+      /// Stack 里卡片的相对顺序（不含面板）。
+      List<String> cardOrder(WidgetTester tester) => stackChildren(tester)
+          .where((w) => w.key is ValueKey<String>)
+          .map((w) => (w.key as ValueKey<String>).value)
+          .where((id) => id != 'expanded-panel')
+          .toList();
+
+      /// 面板在 Stack 孩子中的位置；-1 表示面板不在树里。
+      int panelIndex(WidgetTester tester) => stackChildren(tester)
+          .indexWhere((w) => w.key == const ValueKey('expanded-panel'));
+
+      /// 收起弹簧逐帧采样：每 16ms 一帧，记录每张卡的顶边与
+      /// Stack 里卡片的相对顺序；面板在树里时断言它在所有卡片
+      /// 之下（v1.0.24 的行为，不得退化）。面板消失后多采两帧——
+      /// 收尾跳变（e 跌破 0.01 的门限切变）正好发生在面板消失
+      /// 的那一帧，不多采就漏掉它。返回采到的帧数。
+      Future<int> sampleCollapseFrames(
+        WidgetTester tester,
+        Map<String, List<double>> tops,
+        List<List<String>> orders,
+      ) async {
+        var frames = 0;
+        var extraAfterPanelGone = 0;
+        for (var i = 0; i < 40; i++) {
+          await tester.pump(const Duration(milliseconds: 16));
+          frames++;
+          for (final id in ['a', 'b', 'c']) {
+            tops[id]!.add(cardTopOf(tester, id));
+          }
+          orders.add(cardOrder(tester));
+          final panel = panelIndex(tester);
+          if (panel >= 0) {
+            expect(panel, 0, reason: '收起第 $i 帧：面板应在所有卡片之下');
+            extraAfterPanelGone = 0;
+          } else {
+            extraAfterPanelGone++;
+            if (extraAfterPanelGone >= 2) break;
+          }
+        }
+        return frames;
+      }
+
+      /// 断言一组顶边序列沿收起方向连续：单调（允差 0.5px）、
+      /// 单步不超过 [maxStep]、过了峰值后步长单调衰减（允差 0.6px）。
+      /// 临界阻尼弹簧的速度峰值后单调衰减；收尾门限切变
+      /// （e<0.01 时 top 瞬间切到轮播值）会让最后一步突然变大、
+      /// 违反衰减，探针实测点按收起收尾 f23→f24 全卡跳约 4~5px。
+      void expectContinuousTops(
+        String id,
+        List<double> series,
+        int direction, {
+        // 临界阻尼弹簧单步峰值 = 行程 × ω/e × 16ms：a 卡行程 488px、
+        // response 0.35s 时峰值约 52px/帧，留余量取 60。
+        double maxStep = 60,
+      }) {
+        expect(series.length, greaterThan(10), reason: '$id 应采到足够多的帧');
+        var peak = 0.0;
+        var peakIndex = 0;
+        final steps = <double>[];
+        for (var i = 1; i < series.length; i++) {
+          final d = (series[i] - series[i - 1]) * direction;
+          expect(d, greaterThanOrEqualTo(-0.5), reason: '$id 第 $i 帧顶边反向');
+          expect(
+            d,
+            lessThan(maxStep),
+            reason: '$id 第 $i 帧顶边跳变 ${d.toStringAsFixed(1)}px',
+          );
+          steps.add(d);
+          if (d > peak) {
+            peak = d;
+            peakIndex = steps.length - 1;
+          }
+        }
+        for (var i = peakIndex + 1; i < steps.length; i++) {
+          expect(
+            steps[i],
+            lessThanOrEqualTo(steps[i - 1] + 0.6),
+            reason: '$id 第 ${i + 1} 帧步长 ${steps[i].toStringAsFixed(1)}px '
+                '大于上一步 ${steps[i - 1].toStringAsFixed(1)}px（收尾跳变）',
+          );
+        }
+      }
+
+      testWidgets('点按收起：绘制顺序全程不翻转、卡片顶边连续、无收尾跳变', (tester) async {
+        await pumpStack(tester, peekHeight: 56);
+        // 展开最后一张护照（c）：它上面有两张卡，收起时两张卡依次
+        // 越过它的顶边——v1.0.24 的 bug 在这里翻转两次（探针 7 卡：
+        // a-c 在 f11、b-c 在 f14），两次翻转之间一段卡面在约两帧内
+        // 换了两次颜色，就是用户录屏里收起末尾那一下亮闪
+        // （行 370~400 亮度 89~99 → 152 → 106）。
+        await tester.tap(cardTitle('c', '护照').first);
+        await tester.pumpAndSettle();
+        expect(find.text('复制信息'), findsOneWidget);
+        await tester.tap(cardTitle('c', '护照').first);
+        final tops = <String, List<double>>{
+          for (final id in ['a', 'b', 'c']) id: [],
+        };
+        final orders = <List<String>>[];
+        final frames = await sampleCollapseFrames(tester, tops, orders);
+        expect(frames, greaterThan(10), reason: '应采到足够多的收起帧');
+        // 绘制顺序全程不变：收起卡与上升卡在交错位置上，
+        // 谁盖住谁一帧都不能换，否则重叠区整段换色、闪一下。
+        for (var i = 0; i < orders.length; i++) {
+          expect(orders[i], ['a', 'b', 'c'], reason: '收起第 $i 帧卡片顺序翻转');
+        }
+        // 顶边连续：a、b 上滑（方向 -1），c 下滑回槽位（方向 +1）。
+        expectContinuousTops('a', tops['a']!, -1);
+        expectContinuousTops('b', tops['b']!, -1);
+        expectContinuousTops('c', tops['c']!, 1);
+        await tester.pumpAndSettle();
+        expect(find.text('复制信息'), findsNothing);
+        expect(cardTopOf(tester, 'a'), closeTo(0, 1));
+        expect(cardTopOf(tester, 'b'), closeTo(56, 1));
+        expect(cardTopOf(tester, 'c'), closeTo(112, 1));
+      });
+
+      testWidgets('下滑拖动收起：绘制顺序全程不翻转', (tester) async {
+        await pumpStack(tester, peekHeight: 56);
+        await tester.tap(cardTitle('c', '护照').first);
+        await tester.pumpAndSettle();
+        // 从展开卡上向下快拖 150px（约 75ms）：松手触发收起，
+        // _downController 回弹与 e 弹簧同时跑——探针里这路
+        // 同样在 f11、f14 各翻转一次。
+        await tester.timedDragFrom(
+          const Offset(200, 100),
+          const Offset(0, 150),
+          const Duration(milliseconds: 75),
+        );
+        final tops = <String, List<double>>{
+          for (final id in ['a', 'b', 'c']) id: [],
+        };
+        final orders = <List<String>>[];
+        final frames = await sampleCollapseFrames(tester, tops, orders);
+        expect(frames, greaterThan(10), reason: '应采到足够多的收起帧');
+        for (var i = 0; i < orders.length; i++) {
+          expect(orders[i], ['a', 'b', 'c'], reason: '收起第 $i 帧卡片顺序翻转');
+        }
+        // 拖动收起里收起卡先被往下拉、再随 _downController 回弹，
+        // 顶边不单调是正常的连续运动，只断言无单步跳变。
+        for (final id in ['a', 'b', 'c']) {
+          final series = tops[id]!;
+          for (var i = 1; i < series.length; i++) {
+            expect(
+              (series[i] - series[i - 1]).abs(),
+              lessThan(60),
+              reason: '$id 第 $i 帧顶边跳变',
+            );
+          }
+        }
+        await tester.pumpAndSettle();
+        expect(find.text('复制信息'), findsNothing);
+        expect(cardTopOf(tester, 'a'), closeTo(0, 1));
+        expect(cardTopOf(tester, 'b'), closeTo(56, 1));
+        expect(cardTopOf(tester, 'c'), closeTo(112, 1));
+      });
+
+      testWidgets('上滑前进松手后：收起弹簧里绘制顺序不翻转', (tester) async {
+        await pumpStack(tester, peekHeight: 56);
+        await tester.tap(cardTitle('b', '银行卡').first);
+        await tester.pumpAndSettle();
+        // 从下方折叠区快上滑 100px（约 50ms）：松手完成折叠前进，
+        // 护照升到顶部——探针里这路在 f5、f7 各翻转一次。
+        await tester.timedDragFrom(
+          const Offset(200, 550),
+          const Offset(0, -100),
+          const Duration(milliseconds: 50),
+        );
+        final tops = <String, List<double>>{
+          for (final id in ['a', 'b', 'c']) id: [],
+        };
+        final orders = <List<String>>[];
+        final frames = await sampleCollapseFrames(tester, tops, orders);
+        expect(frames, greaterThan(5), reason: '应采到收起弹簧的帧');
+        for (var i = 0; i < orders.length; i++) {
+          expect(orders[i], ['a', 'b', 'c'], reason: '收起第 $i 帧卡片顺序翻转');
+        }
+        await tester.pumpAndSettle();
+        expect(find.text('复制信息'), findsNothing);
+        expect(topOf(tester, '护照'), closeTo(18, 3));
+      });
+    });
   });
 
   group('展开面板照片与安全码（第 2、5 条）', () {
