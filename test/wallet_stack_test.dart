@@ -839,12 +839,13 @@ void main() {
     });
 
     testWidgets('长按排序落位：被拖卡的卡身跟落位弹簧一起收进槽位、不跳变', (tester) async {
-      // 根因（录屏 f2e67920）：松手前被拖的卡画在最上层、全高可见，
-      // 落位弹簧只动它的顶边；弹簧结束清掉拖动标记的那一帧，下方
-      // 卡片才瞬间盖住卡身——修复前探针实测可见底边一帧跌 144px
-      // （256→112）。修法：落位期间用同一根弹簧的归一化进度把卡身
-      // 从全高裁到最终露边（56），弹簧结束时裁剪已等于最终露边、
-      // 清标记不再产生可见变化。几何与真实首页一致（peekHeight 56）。
+      // 根因（录屏 e06929ec，v1.0.28）：v1.0.27 只在落位期间裁剪，
+      // 拖动中被拖卡仍全高画在最上层——探针实测上拖两格时被挤开的卡
+      // 标题被盖满 29px 长达 13/14 帧，中间帧 8/16/27px 的部分遮盖
+      // 就是标题被拦腰切；落位时顶边只动 7px、裁剪边从 375 扫到 224，
+      // 标题是被裁剪边“扫”出来的。修法：拖动和落位全程只露一个
+      // peek（56），邻卡按间隙插值跟手指连续让位、不再离散换位。
+      // 几何与真实首页一致（peekHeight 56）。
       List<String>? reordered;
       await pumpStack(
         tester,
@@ -872,14 +873,25 @@ void main() {
         await gesture.moveBy(const Offset(0, 8));
         await tester.pump(const Duration(milliseconds: 16));
       }
-      // 拖动跟手：卡顶基本在手指位置（补偿弹簧只剩约 2.6px 滞后）。
+      // 拖动跟手：卡顶基本在手指位置。
       expect(cardTopOf(tester, 'a'), closeTo(80, 6));
-      // 拖动中不裁剪：卡身全高可见。
-      expect(clipHeightOf('a'), -1);
+      // 拖动中被拖卡已裁成一条“带子”：离最后一格一格以上时裁到
+      // 一个 peek（56），滑进最后一格区域（槽顶 112 − peek 56 = 56）
+      // 后按顶边连续长大——卡顶约 80px 时裁剪约
+      // 56 + 144 × (80−56)/56 ≈ 117.7，全程没有一帧的跳变。
+      final dragTopA = cardTopOf(tester, 'a');
+      expect(
+        clipHeightOf('a'),
+        closeTo(56 + 144 * ((dragTopA - 56) / 56), 3),
+      );
       await gesture.up();
 
       // 落位弹簧逐帧：可见底边 V = 卡顶 + 裁剪高度；裁剪消失后
       // （落位完成）V = min(卡底, 下一张卡顶)。
+      // 注意：ClipRect 结构常驻（v1.0.28，见 _positionedCard“注意 2”），
+      // 裁剪是否生效不能靠“有没有 ClipRect”判断——落位完成前
+      // （reordered 还是 null）裁剪生效，完成后裁剪高度回到全高、
+      // 不再裁。
       double? prevV;
       var maxJump = 0.0;
       var sawClip = false;
@@ -889,14 +901,15 @@ void main() {
         final topA = cardTopOf(tester, 'a');
         final topC = cardTopOf(tester, 'c');
         final clip = clipHeightOf('a');
-        final v = clip >= 0
+        final clipping = reordered == null;
+        final v = clipping
             ? topA + clip
             : (topA + 200 < topC ? topA + 200 : topC);
         if (prevV != null) {
           final d = (v - prevV).abs();
           if (d > maxJump) maxJump = d;
         }
-        if (clip >= 0) {
+        if (clipping) {
           sawClip = true;
           lastClip = clip;
         }
