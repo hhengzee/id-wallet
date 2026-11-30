@@ -275,7 +275,7 @@ class _WalletStackState extends State<WalletStack>
   /// 浮在卡堆之上 + 阴影抬起），缺口跟着它走。
   late final AnimationController _gapController;
 
-  /// 缺口合拢进行中（落位弹簧跑完、缺口弹簧合拢中）：被拖卡不再
+  /// 缺口合拢进行中（卡滑到槽位、缺口弹簧合拢中）：被拖卡不再
   /// 强制画在最上层，改按顶边自然顺序画——下面的卡一边上滑合拢、
   /// 一边盖住被拖卡的卡身，落位成“插进卡堆”的样子；合拢结束才
   /// 清 _reorderDocId。合拢开始那一帧，被拖卡正在槽位顶、下面那张
@@ -283,7 +283,7 @@ class _WalletStackState extends State<WalletStack>
   /// 不会闪一下。
   bool _reorderClosing = false;
 
-  /// 排序代次：长按开始时 +1；落位/取消的弹簧 .then 回调只认
+  /// 排序代次：长按开始时 +1；落位/取消的监听器回调只认
   /// 自己那一代——用户在落位还没跑完就又长按另一张卡时，旧回调
   /// 不得清掉新一轮的状态。
   int _reorderGeneration = 0;
@@ -1383,42 +1383,55 @@ class _WalletStackState extends State<WalletStack>
     final slotTop = (index - _offsetController.value) * _carouselPitch();
     _reorderSettling = true;
     _reorderController.value = visualTop - slotTop;
-    // 残量几乎为 0 时弹簧几乎不跑；顶边只挪不到 1px、看不见，
-    // 但给弹簧留出完整的行程、保证 .then 一定走到。
-    var residual = _reorderController.value;
-    if (residual.abs() < 1.0) {
-      residual = residual < 0 ? -1.0 : 1.0;
-      _reorderController.value = residual;
-    }
     final velocity = details.velocity.pixelsPerSecond.dy;
     final generation = _reorderGeneration;
-    _reorderController
-        .springTo(
-          0,
-          dampingRatio: 0.8,
-          response: 0.3,
-          velocity: velocity,
-          instant: reduceMotion(context),
-        )
-        .then((_) {
-          if (!mounted || generation != _reorderGeneration) return;
-          final ids = _displayDocs.map((d) => d.id).toList();
-          // 落位弹簧跑完、被拖卡已在槽位顶：再合拢缺口（见
-          // _startGapClose），合拢结束才回调新顺序。
-          _startGapClose(ids, notify: true, generation: generation);
-        });
+    final ids = _displayDocs.map((d) => d.id).toList();
+    // 落位与合拢的衔接（v1.0.30，录屏 5b1e876a）：不等落位弹簧的
+    // .then——SpringSimulation.isDone 要求 |x|<1e-3px 且 |v|<1e-3px/s，
+    // 探针实测卡在 f13 已肉眼静止、缺口 f32 才开始合拢，中间 18 帧
+    // （~290ms）全静止，就是用户说的“卡放进去顿一下”。改成卡一
+    // 滑到槽位（余量首次 < 2px）就切画序、开始合拢：衔接点卡在槽
+    // 位顶、缺口仍是整卡高、下面那张卡正好从卡底边开始，画序切换
+    // 那一帧可见图像相同；合拢与落位弹簧的尾巴并行跑，速度不断。
+    // 余量本来就 < 2px（松手时卡已在槽位上）时立即合拢，不等下一帧。
+    // 落位弹簧自己的 .then 不再等——v1.0.29 的“残量 < 1px 强制
+    // ±1px”只是为了保证 .then 走到，一并删掉。
+    var gapStarted = false;
+    void settleListener() {
+      if (gapStarted) return;
+      if (_reorderController.value.abs() > 2.0) return;
+      gapStarted = true;
+      _reorderController.removeListener(settleListener);
+      _startGapClose(ids, notify: true, generation: generation);
+    }
+
+    _reorderController.addListener(settleListener);
+    settleListener();
+    _reorderController.springTo(
+      0,
+      dampingRatio: 0.8,
+      response: 0.3,
+      velocity: velocity,
+      instant: reduceMotion(context),
+    );
   }
 
   /// 落位/取消的第二段：合拢缺口。
   ///
-  /// 调用时被拖卡已在目标槽位顶（落位弹簧跑完）或原槽位顶（取消），
-  /// 下面那张卡正在缺口底边（= 被拖卡底边）。这时先把被拖卡改回
-  /// 自然画序（[_reorderClosing]，drawOrder 不再强制置顶），再用
-  /// 缺口弹簧把缺口从整卡高合拢回一个 peek——下面的卡一边上滑、
-  /// 一边盖住被拖卡的卡身，落位成“插进卡堆”的样子。画序切换
-  /// 那一帧可见图像相同（下面那张卡正好从被拖卡底边开始），
-  /// 合拢全程连续、没有一帧跳变；合拢结束才清 _reorderDocId、
-  /// 回调新顺序。
+  /// 调用时被拖卡已滑到目标槽位（余量 < 2px，落位弹簧的尾巴还在
+  /// 跑——见 [_onLongPressEnd]），下面那张卡正在缺口底边（= 被拖卡
+  /// 底边）。这时先把被拖卡改回自然画序（[_reorderClosing]，
+  /// drawOrder 不再强制置顶），再用缺口弹簧把缺口从整卡高合拢回
+  /// 一个 peek——下面的卡一边上滑、一边盖住被拖卡的卡身，落位成
+  /// “插进卡堆”的样子。画序切换那一帧可见图像相同（下面那张卡
+  /// 正好从被拖卡底边开始），合拢全程连续、没有一帧跳变。
+  ///
+  /// 收尾不等缺口弹簧的 .then：同落位弹簧一样，isDone 的 1e-3
+  /// 容差会让回调在肉眼合拢完后还拖约 500ms（v1.0.30 探针：缺口
+  /// 704ms 已合拢、onReorder 1248ms 才到），期间竖滑被
+  /// [_reorderDocId] 挡住、顺序也迟迟不持久化。缺口余量首次
+  /// ≤0.5px（肉眼已合拢）就清状态、回调新顺序；弹簧自己的尾巴
+  /// 不再等。中途新拖动会加代号，监听器按代号直接返回并摘掉自己。
   void _startGapClose(
     List<String> ids, {
     required bool notify,
@@ -1428,47 +1441,57 @@ class _WalletStackState extends State<WalletStack>
     setState(() {
       _reorderClosing = true;
     });
-    _gapController
-        .springTo(
-          0,
-          dampingRatio: 0.8,
-          response: 0.3,
-          instant: reduceMotion(context),
-        )
-        .then((_) {
-          if (!mounted || generation != _reorderGeneration) return;
-          setState(() {
-            _reorderDocId = null;
-            _reorderSettling = false;
-            _reorderClosing = false;
-          });
-          if (notify) widget.onReorder(ids);
-        });
+    var done = false;
+    void gapListener() {
+      if (done) return;
+      if (_gapController.value > 0.5) return;
+      done = true;
+      _gapController.removeListener(gapListener);
+      if (!mounted || generation != _reorderGeneration) return;
+      setState(() {
+        _reorderDocId = null;
+        _reorderSettling = false;
+        _reorderClosing = false;
+      });
+      if (notify) widget.onReorder(ids);
+    }
+
+    _gapController.addListener(gapListener);
+    _gapController.springTo(
+      0,
+      dampingRatio: 0.8,
+      response: 0.3,
+      instant: reduceMotion(context),
+    );
   }
 
   void _onLongPressCancel(DocumentRecord doc) {
     if (_reorderDocId != doc.id) return;
     // 取消（手势被打断）：顺序没动过，弹簧把被拖卡送回原槽位，
     // 间隙插值让邻卡跟着连续归位——不要直接清掉（会跳一帧）。
-    // 回到原槽位后再合拢缺口（与松手同一段 _startGapClose），
-    // 顺序没变、不回调 onReorder。
+    // 回到原槽位（余量 < 2px）再合拢缺口（与松手同一段
+    // _startGapClose），顺序没变、不回调 onReorder。衔接口径与
+    // 松手一致（见 _onLongPressEnd）：不等落位弹簧的 .then。
     _reorderSettling = true;
     final generation = _reorderGeneration;
-    _reorderController
-        .springTo(
-          0,
-          dampingRatio: 0.8,
-          response: 0.3,
-          instant: reduceMotion(context),
-        )
-        .then((_) {
-          if (!mounted || generation != _reorderGeneration) return;
-          _startGapClose(
-            _displayDocs.map((d) => d.id).toList(),
-            notify: false,
-            generation: generation,
-          );
-        });
+    final ids = _displayDocs.map((d) => d.id).toList();
+    var gapStarted = false;
+    void settleListener() {
+      if (gapStarted) return;
+      if (_reorderController.value.abs() > 2.0) return;
+      gapStarted = true;
+      _reorderController.removeListener(settleListener);
+      _startGapClose(ids, notify: false, generation: generation);
+    }
+
+    _reorderController.addListener(settleListener);
+    settleListener();
+    _reorderController.springTo(
+      0,
+      dampingRatio: 0.8,
+      response: 0.3,
+      instant: reduceMotion(context),
+    );
   }
 
   // 展开信息面板（第 1 条 v1.0.20 注释见原处，已随方法移过来）。

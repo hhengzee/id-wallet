@@ -13,6 +13,20 @@ import 'package:id_wallet/widgets/wallet_stack.dart';
 /// 被拦腰切（v1.0.27 的教训），邻卡跟手指连续让位、落位无跳变
 /// （v1.0.28 修好的）。
 ///
+/// 落位连续性（v1.0.30，录屏 5b1e876a）：用户反馈 v1.0.29“动画逻辑
+/// 没毛病，就是卡放进去会停顿一下”——根因是落位与合拢两段串行、
+/// 中间等落位弹簧的 .then：SpringSimulation.isDone 要求 |x|<1e-3px
+/// 且 |v|<1e-3px/s，探针实测卡在 f13 已肉眼静止、缺口 f32 才开始合拢，
+/// 中间 18 帧（~290ms）全静止；缺口合拢完到 onReorder 又拖 ~544ms。
+/// 修法：卡一滑到槽位（余量首次 < 2px）就切画序、开始合拢；收尾也
+/// 不等缺口弹簧的 .then，缺口余量 ≤0.5px 就清状态、回调。探针复测：
+/// 缺口第 1 帧就开始合拢，总落位 208ms（原来 1248ms），无死帧。
+/// 断言口径（见 _DragTrace.settleDeadRunMax / settleDoneFrame）：
+/// - 落位全程无连续死帧（被拖卡顶边与缺口下方卡顶边同时 < 0.5px/帧、
+///   且缺口还没合拢）：连续 ≤3 帧——余量刚过 2px 阈值时弹簧起步头
+///   两帧是亚像素级移动（48ms，肉眼不可见）；旧设计的签名是 18 帧；
+/// - 松手到 onReorder 总共 ≤800ms（新设计实测 ~208ms，旧设计 1248ms）。
+///
 /// 断言口径：
 /// - 被拖卡全程完整可见：外框高度恒为 200（不是 56 的条子）；
 /// - 被拖卡顶边跟手指 1:1（误差 ≤2px）；
@@ -104,6 +118,15 @@ class _DragTrace {
   bool gapOpenAtLongpress = false;
   List<String>? reordered;
   Map<String, double> finalTops = {};
+  // 落位连续性（v1.0.30，录屏 5b1e876a）：松手后逐帧看被拖卡顶边与
+  // 缺口下方卡顶边——“死帧” = 两者同时 < 0.5px/帧、且缺口还没合拢
+  // （阴影 > 0.005）。旧设计等落位弹簧的 .then，卡静止后 18 帧全死
+  // 才开始合拢；新设计卡一到槽位就合拢，死帧应为 0（余量刚过 2px
+  // 阈值时弹簧起步头两帧是亚像素级，允许连续 ≤3 帧）。
+  int settleDeadRunMax = 0;
+  // 松手到 onReorder 的帧数（16ms/帧）；取消时为空，用 settleFrames 计。
+  int? settleDoneFrame;
+  int settleFrames = 0;
 }
 
 void main() {
@@ -190,6 +213,11 @@ void main() {
       var dragStep = -1;
       String? partialRunCard;
       var partialRunLen = 0;
+      // 落位速度统计的上一帧（只在 settle 阶段内连续）。
+      double? prevSettleTop;
+      double? prevSettleBelow;
+      String? prevSettleBelowId;
+      var settleDeadRun = 0;
 
       void sample(String phase) {
         final dRect = cardRect(tester, dragId);
@@ -232,26 +260,66 @@ void main() {
           trace.gapOpenAtLongpress =
               below == null || below >= dRect.bottom - 1;
         }
+        // 缺口下方第一张卡（顶边最小、且在被拖卡顶边之下）：可见底边
+        // V 与落位速度统计共用。
+        String? belowId;
+        double? belowTop;
+        for (final id in ids) {
+          if (id == dragId) continue;
+          final t = cardRect(tester, id).top;
+          if (t > dRect.top + 1 && (belowTop == null || t < belowTop)) {
+            belowTop = t;
+            belowId = id;
+          }
+        }
         // 可见底边 V：抬起时 = 被拖卡底边；合拢/静止时 =
         // min(卡底, 下一张卡顶)——两段在切换点连续。
-        double v;
-        if (draggedOnTop) {
-          v = dRect.bottom;
-        } else {
-          final below = ids
-              .where((id) => id != dragId)
-              .map((id) => cardRect(tester, id).top)
-              .where((t) => t > dRect.top + 1)
-              .fold<double?>(null, (m, t) => m == null || t < m ? t : m);
-          v = below == null
-              ? dRect.bottom
-              : (dRect.bottom < below ? dRect.bottom : below);
-        }
+        final v = draggedOnTop
+            ? dRect.bottom
+            : (belowTop == null
+                  ? dRect.bottom
+                  : (dRect.bottom < belowTop ? dRect.bottom : belowTop));
         if (prevV != null) {
           final d = (v - prevV!).abs();
           if (d > trace.maxVJump) trace.maxVJump = d;
         }
         prevV = v;
+        // 落位速度统计（v1.0.30）：松手后逐帧看被拖卡顶边与缺口下方
+        // 卡顶边——“死帧” = 两者同时 < 0.5px/帧、且缺口还没合拢
+        // （阴影 > 0.005）；旧设计等落位弹簧的 .then，卡静止后 18 帧
+        // 全死才开始合拢。新设计卡一到槽位就合拢，死帧应为 0（余量
+        // 刚过 2px 阈值时弹簧起步头两帧是亚像素级，允许连续 ≤3 帧）。
+        if (phase.startsWith('settle')) {
+          final si = int.parse(phase.substring(6));
+          trace.settleFrames++;
+          if (trace.reordered != null && trace.settleDoneFrame == null) {
+            trace.settleDoneFrame = si;
+          }
+          final dTopS = prevSettleTop == null
+              ? null
+              : dRect.top - prevSettleTop!;
+          final dBelowS =
+              (prevSettleBelow == null || belowId != prevSettleBelowId)
+              ? null
+              : belowTop == null
+              ? null
+              : belowTop - prevSettleBelow!;
+          if (dTopS != null && dBelowS != null) {
+            final dead =
+                dTopS.abs() < 0.5 && dBelowS.abs() < 0.5 && alpha > 0.005;
+            if (dead) {
+              settleDeadRun++;
+              if (settleDeadRun > trace.settleDeadRunMax) {
+                trace.settleDeadRunMax = settleDeadRun;
+              }
+            } else {
+              settleDeadRun = 0;
+            }
+          }
+          prevSettleTop = dRect.top;
+          prevSettleBelow = belowTop;
+          prevSettleBelowId = belowId;
+        }
         // 各卡标题遮挡与顶边连续性。
         // 遮挡要按绘制顺序算：被拖卡画在最上层时几何重叠即被盖；
         // 合拢/静止时按顶边升序绘制，下面的卡画在被拖卡上面、
@@ -338,6 +406,10 @@ void main() {
       prevV = null;
       partialRunCard = null;
       partialRunLen = 0;
+      prevSettleTop = null;
+      prevSettleBelow = null;
+      prevSettleBelowId = null;
+      settleDeadRun = 0;
       sample('longpress');
       baseTop = cardRect(tester, dragId).top;
       for (var i = 0; i < steps; i++) {
@@ -370,6 +442,8 @@ void main() {
 
     testWidgets('上拖两格：静止卡标题不被盖、落位收尾无跳变', (tester) async {
       // 用户录屏场景：f（保险·商业）从最后一格上拖两个槽位。
+      // 新录屏 5b1e876a 是同一几何：中行信用卡从最后一格上拖两格，
+      // 落位停顿的回归断言也在这个测试里（见末尾 settle 断言）。
       final trace = await runDrag(
         tester,
         docs: [
@@ -409,6 +483,10 @@ void main() {
       );
       // 可见底边全程连续（v1.0.27 修复前一帧 144px）。
       expect(trace.maxVJump, lessThan(40));
+      // 落位一气呵成（v1.0.30）：无连续死帧、松手到 onReorder ≤800ms。
+      expect(trace.settleDeadRunMax, lessThanOrEqualTo(3));
+      expect(trace.settleDoneFrame, isNotNull);
+      expect(trace.settleDoneFrame! * 16, lessThanOrEqualTo(800));
       // 落位后各卡精确到位。
       expect(trace.finalTops['a'], closeTo(0, 2));
       expect(trace.finalTops['b'], closeTo(56, 2));
@@ -445,6 +523,10 @@ void main() {
         lessThanOrEqualTo(12),
       );
       expect(trace.maxVJump, lessThan(40));
+      // 落位一气呵成（v1.0.30）：无连续死帧、松手到 onReorder ≤800ms。
+      expect(trace.settleDeadRunMax, lessThanOrEqualTo(3));
+      expect(trace.settleDoneFrame, isNotNull);
+      expect(trace.settleDoneFrame! * 16, lessThanOrEqualTo(800));
       expect(trace.finalTops['b'], closeTo(0, 2));
       expect(trace.finalTops['a'], closeTo(56, 2));
       expect(trace.finalTops['c'], closeTo(112, 2));
@@ -477,6 +559,10 @@ void main() {
         lessThanOrEqualTo(12),
       );
       expect(trace.maxVJump, lessThan(40));
+      // 落位一气呵成（v1.0.30）：无连续死帧、松手到 onReorder ≤800ms。
+      expect(trace.settleDeadRunMax, lessThanOrEqualTo(3));
+      expect(trace.settleDoneFrame, isNotNull);
+      expect(trace.settleDoneFrame! * 16, lessThanOrEqualTo(800));
       expect(trace.finalTops['b'], closeTo(0, 2));
       expect(trace.finalTops['c'], closeTo(56, 2));
       expect(trace.finalTops['a'], closeTo(112, 2));
@@ -523,6 +609,10 @@ void main() {
         lessThanOrEqualTo(12),
       );
       expect(trace.maxVJump, lessThan(40));
+      // 落位一气呵成（v1.0.30）：无连续死帧、松手到 onReorder ≤800ms。
+      expect(trace.settleDeadRunMax, lessThanOrEqualTo(3));
+      expect(trace.settleDoneFrame, isNotNull);
+      expect(trace.settleDoneFrame! * 16, lessThanOrEqualTo(800));
       expect(trace.finalTops['a'], closeTo(0, 2));
       expect(trace.finalTops['b'], closeTo(56, 2));
       expect(trace.finalTops['d'], closeTo(112, 2));
@@ -558,6 +648,9 @@ void main() {
         lessThanOrEqualTo(12),
       );
       expect(trace.maxVJump, lessThan(40));
+      // 落位一气呵成（v1.0.30）：无连续死帧、取消合拢总共 ≤800ms。
+      expect(trace.settleDeadRunMax, lessThanOrEqualTo(3));
+      expect(trace.settleFrames * 16, lessThanOrEqualTo(800));
       expect(trace.finalTops['a'], closeTo(0, 2));
       expect(trace.finalTops['b'], closeTo(56, 2));
       expect(trace.finalTops['c'], closeTo(112, 2));
@@ -590,6 +683,10 @@ void main() {
         lessThanOrEqualTo(12),
       );
       expect(trace.maxVJump, lessThan(40));
+      // 落位一气呵成（v1.0.30）：无连续死帧、松手到 onReorder ≤800ms。
+      expect(trace.settleDeadRunMax, lessThanOrEqualTo(3));
+      expect(trace.settleDoneFrame, isNotNull);
+      expect(trace.settleDoneFrame! * 16, lessThanOrEqualTo(800));
       expect(trace.finalTops['a'], closeTo(0, 2));
       expect(trace.finalTops['c'], closeTo(56, 2));
       expect(trace.finalTops['b'], closeTo(112, 2));
