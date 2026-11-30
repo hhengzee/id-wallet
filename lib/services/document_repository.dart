@@ -125,6 +125,7 @@ class DocumentRepository {
     Map<String, double> fieldConfidence = const {},
     String? ocrText,
     String? memberId,
+    String? sourcePdfPath,
   }) async {
     final now = DateTime.now();
     final doc = DocumentRecord(
@@ -144,6 +145,7 @@ class DocumentRepository {
       sortOrder: await _db.getMaxDocumentSortOrder() + 1,
       // 不指定成员时默认归属主成员（没有成员时先创建“我”）。
       memberId: memberId ?? (await ensurePrimaryMember()).id,
+      sourcePdfPath: sourcePdfPath,
     );
     await _db.insertDocument(doc);
     await _scheduleIfEnabled(doc);
@@ -168,13 +170,17 @@ class DocumentRepository {
     );
   }
 
-  /// 彻底删除（第 14 条）：删库记录与全部照片文件，不可恢复。
+  /// 彻底删除（第 14 条）：删库记录、全部照片文件与原 PDF 文件，不可恢复。
   /// “最近删除”里的手动彻底删除与过期自动清理都走这里。
+  /// 软删除不删文件（只写删除时间），恢复时原 PDF 还在。
   Future<void> permanentlyDelete(DocumentRecord doc) async {
     final photos = await _db.getPhotos(doc.id);
     await _notifications.cancelFor(doc.id);
     await _db.deleteDocument(doc.id);
     await _photos.deleteAllFilesForDocument(photos);
+    if (doc.sourcePdfPath != null) {
+      await _photos.deleteSourcePdfFile(doc.sourcePdfPath!);
+    }
   }
 
   /// 隐藏 / 取消隐藏（第 13 条）：只改标记，不动记录与照片。
@@ -278,14 +284,15 @@ class DocumentRepository {
     return photo;
   }
 
-  /// 从相册多选 [maxCount] 张照片并入库；用户取消返回空列表。
+  /// 从相册多选照片并入库；用户取消返回空列表。
+  /// 照片数量不设上限。
   /// [firstIndex] 为本次第一张照片的序号（用于“正面/反面/照片 N”标注）。
   Future<List<DocumentPhoto>> addPhotosFromGallery(
-      String documentId, int firstIndex,
-      {required int maxCount}) async {
+    String documentId,
+    int firstIndex,
+  ) async {
     final photos = await _photos.pickMultipleFromGalleryToSandbox(
-        documentId, firstIndex,
-        maxCount: maxCount);
+        documentId, firstIndex);
     for (final photo in photos) {
       await _db.insertPhoto(photo);
     }
@@ -312,5 +319,6 @@ class DocumentRepository {
     await _notifications.cancelAll();
     await _db.deleteAll();
     await _photos.deleteAllFiles();
+    await _photos.deleteAllSourcePdfFiles();
   }
 }

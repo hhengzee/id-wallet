@@ -186,18 +186,116 @@ double _crossLineConfidence(List<OcrLine> lines, String matched) {
   return (value: found.value.toUpperCase(), confidence: found.confidence);
 }
 
-/// 查找银行卡号：16 / 18 / 19 位连续数字（卡面常以 4 位一组分隔）。
-/// 只接受用户确认的三种长度；17 位等其他长度的数字串不算卡号
-/// （避免把日期、流水号等杂散数字拼进来）。
-({String value, double confidence})? findBankCardNumber(List<OcrLine> lines) {
+/// Vision 读浮雕数字时的常见单字误读：字母与数字的易混对。
+/// 纠正后必须通过 Luhn 才收，且每串最多纠 2 个字符——不猜号。
+const Map<String, String> _digitConfusions = {
+  'l': '1',
+  'L': '1',
+  'I': '1',
+  'O': '0',
+  'o': '0',
+  'S': '5',
+  's': '5',
+  'B': '8',
+  'b': '8',
+  'G': '6',
+  'g': '6',
+  'Z': '2',
+  'z': '2',
+};
+
+/// 一行去掉空格/连字符后是否只剩纯数字；是则返回数字串，否则 null。
+String? _digitsOnly(String text) {
+  final compact = text.replaceAll(RegExp(r'[\s\-]'), '');
+  if (compact.isEmpty) return null;
+  if (!RegExp(r'^\d+$').hasMatch(compact)) return null;
+  return compact;
+}
+
+/// 把含易混字母的数字串纠成纯数字；含其他字母、或纠错超过 2 个、
+/// 或一个字母都没纠时返回 null。只做一对一映射，不猜：
+/// 调用方须再过 Luhn（见 [_bankCardCandidates]）。
+String? _correctConfusedDigits(String run) {
+  var corrections = 0;
+  var corrected = false;
+  final buf = StringBuffer();
+  for (var i = 0; i < run.length; i++) {
+    final ch = run[i];
+    final code = ch.codeUnitAt(0);
+    if (code >= 0x30 && code <= 0x39) {
+      buf.write(ch);
+      continue;
+    }
+    final mapped = _digitConfusions[ch];
+    if (mapped == null) return null;
+    corrections++;
+    if (corrections > 2) return null;
+    corrected = true;
+    buf.write(mapped);
+  }
+  if (!corrected) return null;
+  return buf.toString();
+}
+
+/// 从一组识别行里提取银行卡号候选（值 + 置信度），按可信度排序：
+/// 1. 单行连续数字串（现有行为，16/18/19 位）；
+/// 2. 相邻两行纯数字行的拼接——浮雕数字对比度低时 Vision 可能把
+///    16 位卡号断成两行（如上行 '4111 1111'、下行 '1111 1111'）；
+///    只拼首行 4/8/12 位、合计 16/18/19 位的，日期、流水号等
+///    带符号的行不会被拼进来；
+/// 3. 含 1~2 个易混字母的数字串，纠正后须通过 Luhn 才收。
+/// 只做候选提取，不决定取舍；调用方按需取首个或排序取最优。
+Iterable<({String value, double confidence})> _bankCardCandidates(
+  List<OcrLine> lines,
+) sync* {
+  // 1. 单行连续数字串。
   for (final line in lines) {
     final text = normalizeLine(line.text);
     final compact = text.replaceAll(RegExp(r'[\s\-]'), '');
-    final m = RegExp(r'\d{16,19}').firstMatch(compact);
-    if (m == null) continue;
-    final digits = m.group(0)!;
-    if (!validBankCardLengths.contains(digits.length)) continue;
-    return (value: digits, confidence: line.confidence);
+    for (final m in RegExp(r'\d{16,19}').allMatches(compact)) {
+      final digits = m.group(0)!;
+      if (!validBankCardLengths.contains(digits.length)) continue;
+      yield (value: digits, confidence: line.confidence);
+    }
+  }
+  // 2. 相邻两行纯数字行的拼接。
+  for (var i = 0; i + 1 < lines.length; i++) {
+    final a = _digitsOnly(normalizeLine(lines[i].text));
+    final b = _digitsOnly(normalizeLine(lines[i + 1].text));
+    if (a == null || b == null) continue;
+    if (a.length != 4 && a.length != 8 && a.length != 12) continue;
+    final joined = a + b;
+    if (!validBankCardLengths.contains(joined.length)) continue;
+    final confidence = lines[i].confidence < lines[i + 1].confidence
+        ? lines[i].confidence
+        : lines[i + 1].confidence;
+    yield (value: joined, confidence: confidence);
+  }
+  // 3. 易混字母纠正（须通过 Luhn）。
+  for (final line in lines) {
+    final text = normalizeLine(line.text);
+    final compact = text.replaceAll(RegExp(r'[\s\-]'), '');
+    for (final m in RegExp(r'[0-9lLIOoSsBbGgZz]{16,19}')
+        .allMatches(compact)) {
+      final run = m.group(0)!;
+      if (!validBankCardLengths.contains(run.length)) continue;
+      final corrected = _correctConfusedDigits(run);
+      if (corrected == null) continue;
+      if (!validBankCardLengths.contains(corrected.length)) continue;
+      if (!luhnCheck(corrected)) continue;
+      yield (value: corrected, confidence: line.confidence);
+    }
+  }
+}
+
+/// 查找银行卡号：16 / 18 / 19 位连续数字（卡面常以 4 位一组分隔）。
+/// 只接受用户确认的三种长度；17 位等其他长度的数字串不算卡号
+/// （避免把日期、流水号等杂散数字拼进来）。
+/// 容忍两种浮雕误读（见 [_bankCardCandidates]）：卡号被断成两行时
+/// 拼相邻纯数字行；个别数字被读成易混字母时纠正后过 Luhn 才收。
+({String value, double confidence})? findBankCardNumber(List<OcrLine> lines) {
+  for (final candidate in _bankCardCandidates(lines)) {
+    return candidate;
   }
   return null;
 }
@@ -206,6 +304,9 @@ double _crossLineConfidence(List<OcrLine> lines, String matched) {
 /// 里汇总银行卡号候选串，挑最好的一个：
 ///
 /// - 只收 16 / 18 / 19 位的数字串；
+/// - 候选来源见 [_bankCardCandidates]：单行数字串、相邻两行纯数字行
+///   的拼接、以及纠正后过 Luhn 的易混字母串（每串最多纠 2 个字符，
+///   纠正结果须通过 Luhn，不猜号）；
 /// - 优先同时满足“已知卡组织 BIN 前缀 + Luhn 通过”的候选
 ///   （如银联 62 开头且 Luhn 通过）；
 /// - 其次 Luhn 通过的候选；再次 BIN 已知的候选；
@@ -216,22 +317,15 @@ double _crossLineConfidence(List<OcrLine> lines, String matched) {
 /// 多路汇总 + BIN + Luhn 双重筛选，让正确的候选胜出。
 ///
 /// [attempts] 按“可信程度”排序不作要求；每路是一次识别的全部行。
-/// 只接受 OCR 实际输出的候选串，不做单字纠错、不“猜”号码。
 ({String value, double confidence})? pickBestBankCardNumber(
   List<List<OcrLine>> attempts,
 ) {
   final seen = <String>{};
   final candidates = <({String value, double confidence})>[];
   for (final lines in attempts) {
-    for (final line in lines) {
-      final text = normalizeLine(line.text);
-      final compact = text.replaceAll(RegExp(r'[\s\-]'), '');
-      for (final m in RegExp(r'\d{16,19}').allMatches(compact)) {
-        final digits = m.group(0)!;
-        if (!validBankCardLengths.contains(digits.length)) continue;
-        if (!seen.add(digits)) continue;
-        candidates.add((value: digits, confidence: line.confidence));
-      }
+    for (final candidate in _bankCardCandidates(lines)) {
+      if (!seen.add(candidate.value)) continue;
+      candidates.add(candidate);
     }
   }
   if (candidates.isEmpty) return null;

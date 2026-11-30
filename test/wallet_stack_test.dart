@@ -23,10 +23,17 @@ import 'package:image/image.dart' as img;
 /// 见 wallet_stack.dart 的 _carouselPitch 注释）。
 
 // 卡片标题恒为类型名（第 3 条修订）：三张测试卡用不同类型区分定位。
-DocumentRecord fakeDoc(String id, String typeId) => DocumentRecord(
+DocumentRecord fakeDoc(
+  String id,
+  String typeId, {
+  String number = '',
+  Map<String, String> fields = const {},
+}) => DocumentRecord(
   id: id,
   typeId: typeId,
   label: '测试证件',
+  number: number,
+  fields: fields,
   createdAt: DateTime(2026, 1, 1),
   updatedAt: DateTime(2026, 1, 1),
 );
@@ -82,6 +89,8 @@ class _HarnessState extends State<_Harness> {
             typeName: (typeId) => switch (typeId) {
               'bank_card' => '银行卡',
               'passport' => '护照',
+              'household' => '户口本',
+              'insurance' => '保险',
               _ => '身份证',
             },
             typeIcon: (_) => 'id_card',
@@ -827,6 +836,81 @@ void main() {
       await tester.pumpAndSettle();
       expect(reordered, ['b', 'a', 'c']);
       expect(topOf(tester, '银行卡'), lessThan(topOf(tester, '身份证')));
+    });
+
+    testWidgets('长按排序落位：被拖卡的卡身跟落位弹簧一起收进槽位、不跳变', (tester) async {
+      // 根因（录屏 f2e67920）：松手前被拖的卡画在最上层、全高可见，
+      // 落位弹簧只动它的顶边；弹簧结束清掉拖动标记的那一帧，下方
+      // 卡片才瞬间盖住卡身——修复前探针实测可见底边一帧跌 144px
+      // （256→112）。修法：落位期间用同一根弹簧的归一化进度把卡身
+      // 从全高裁到最终露边（56），弹簧结束时裁剪已等于最终露边、
+      // 清标记不再产生可见变化。几何与真实首页一致（peekHeight 56）。
+      List<String>? reordered;
+      await pumpStack(
+        tester,
+        onReorder: (ids) => reordered = ids,
+        peekHeight: 56,
+      );
+
+      double clipHeightOf(String id) {
+        final transform = find.byWidgetPredicate(
+          (w) => w is Transform && w.key == ValueKey(id),
+        );
+        final clip = find.descendant(
+          of: transform,
+          matching: find.byType(ClipRect),
+        );
+        if (clip.evaluate().isEmpty) return -1;
+        return tester.getSize(clip.first).height;
+      }
+
+      // 小步跟手往下拖 80px：跨过 28px 中线换到 1 号槽（槽顶 56）。
+      final center = tester.getCenter(find.text('身份证').first);
+      final gesture = await tester.startGesture(center);
+      await tester.pump(const Duration(milliseconds: 600));
+      for (var i = 0; i < 10; i++) {
+        await gesture.moveBy(const Offset(0, 8));
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      // 拖动跟手：卡顶基本在手指位置（补偿弹簧只剩约 2.6px 滞后）。
+      expect(cardTopOf(tester, 'a'), closeTo(80, 6));
+      // 拖动中不裁剪：卡身全高可见。
+      expect(clipHeightOf('a'), -1);
+      await gesture.up();
+
+      // 落位弹簧逐帧：可见底边 V = 卡顶 + 裁剪高度；裁剪消失后
+      // （落位完成）V = min(卡底, 下一张卡顶)。
+      double? prevV;
+      var maxJump = 0.0;
+      var sawClip = false;
+      var lastClip = 200.0;
+      for (var i = 0; i < 120 && reordered == null; i++) {
+        await tester.pump(const Duration(milliseconds: 16));
+        final topA = cardTopOf(tester, 'a');
+        final topC = cardTopOf(tester, 'c');
+        final clip = clipHeightOf('a');
+        final v = clip >= 0
+            ? topA + clip
+            : (topA + 200 < topC ? topA + 200 : topC);
+        if (prevV != null) {
+          final d = (v - prevV).abs();
+          if (d > maxJump) maxJump = d;
+        }
+        if (clip >= 0) {
+          sawClip = true;
+          lastClip = clip;
+        }
+        prevV = v;
+      }
+      expect(reordered, ['b', 'a', 'c']);
+      // 落位期间裁剪生效、最后收到最终露边 56。
+      expect(sawClip, isTrue);
+      expect(lastClip, closeTo(56, 2));
+      // 可见底边全程连续：单帧最大变化远小于修复前的一帧 144px。
+      expect(maxJump, lessThan(40));
+      await tester.pumpAndSettle();
+      expect(cardTopOf(tester, 'a'), closeTo(56, 2));
+      expect(cardTopOf(tester, 'c'), closeTo(112, 2));
     });
 
     group('v1.0.20 面板不透光 / 插入 / 回弹', () {
@@ -1823,6 +1907,57 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('123'), findsOneWidget);
       expect(find.text('•••'), findsNothing);
+    });
+  });
+
+  group('WalletStack 内容更新（改类型/号码后回首页即刷新）', () {
+    /// 复现：编辑页把户口本改成保险、保存后回首页，卡堆仍显示
+    /// 户口本、重启才变保险。根因是 WalletStack 的 _displayDocs
+    /// 只在 id 顺序变时才换新；同 id 改内容时一直留着旧记录。
+    testWidgets('同 id 改类型：卡片标题、配色记录与副标题都换新', (tester) async {
+      await tester.pumpWidget(
+        _Harness(docs: [fakeDoc('a', 'household')]),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('户口本'), findsOneWidget);
+
+      // 模拟首页 _load() 后父组件传来新记录：同 id、类型变保险。
+      await tester.pumpWidget(
+        _Harness(
+          docs: [
+            fakeDoc('a', 'insurance', fields: {'policy_name': '测试保单'}),
+          ],
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final card = find.byWidgetPredicate(
+        (w) => w is WalletCard && w.doc.id == 'a',
+      );
+      expect(card, findsOneWidget);
+      expect(
+        tester.widget<WalletCard>(card).doc.typeId,
+        'insurance',
+      );
+      expect(find.text('保险'), findsOneWidget);
+      expect(find.text('户口本'), findsNothing);
+      // 保险副标题取保单名称，也跟着换新。
+      expect(find.text('测试保单'), findsOneWidget);
+    });
+
+    testWidgets('同 id 改号码：副标题尾号跟着换', (tester) async {
+      await tester.pumpWidget(
+        _Harness(docs: [fakeDoc('a', 'id_card', number: '1111222233334444')]),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('尾号4444'), findsOneWidget);
+
+      await tester.pumpWidget(
+        _Harness(docs: [fakeDoc('a', 'id_card', number: '5555666677778888')]),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('尾号8888'), findsOneWidget);
+      expect(find.text('尾号4444'), findsNothing);
     });
   });
 }

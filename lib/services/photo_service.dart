@@ -15,22 +15,6 @@ import '../models/document.dart';
 import 'ocr/ocr_service.dart';
 import 'pdf_render_service.dart';
 
-/// 按证件类型的一次可上传照片上限：
-/// 身份证 / 护照 / 驾驶证 / 银行卡 / 社保卡各 2 张（正反面），
-/// 户口本、保险与自定义类型 10 张（多页；保单 PDF 可能多页）。
-const Map<String, int> maxPhotosByType = {
-  'id_card': 2,
-  'passport': 2,
-  'driver_license': 2,
-  'bank_card': 2,
-  'social_security': 2,
-  'household': 10,
-  'insurance': 10,
-};
-
-/// 某证件类型最多可添加几张照片（未列出的类型默认 10 张）。
-int maxPhotosForType(String typeId) => maxPhotosByType[typeId] ?? 10;
-
 /// 按照片序号给标注：0 正面、1 反面，其余“照片 N”。
 String photoLabelForIndex(int index) {
   if (index == 0) return '正面';
@@ -190,6 +174,10 @@ class PhotoService {
   @visibleForTesting
   static Directory? photosDirOverride;
 
+  /// 测试用：覆盖原 PDF 目录（生产代码始终用 path_provider）。
+  @visibleForTesting
+  static Directory? sourcePdfDirOverride;
+
   /// 存入数据库的相对路径形式：只留文件名。
   /// 旧绝对路径与 `photos/<uuid>.jpg` 形式的相对路径都归一化为文件名。
   static String toStoredPath(String path) => p.basename(path);
@@ -228,6 +216,70 @@ class PhotoService {
       await dir.create(recursive: true);
     }
     return dir;
+  }
+
+  /// 原 PDF 文件目录（第 15 条）：与 photos 分开放，避免清空照片时
+  /// 误删原 PDF；文件名同样只存相对名（`<uuid>.pdf`）。
+  Future<Directory> get _sourcePdfDir async {
+    if (sourcePdfDirOverride != null) return sourcePdfDirOverride!;
+    final appDir = await getApplicationDocumentsDirectory();
+    final dir = Directory(p.join(appDir.path, 'source_pdfs'));
+    if (!await dir.exists()) {
+      await dir.create(recursive: true);
+    }
+    return dir;
+  }
+
+  /// 把 PDF 原文件字节存入沙盒 source_pdfs/ 目录，返回存入数据库的
+  /// 相对文件名（`<uuid>.pdf`，与照片同款只存文件名做法）。
+  Future<String> savePdfBytesToSandbox(Uint8List bytes) async {
+    final dir = await _sourcePdfDir;
+    final fileName = '${_uuid.v4()}.pdf';
+    final target = File(p.join(dir.path, fileName));
+    await target.writeAsBytes(bytes);
+    return fileName;
+  }
+
+  /// 把库里存的原 PDF 路径（相对文件名，或旧的绝对路径）解析为
+  /// 当前沙盒下的绝对路径（与 resolvePhotoPath 同款规则）。
+  Future<String> resolveSourcePdfPath(String storedPath) async {
+    if (p.isAbsolute(storedPath)) {
+      if (await File(storedPath).exists()) return storedPath;
+    }
+    final dir = await _sourcePdfDir;
+    return p.join(dir.path, p.basename(storedPath));
+  }
+
+  /// 解析后的原 PDF 文件。
+  Future<File> resolveSourcePdfFile(String storedPath) async =>
+      File(await resolveSourcePdfPath(storedPath));
+
+  /// 解析后的原 PDF 文件是否存在。
+  Future<bool> sourcePdfFileExists(String storedPath) async =>
+      await (await resolveSourcePdfFile(storedPath)).exists();
+
+  /// 删除沙盒中的原 PDF 文件（忽略不存在的情况）。
+  Future<void> deleteSourcePdfFile(String storedPath) async {
+    try {
+      final file = await resolveSourcePdfFile(storedPath);
+      if (await file.exists()) {
+        await file.delete();
+      }
+    } catch (_) {
+      // 文件删除失败不阻塞数据库记录的删除。
+    }
+  }
+
+  /// 删除应用沙盒内全部原 PDF 文件（清空数据时使用）。
+  Future<void> deleteAllSourcePdfFiles() async {
+    try {
+      final dir = await _sourcePdfDir;
+      if (await dir.exists()) {
+        await dir.delete(recursive: true);
+      }
+    } catch (_) {
+      // 忽略。
+    }
   }
 
   /// 把 image_picker 得到的临时文件复制到应用沙盒 photos/ 目录，
@@ -303,16 +355,15 @@ class PhotoService {
   }
 
   /// 从相册多选并存入沙盒；用户取消返回空列表。
-  /// [maxCount] 为本次最多选几张（调用方按类型上限与已添加数算出剩余量传入，
-  /// image_picker 在 iOS 上用系统多选框限制可选数量）。
+  /// 照片数量不设上限（image_picker 不传 limit）。
   /// iCloud 原图需要下载：失败时抛 [PhotoAddFailure]（含 iCloud 指引），
   /// 不静默失败；已选中的前几张已存入沙盒，失败不回滚（调用方提示用户）。
   Future<List<DocumentPhoto>> pickMultipleFromGalleryToSandbox(
-      String documentId, int firstIndex,
-      {required int maxCount}) async {
+    String documentId,
+    int firstIndex,
+  ) async {
     try {
-      final picked = await _picker.pickMultiImage(
-          imageQuality: 85, limit: maxCount);
+      final picked = await _picker.pickMultiImage(imageQuality: 85);
       final photos = <DocumentPhoto>[];
       for (var i = 0; i < picked.length; i++) {
         photos.add(await copyToSandbox(
@@ -378,9 +429,11 @@ class PhotoService {
 
   /// 把 [pdfPath] 处的 PDF 各页渲染成图片并存入沙盒（第 7 条）：
   /// 每页一张 JPEG（2 倍点尺寸，足够 OCR），标注“第 N 页”，
-  /// 最多渲染 [maxCount] 页（调用方按类型上限与已添加数算出剩余量传入）。
-  /// 返回存入沙盒的照片列表与 PDF 总页数（总页数 > 导入页数时，
-  /// 调用方提示用户只导入了前几页）；渲染失败抛 [PhotoAddFailure]。
+  /// 全部页都导入、不截断（照片数量不设上限）。
+  /// 返回存入沙盒的照片列表、PDF 总页数与原 PDF 文件名
+  /// （第 15 条：渲染成功后把原 PDF 字节也存一份到 source_pdfs/，
+  /// 只存相对文件名）。
+  /// 渲染失败抛 [PhotoAddFailure]。
   ///
   /// v1.0.17 改走字节路线：先把文件读成字节，用
   /// [PdfRenderService.renderData] 内存渲染，不再把路径交给 pdfx——
@@ -389,12 +442,12 @@ class PhotoService {
   /// 处理（路径已给出却没有文件，就是还没下载到本机）；底层错误
   /// 经 debugPrint 记录类型与详情后由 [PhotoAddFailure.fromPickError]
   /// 翻译成具体文案，不再只给通用提示。
-  Future<({List<DocumentPhoto> photos, int totalPages})> importPdfPages(
+  Future<({List<DocumentPhoto> photos, int totalPages, String? sourcePdf})>
+      importPdfPages(
     String pdfPath,
     String documentId,
-    int firstIndex, {
-    required int maxCount,
-  }) async {
+    int firstIndex,
+  ) async {
     final file = File(pdfPath);
     if (!await file.exists()) {
       throw const PhotoAddFailure(
@@ -413,10 +466,7 @@ class PhotoService {
     }
     ({List<Uint8List> pages, int totalPages}) rendered;
     try {
-      rendered = await pdfRenderService.renderData(
-        bytes,
-        maxPages: maxCount,
-      );
+      rendered = await pdfRenderService.renderData(bytes);
     } catch (e) {
       debugPrint('PDF import failed: ${e.runtimeType}: $e');
       throw PhotoAddFailure.fromPickError(e);
@@ -428,6 +478,8 @@ class PhotoService {
         '这个 PDF 没有可识别的页面，请换一个 PDF 试试。',
       );
     }
+    // 第 15 条：渲染成功后再存原 PDF（渲染失败时不留孤儿文件）。
+    final sourcePdf = await savePdfBytesToSandbox(bytes);
     final photos = <DocumentPhoto>[];
     for (var i = 0; i < pages.length; i++) {
       photos.add(await saveBytesToSandbox(
@@ -436,7 +488,7 @@ class PhotoService {
         '第 ${firstIndex + i + 1} 页',
       ));
     }
-    return (photos: photos, totalPages: rendered.totalPages);
+    return (photos: photos, totalPages: rendered.totalPages, sourcePdf: sourcePdf);
   }
 
   /// 把 [path] 处的图片按 [rect]（显示坐标下的像素矩形）裁剪后写回原文件，

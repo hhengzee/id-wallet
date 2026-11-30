@@ -78,6 +78,58 @@ void main() {
     test('号码和日期都没有时返回 null', () {
       expect(cardSubtitleFor(fakeDoc()), isNull);
     });
+
+    test('保险副标题显示保单名称，去掉全角括号段', () {
+      expect(
+        cardSubtitleFor(fakeDoc(
+          typeId: 'insurance',
+          expiryDate: DateTime(2026, 1, 31),
+          fields: const {'policy_name': '机动车商业保险保险单（电子保单）'},
+        )),
+        '机动车商业保险保险单',
+      );
+    });
+
+    test('保险副标题去掉半角括号段', () {
+      expect(
+        cardSubtitleFor(fakeDoc(
+          typeId: 'insurance',
+          fields: const {'policy_name': 'XX保险 (2025版)'},
+        )),
+        'XX保险',
+      );
+    });
+
+    test('保险没有保单名称时回落到日期逻辑', () {
+      expect(
+        cardSubtitleFor(fakeDoc(
+          typeId: 'insurance',
+          expiryDate: DateTime(2026, 1, 31),
+        )),
+        '2026年1月31日',
+      );
+    });
+
+    test('保险保单名称只有括号段时回落到日期逻辑', () {
+      expect(
+        cardSubtitleFor(fakeDoc(
+          typeId: 'insurance',
+          expiryDate: DateTime(2026, 1, 31),
+          fields: const {'policy_name': '（电子保单）'},
+        )),
+        '2026年1月31日',
+      );
+    });
+
+    test('非保险类型忽略保单名称字段，仍显示日期', () {
+      expect(
+        cardSubtitleFor(fakeDoc(
+          expiryDate: DateTime(2028, 9, 8),
+          fields: const {'policy_name': '机动车商业保险保险单（电子保单）'},
+        )),
+        '2028年9月8日',
+      );
+    });
   });
 
   testWidgets('卡片正面：左上角为类型名、副标题为尾号', (tester) async {

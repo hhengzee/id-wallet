@@ -23,6 +23,10 @@ class FakeLockAuth implements LockAuth {
   List<BiometricResult> results = [];
   int authenticateCalls = 0;
   bool pinOk = true;
+  bool hasPinValue = true;
+
+  @override
+  Future<bool> get hasPin async => hasPinValue;
 
   @override
   Future<BiometricKind> get biometricKind async => kind;

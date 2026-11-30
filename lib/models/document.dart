@@ -161,6 +161,7 @@ class DocumentRecord {
     this.memberId,
     this.hidden = false,
     this.deletedAt,
+    this.sourcePdfPath,
   });
 
   final String id;
@@ -200,6 +201,12 @@ class DocumentRecord {
   /// 软删除时间（第 14 条）：null 表示未删除；非 null 表示已放进
   /// “最近删除”，30 天内可恢复，逾期自动彻底删除。
   final DateTime? deletedAt;
+
+  /// 原 PDF 文件（第 15 条，DB v7）：上传的是 PDF 时，除渲染成的
+  /// 图片外，另存一份原 PDF 文件；只存相对文件名（与照片同款做法，
+  /// 见 PhotoService），null 表示没有原 PDF（图片上传、或 v7 之前
+  /// 导入的老记录）。
+  final String? sourcePdfPath;
 
   /// “最近删除”里还剩几天可恢复（按日期算）：当天删除剩 30 天，
   /// 第 30 天剩 0 天（当天过期、启动或打开列表时彻底删除）。
@@ -255,6 +262,7 @@ class DocumentRecord {
         'member_id': memberId,
         'hidden': hidden ? 1 : 0,
         'deleted_at': deletedAt?.millisecondsSinceEpoch,
+        'source_pdf_path': sourcePdfPath,
       };
 
   factory DocumentRecord.fromMap(Map<String, dynamic> map) {
@@ -309,6 +317,7 @@ class DocumentRecord {
       deletedAt: map['deleted_at'] == null
           ? null
           : DateTime.fromMillisecondsSinceEpoch(map['deleted_at'] as int),
+      sourcePdfPath: map['source_pdf_path'] as String?,
     );
   }
 
@@ -331,6 +340,8 @@ class DocumentRecord {
     bool? hidden,
     DateTime? deletedAt,
     bool clearDeletedAt = false,
+    String? sourcePdfPath,
+    bool clearSourcePdfPath = false,
   }) =>
       DocumentRecord(
         id: id,
@@ -349,6 +360,8 @@ class DocumentRecord {
         memberId: memberId ?? this.memberId,
         hidden: hidden ?? this.hidden,
         deletedAt: clearDeletedAt ? null : (deletedAt ?? this.deletedAt),
+        sourcePdfPath:
+            clearSourcePdfPath ? null : (sourcePdfPath ?? this.sourcePdfPath),
       );
 }
 

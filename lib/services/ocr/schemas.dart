@@ -81,6 +81,8 @@ const Map<String, List<FieldDef>> documentFieldSchemas = {
   // 隐藏无值的车牌行，见 DocumentEditScreen._structuredFields）。
   'insurance': [
     FieldDef(key: 'policy_name', label: '保单名称'),
+    // 保险单号：核心号码字段（接进 doc.number，见 numberFieldByType）。
+    FieldDef(key: 'policy_number', label: '保险单号', kind: FieldKind.number),
     FieldDef(key: 'insurer', label: '保险方'),
     FieldDef(key: 'insured', label: '被保险方'),
     FieldDef(key: 'insurance_period', label: '保险期', kind: FieldKind.period),
@@ -136,6 +138,7 @@ const Map<String, String> numberFieldByType = {
   'bank_card': 'card_number',
   'social_security': 'social_number',
   'household': 'household_number',
+  'insurance': 'policy_number',
 };
 
 /// 解析出的签发日期字段（按类型）映射到记录的 issueDate。

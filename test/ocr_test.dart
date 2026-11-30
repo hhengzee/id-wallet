@@ -292,6 +292,31 @@ void main() {
       expect(parsed.field('card_number')?.issue, '卡号校验未通过（Luhn）');
     });
 
+    test('卡号断成两行时拼接后解析（银色浮雕卡）', () {
+      // Visa 测试号，与任何真实卡号无关。
+      final parsed = parseOcr(
+        'bank_card',
+        lines([
+          '中国银行',
+          '4111 1111',
+          '1111 1111',
+          'VALID THRU 06/31',
+        ]),
+      );
+      expect(parsed.valueOf('card_number'), '4111111111111111');
+      expect(parsed.field('card_number')?.issue, isNull);
+    });
+
+    test('个别数字误读成易混字母时纠正后解析（银色浮雕卡）', () {
+      // Visa 测试号，与任何真实卡号无关；末位 l 是数字 1 的误读。
+      final parsed = parseOcr(
+        'bank_card',
+        lines(['中国银行', '4111 1111 1111 11l1']),
+      );
+      expect(parsed.valueOf('card_number'), '4111111111111111');
+      expect(parsed.field('card_number')?.issue, isNull);
+    });
+
     test('持卡人姓名不像名字时丢弃、不进字段（倒置误读的杂项，如“1”）', () {
       final parsed = parseOcr(
         'bank_card',
@@ -1036,6 +1061,37 @@ void main() {
       expect(best, isNull);
     });
 
+    test('卡号被断成两行时拼接（银色浮雕卡）', () {
+      // Visa 测试号，与任何真实卡号无关。
+      final best = pickBestBankCardNumber([
+        lines(['4111 1111', '1111 1111'], confidence: 0.9),
+      ]);
+      expect(best?.value, '4111111111111111');
+    });
+
+    test('个别数字读成易混字母时纠正后过 Luhn 才收', () {
+      // Visa 测试号，与任何真实卡号无关；末位 l 是数字 1 的误读。
+      final best = pickBestBankCardNumber([
+        lines(['4111 1111 1111 11l1'], confidence: 0.9),
+      ]);
+      expect(best?.value, '4111111111111111');
+    });
+
+    test('纠错超过 2 个字符时不收（不猜号）', () {
+      final best = pickBestBankCardNumber([
+        lines(['4111 1111 1111 1lll'], confidence: 0.9),
+      ]);
+      expect(best, isNull);
+    });
+
+    test('带符号的行不参与拼接', () {
+      // 下行带有效期符号，不是纯数字行，不拼。
+      final best = pickBestBankCardNumber([
+        lines(['4111 1111', '1111 1111 06/31'], confidence: 0.9),
+      ]);
+      expect(best, isNull);
+    });
+
     test('解析时汇总各路试认行选号，不只取最好的一路', () {
       final parsed = parseOcr(
         'bank_card',
@@ -1120,6 +1176,38 @@ void main() {
 
     test('只有银行名不够判银行卡', () {
       expect(detectDocumentType(['中国工商银行']), isNull);
+    });
+
+    test('只有印字、没有卡号时，银行名 + 信用卡 + VISA 即判银行卡', () {
+      // 银色浮雕卡：卡号读不到、 CREDIT 小字漏读时，剩下的印字信号
+      // 也要过 30 分门槛，不再 fallback 回身份证。
+      expect(
+        detectDocumentType([
+          '中国银行',
+          '长城环球通信用卡',
+          'VISA Platinum',
+          'ZHANG SAN',
+        ]),
+        'bank_card',
+      );
+    });
+
+    test('银行名带空格也算（Vision 常在汉字间插空格）', () {
+      expect(detectDocumentType(['中国 银行', 'CREDIT']), 'bank_card');
+    });
+
+    test('VALID THRU 与日期分行时有效期也算', () {
+      expect(
+        detectDocumentType(['中国银行', 'VALID THRU', '06/31']),
+        'bank_card',
+      );
+    });
+
+    test('只有信用卡 + VISA、没有银行名/卡号/有效期时仍无法判断', () {
+      expect(
+        detectDocumentType(['长城环球通信用卡', 'VISA Platinum']),
+        isNull,
+      );
     });
   });
 
@@ -1218,8 +1306,9 @@ void main() {
       expect(applied.expiryDate, DateTime(2027, 1, 1));
       expect(applied.issueDate, DateTime(2026, 1, 1));
       expect(applied.fields['policy_name'], '机动车交通事故责任强制保险');
-      // 保险没有固定号码字段，number 不填。
-      expect(applied.number, isEmpty);
+      // 保险单号接进证件号码（doc.number）。
+      expect(applied.number, '202600000001');
+      expect(applied.fields['policy_number'], '202600000001');
     });
 
     test('periodFieldKey：保险是 insurance_period，其余沿用 valid_period', () {
@@ -1329,8 +1418,9 @@ void main() {
       );
       expect(parsed.valueOf('insured'), '王五');
       expect(parsed.valueOf('plate_number'), '京C12345');
-      // 注：本行里不测保费——条款行“交付保险费”先命中会让
-      // _findPremium 落空（v1.0.18 遗留，不在本条范围内）。
+      // 注：条款行“交付保险费”曾先命中让 _findPremium 落空
+      // （v1.0.18 遗留）；现 _findPremium 跳过条款句，保费取到。
+      expect(parsed.valueOf('premium'), '3778.26元');
     });
 
     test('第 6 条 v1.0.21：独占一行的“住所”标签不当被保险方', () {
@@ -1417,6 +1507,247 @@ void main() {
         ]),
       );
       expect(parsed.valueOf('policy_name'), '机动车交通事故责任强制保险单');
+    });
+
+    test('交强险拆行：保险费合计拆三行、公司名断在地址行后，两栏都取到', () {
+      // 按交强险电子保单的表格拆行版式构造的假值 OCR 行：
+      // 保险费合计行拆成“标签 / 中文大写 / （¥：数字）其中救助基金”，
+      // 公司名中途断开、地址行插在两半之间。
+      final parsed = parseOcr(
+        'insurance',
+        lines([
+          '机动车交通事故责任强制保险单（电子保单）',
+          '保险单号AB202600000002',
+          '被保险人李四',
+          '号牌号码京A12345',
+          '保险费合计（人民币大写）：',
+          '壹仟贰佰叁拾肆元伍角陆分',
+          '（¥：1234.56元）其中救助基金（2%）¥：24.69元',
+          '保险期间自2026年03月01日00时00分起至2027年02月28日24时00分止',
+          '1、本合同的保险费为1234元，其中不含税价格为1164.15元，增值税额为70.41元。',
+          '公司名称：安平财产保险股份有限公 公司地址：浙江省杭州市西湖区文三路123号',
+          '司西湖支公司',
+          '客服/投诉热线：95519',
+        ]),
+      );
+      expect(parsed.valueOf('insurer'), '安平财产保险股份有限公司西湖支公司');
+      expect(parsed.valueOf('premium'), '1234.56元');
+      expect(parsed.valueOf('insured'), '李四');
+      expect(parsed.valueOf('plate_number'), '京A12345');
+      expect(parsed.valueOf('insurance_period'),
+          '2026年03月01日 — 2027年02月28日');
+    });
+
+    test('保险方：标签独占一行、公司名中途断开时拼全', () {
+      final parsed = parseOcr(
+        'insurance',
+        lines([
+          '机动车交通事故责任强制保险单（电子保单）',
+          '被保险人李四',
+          '保险期间自2026年03月01日00时00分起至2027年02月28日24时00分止',
+          '公司名称：',
+          '安平财产保险股份有限公 公司地址：浙江省杭州市西湖区文三路123号',
+          '司西湖支公司',
+        ]),
+      );
+      expect(parsed.valueOf('insurer'), '安平财产保险股份有限公司西湖支公司');
+    });
+
+    test('保险方：公司名断在地址行前、支公司在地址行后', () {
+      final parsed = parseOcr(
+        'insurance',
+        lines([
+          '机动车交通事故责任强制保险单（电子保单）',
+          '被保险人李四',
+          '公司名称：安平财产保险股份有限公',
+          '公司地址：浙江省杭州市西湖区文三路123号',
+          '司西湖支公司',
+          '客服/投诉热线：95519',
+        ]),
+      );
+      expect(parsed.valueOf('insurer'), '安平财产保险股份有限公司西湖支公司');
+    });
+
+    test('保险方：公司名带空格时正则兜底', () {
+      final parsed = parseOcr(
+        'insurance',
+        lines([
+          '机动车交通事故责任强制保险单（电子保单）',
+          '被保险人李四',
+          '安平财产保险 股份有限公司',
+          '保险期间2026年3月1日 至 2027年2月28日',
+        ]),
+      );
+      expect(parsed.valueOf('insurer'), '安平财产保险股份有限公司');
+    });
+
+    test('保费：总保险费独占一行、金额在下一行', () {
+      final parsed = parseOcr(
+        'insurance',
+        lines([
+          '机动车交通事故责任强制保险单（电子保单）',
+          '被保险人李四',
+          '总保险费',
+          '1234.56元',
+        ]),
+      );
+      expect(parsed.valueOf('premium'), '1234.56元');
+    });
+
+    test('保费：交付保险费条款句在前、总保险费在后', () {
+      final parsed = parseOcr(
+        'insurance',
+        lines([
+          '机动车交通事故责任强制保险单（电子保单）',
+          '被保险人李四',
+          '投保人应按期交付保险费，逾期未付的保险人有权解除合同。',
+          '总保险费： 665.00元',
+        ]),
+      );
+      expect(parsed.valueOf('premium'), '665.00元');
+    });
+
+    test('保费：金额行后的救助基金百分比不当保费', () {
+      final parsed = parseOcr(
+        'insurance',
+        lines([
+          '机动车交通事故责任强制保险单（电子保单）',
+          '被保险人李四',
+          '保险费合计（人民币大写）：壹仟贰佰叁拾肆元伍角陆分（¥：1234.56元）其中救助基金（2%）¥：24.69元',
+        ]),
+      );
+      expect(parsed.valueOf('premium'), '1234.56元');
+    });
+
+    test('保费：只有救助基金金额时留空、不把救助基金当保费', () {
+      final parsed = parseOcr(
+        'insurance',
+        lines([
+          '机动车交通事故责任强制保险单（电子保单）',
+          '被保险人李四',
+          '总保险费',
+          '其中救助基金（2%）¥：13.30元',
+        ]),
+      );
+      expect(parsed.field('premium'), isNull);
+    });
+
+    test('被保险方：条款名称表头不当被保险方，取到真名', () {
+      // 驾乘险页版式：被保险人标签后 3 行内出现承保险种表的
+      // “条款名称”栏头，真实人名在姓名/名称行。
+      final parsed = parseOcr(
+        'insurance',
+        lines([
+          '机动车交通事故责任强制保险单（电子保单）',
+          '被保险人',
+          '条款名称',
+          '姓名/名称 李四',
+          '保险期间2026年3月1日 至 2027年2月28日',
+          '号牌号码京A12345',
+        ]),
+      );
+      expect(parsed.valueOf('insured'), '李四');
+    });
+
+    test('被保险方：只有条款名称表头、没有姓名时留空', () {
+      final parsed = parseOcr(
+        'insurance',
+        lines([
+          '机动车交通事故责任强制保险单（电子保单）',
+          '被保险人',
+          '条款名称',
+          '保险期间2026年3月1日 至 2027年2月28日',
+        ]),
+      );
+      expect(parsed.field('insured'), isNull);
+    });
+  });
+
+  group('保险单号存入证件号码', () {
+    // 全部用虚构数字串，不含任何真实信息。
+    test('“保险单号”标签后的 22 位纯数字进 policy_number，且无校验问题', () {
+      final parsed = parseOcr(
+        'insurance',
+        lines([
+          '机动车交通事故责任强制保险单（电子保单）',
+          '保险单号： 1234567890123456789012',
+          '被保险人张三',
+          '保险期间2026年1月1日 至 2027年1月1日',
+        ]),
+      );
+      expect(parsed.valueOf('policy_number'), '1234567890123456789012');
+      expect(parsed.field('policy_number')?.issue, isNull);
+    });
+
+    test('“保单号”标签也认；数字带空格时去空格后取', () {
+      final parsed = parseOcr(
+        'insurance',
+        lines([
+          '机动车商业保险保险单（电子保单）',
+          '保单号： 1234 5678 9012 3456 7890 12',
+          '被保险人张三',
+        ]),
+      );
+      expect(parsed.valueOf('policy_number'), '1234567890123456789012');
+    });
+
+    test('applyParsedToRecord：保单号接进 doc.number', () {
+      final now = DateTime.now();
+      final doc = DocumentRecord(
+        id: '1',
+        typeId: 'insurance',
+        label: '保险',
+        createdAt: now,
+        updatedAt: now,
+      );
+      final parsed = parseOcr(
+        'insurance',
+        lines([
+          '机动车交通事故责任强制保险单（电子保单）',
+          '保险单号： 1234567890123456789012',
+          '被保险人张三',
+        ]),
+      );
+      final applied = applyParsedToRecord(doc, parsed);
+      expect(applied.number, '1234567890123456789012');
+      expect(applied.fields['policy_number'], '1234567890123456789012');
+      expect(numberFieldByType['insurance'], 'policy_number');
+      expect(coreCoveredFieldKeys('insurance'), contains('policy_number'));
+    });
+
+    test('无单号时 policy_number 与证件号码都留空', () {
+      final parsed = parseOcr(
+        'insurance',
+        lines([
+          '机动车交通事故责任强制保险单（电子保单）',
+          '被保险人张三',
+          '保险期间2026年1月1日 至 2027年1月1日',
+        ]),
+      );
+      expect(parsed.field('policy_number'), isNull);
+      final now = DateTime.now();
+      final doc = DocumentRecord(
+        id: '1',
+        typeId: 'insurance',
+        label: '保险',
+        createdAt: now,
+        updatedAt: now,
+      );
+      expect(applyParsedToRecord(doc, parsed).number, isEmpty);
+    });
+
+    test('旁边的号不认：投保确认码 / 业务流水号 / 参考号都不当保单号', () {
+      final parsed = parseOcr(
+        'insurance',
+        lines([
+          '机动车交通事故责任强制保险单（电子保单）',
+          '投保确认时间： 2026-01-21 15:09:57 收付确认时间： 2026-01-21 15:16:50',
+          '业务流水号： gstbcg20260578310121 参考号/支票号：',
+          '投保确认码： 02GPIC330026011648979810034247',
+          '被保险人张三',
+        ]),
+      );
+      expect(parsed.field('policy_number'), isNull);
     });
   });
 

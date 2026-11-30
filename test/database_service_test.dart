@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:id_wallet/models/document.dart';
 import 'package:id_wallet/services/database_service.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
@@ -378,6 +379,127 @@ void main() {
     expect(
       (await service.getAllDocuments()).map((d) => d.id).toList(),
       ['A', 'B'],
+    );
+  });
+
+  /// 建一个 v6 结构的库：v5 结构 + hidden / deleted_at 列，
+  /// 但 documents 表没有 source_pdf_path 列（v7 才加）。
+  Future<void> createV6Database(List<Map<String, Object?>> docs) async {
+    final db = await databaseFactory.openDatabase(
+      dbPath,
+      options: OpenDatabaseOptions(
+        version: 6,
+        onCreate: (db, version) async {
+          await db.execute('''
+            CREATE TABLE document_types (
+              id TEXT PRIMARY KEY,
+              name TEXT NOT NULL,
+              icon TEXT NOT NULL,
+              is_builtin INTEGER NOT NULL DEFAULT 0,
+              sort_order INTEGER NOT NULL DEFAULT 0
+            )
+          ''');
+          await db.execute('''
+            CREATE TABLE members (
+              id TEXT PRIMARY KEY,
+              name TEXT NOT NULL,
+              is_primary INTEGER NOT NULL DEFAULT 0,
+              created_at INTEGER NOT NULL
+            )
+          ''');
+          await db.execute('''
+            CREATE TABLE documents (
+              id TEXT PRIMARY KEY,
+              type_id TEXT NOT NULL,
+              label TEXT NOT NULL,
+              number TEXT NOT NULL DEFAULT '',
+              issue_date INTEGER,
+              expiry_date INTEGER,
+              notes TEXT NOT NULL DEFAULT '',
+              fields_json TEXT NOT NULL DEFAULT '{}',
+              ocr_text TEXT,
+              created_at INTEGER NOT NULL,
+              updated_at INTEGER NOT NULL,
+              sort_order INTEGER NOT NULL DEFAULT 0,
+              member_id TEXT,
+              hidden INTEGER NOT NULL DEFAULT 0,
+              deleted_at INTEGER,
+              FOREIGN KEY (type_id) REFERENCES document_types (id)
+            )
+          ''');
+          await db.execute('''
+            CREATE TABLE photos (
+              id TEXT PRIMARY KEY,
+              document_id TEXT NOT NULL,
+              path TEXT NOT NULL,
+              label TEXT NOT NULL DEFAULT '',
+              created_at INTEGER NOT NULL,
+              FOREIGN KEY (document_id) REFERENCES documents (id) ON DELETE CASCADE
+            )
+          ''');
+        },
+      ),
+    );
+    await db.insert('document_types', {
+      'id': 'id_card',
+      'name': '身份证',
+      'icon': 'id',
+      'is_builtin': 1,
+      'sort_order': 1,
+    });
+    await db.insert('document_types', {
+      'id': 'insurance',
+      'name': '保险',
+      'icon': 'insurance',
+      'is_builtin': 1,
+      'sort_order': 7,
+    });
+    for (final doc in docs) {
+      await db.insert('documents', doc);
+    }
+    await db.close();
+  }
+
+  test('v6 升级到 v7：加 source_pdf_path 列，老证件默认无原 PDF', () async {
+    await createV6Database([
+      docRow('A', 3000),
+      docRow('B', 2000),
+    ]);
+
+    final service = DatabaseService.instance;
+    final docs = await service.getAllDocuments();
+    expect(docs.map((d) => d.id), ['A', 'B']);
+    expect(docs.every((d) => d.sourcePdfPath == null), isTrue);
+
+    // 新字段可写入、读回一致。
+    final now = DateTime.now();
+    await service.insertDocument(DocumentRecord(
+      id: 'C',
+      typeId: 'insurance',
+      label: '保险',
+      createdAt: now,
+      updatedAt: now,
+      sourcePdfPath: 'abc123.pdf',
+    ));
+    expect(
+      (await service.getDocument('C'))?.sourcePdfPath,
+      'abc123.pdf',
+    );
+
+    // 模拟重启再打开一次：v7 迁移幂等，不重复加列、不报错，老证件还在。
+    final db = await service.database;
+    await db.close();
+    service.debugReset();
+    // 三个证件的 sort_order 都是 0（未手动排序），getAllDocuments 按
+    // sort_order ASC、updated_at DESC 排：刚写入的 C（updated_at 最新）
+    // 在最前，A（3000）先于 B（2000）。
+    expect(
+      (await service.getAllDocuments()).map((d) => d.id).toList(),
+      ['C', 'A', 'B'],
+    );
+    expect(
+      (await service.getDocument('C'))?.sourcePdfPath,
+      'abc123.pdf',
     );
   });
 

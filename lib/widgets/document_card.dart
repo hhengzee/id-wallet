@@ -35,12 +35,29 @@ IconData iconForType(String iconKey) {
 /// - 银行卡：银行名＋卡类（第 4 条，如“招商银行储蓄卡”）；只有银行名
 ///   时只显示银行名，只有卡类时只显示卡类；两者都没有时显示“尾号XXXX”
 ///   兜底；号码也没有时返回 null（不占位置）。
+/// - 保险：保单名称（去掉括号段，如“机动车商业保险保险单（电子保单）”
+///   显示为“机动车商业保险保险单”）；没有保单名称时回落到有效期逻辑。
 /// - 其他证件显示有效期（起止都有时 “2020.09-2023.06”，只有截止时 “2028-09-08”）；
 /// - 号码和日期都没有时返回 null（不占位置）。
 ///
 /// 副标题只在展开态显示（第 9 条 v1.0.18）→ 第 4 条 v1.0.19 改为全览
 /// 和展开都显示：用户靠它分辨不同的卡，折叠露出态不再只显示大字。
 /// 由调用方传 [WalletCard.showSubtitle]，首页现在恒传 true。
+/// 去掉名称里的括号段：全角（）、半角 ()，含括号内的空格；循环去掉
+/// 直到没有成对括号为止（可处理多段与嵌套），再把多余空白并成一格。
+/// 如“机动车商业保险保险单（电子保单）”→“机动车商业保险保险单”。
+String _stripParenthetical(String text) {
+  final fullWidth = RegExp(r'（[^（）]*）');
+  final halfWidth = RegExp(r'\([^()]*\)');
+  var result = text;
+  var previous = '';
+  while (previous != result) {
+    previous = result;
+    result = result.replaceAll(fullWidth, '').replaceAll(halfWidth, '');
+  }
+  return result.replaceAll(RegExp(r'\s+'), ' ').trim();
+}
+
 String? cardSubtitleFor(DocumentRecord doc) {
   final number = doc.number.trim();
   final start = validityStartOf(
@@ -57,6 +74,10 @@ String? cardSubtitleFor(DocumentRecord doc) {
       return '尾号${number.substring(number.length - 4)}';
     }
     return null;
+  }
+  if (doc.typeId == 'insurance') {
+    final policyName = _stripParenthetical(doc.fields['policy_name'] ?? '');
+    if (policyName.isNotEmpty) return policyName;
   }
   if (start != null && end != null) {
     return formatDateText('${_yearMonth(start)}-${_yearMonth(end)}');

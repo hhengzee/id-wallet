@@ -10,10 +10,13 @@ import 'package:pdfx/pdfx.dart';
 /// 文件路径——iOS 上文件选择器给的是临时副本路径，路径失效或
 /// 安全域问题都会让原生侧打不开文件；字节直接进内存渲染（pdfx
 /// 的 openData → CGDataProvider），不依赖任何路径。
+///
+/// [maxPages] 为 null 时渲染全部页（照片数量不设上限，见
+/// PhotoService.importPdfPages）；传了数字时最多渲染那么多页。
 abstract class PdfRenderer {
   Future<({List<Uint8List> pages, int totalPages})> renderData(
     Uint8List data, {
-    required int maxPages,
+    int? maxPages,
     double scale = 2.0,
   });
 }
@@ -29,13 +32,15 @@ class PdfxPdfRenderer implements PdfRenderer {
   @override
   Future<({List<Uint8List> pages, int totalPages})> renderData(
     Uint8List data, {
-    required int maxPages,
+    int? maxPages,
     double scale = 2.0,
   }) async {
     final document = await PdfDocument.openData(data);
     try {
       final totalPages = document.pagesCount;
-      final count = totalPages < maxPages ? totalPages : maxPages;
+      final count = maxPages == null
+          ? totalPages
+          : (totalPages < maxPages ? totalPages : maxPages);
       final pages = <Uint8List>[];
       for (var i = 1; i <= count; i++) {
         final page = await document.getPage(i);
@@ -70,7 +75,7 @@ class PdfRenderService {
 
   Future<({List<Uint8List> pages, int totalPages})> renderData(
     Uint8List data, {
-    required int maxPages,
+    int? maxPages,
     double scale = 2.0,
   }) =>
       _renderer.renderData(data, maxPages: maxPages, scale: scale);

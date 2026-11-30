@@ -28,6 +28,12 @@ String? detectDocumentType(List<String> lines) {
 
   bool contains(String needle) => joined.contains(needle);
 
+  // 全文去空白拼接：Vision 常在汉字间插空格（“中国 银行”“信用 卡”），
+  // 中文关键词用去空白后的文本匹配，否则整词会被空格拆散而漏检。
+  // 去空白只会拼接、不会拆散已有连续子串，所以它是 contains 的超集。
+  final compactJoined = joined.replaceAll(RegExp(r'\s+'), '');
+  bool containsCompact(String needle) => compactJoined.contains(needle);
+
   // 合法 18/15 位身份证号（各类型共用）。
   final idHit = findIdNumber(ocrLines);
   final hasValidId =
@@ -73,27 +79,48 @@ String? detectDocumentType(List<String> lines) {
     '上海银行',
     '北京银行',
   ];
-  final hasBankName = bankNames.any(joined.contains);
+  final hasBankName = bankNames.any(compactJoined.contains);
 
   // MM/YY 有效期：含“有效”或“VALID”的行里出现月/年（如 09/28、
   // VALID THRU 01/33）。卡面英文 VALID THRU 不含“有效”，以前漏检。
+  // 标签与日期常在相邻两行（卡面小字分行印，如 VALID THRU 一行、
+  // 日期在下一行）：标签行的下一行也算。
   var hasMonthYearExpiry = false;
-  for (final text in normalized) {
+  final monthYearPattern = RegExp(r'\b(0[1-9]|1[0-2])[/\-](\d{2})\b');
+  for (var i = 0; i < normalized.length; i++) {
+    final text = normalized[i];
     if (!text.contains('有效') &&
         !text.toUpperCase().contains('VALID')) {
       continue;
     }
-    if (RegExp(r'\b(0[1-9]|1[0-2])[/\-](\d{2})\b').hasMatch(text)) {
+    if (monthYearPattern.hasMatch(text) ||
+        (i + 1 < normalized.length &&
+            monthYearPattern.hasMatch(normalized[i + 1]))) {
       hasMonthYearExpiry = true;
       break;
     }
   }
 
-  // 银行卡面信号：银联 / UnionPay / 借记卡 / 信用卡字样。
-  final hasCardSignal = contains('银联') ||
+  // 银行卡面信号：银联 / UnionPay / 借记卡 / 信用卡 / 储蓄卡 / 贷记卡
+  // 字样，或卡组织标志（VISA / 万事达 / JCB / 运通等）字样。
+  // 中文词用去空白文本匹配（“信用 卡”也要算）；注释里原先写的
+  // “借记卡 / 信用卡”字样代码里其实没查——银色浮雕卡常只读到
+  // 印字、读不到卡号时，这 10 分就是过不过 30 分门槛的关键。
+  final hasCardSignal = containsCompact('银联') ||
+      containsCompact('借记卡') ||
+      containsCompact('信用卡') ||
+      containsCompact('储蓄卡') ||
+      containsCompact('贷记卡') ||
       upperJoined.contains('UNIONPAY') ||
       upperJoined.contains('DEBIT') ||
-      upperJoined.contains('CREDIT');
+      upperJoined.contains('CREDIT') ||
+      upperJoined.contains('VISA') ||
+      upperJoined.contains('MASTERCARD') ||
+      upperJoined.contains('JCB') ||
+      upperJoined.contains('AMEX') ||
+      upperJoined.contains('AMERICAN EXPRESS') ||
+      upperJoined.contains('DISCOVER') ||
+      upperJoined.contains('DINERS');
 
   // MRZ 行（以 P<CHN 开头）。
   final hasMrz = normalized.any(
@@ -132,9 +159,11 @@ String? detectDocumentType(List<String> lines) {
   scores['driver_license'] = driverLicense;
 
   // 银行卡：Luhn 通过的卡号 50 分；Luhn 没过但有 16/18/19 位数字串
-  // 时给 25 分（误读不等于不是卡）；银行名 20 分；有效期 10 分；
-  // 银联/借记/信用卡字样 10 分。银行名 + 数字串即 45 分，过 30 分
-  // 门槛——卡号读错也不再 fallback 回身份证。
+  // 时给 25 分（误读不等于不是卡）；银行名 20 分（去空白匹配，
+  // “中国 银行”也算）；有效期 10 分（VALID 标签行与日期可分行）；
+  // 银联/借记/信用卡/卡组织标志字样 10 分。银行名 + 数字串即 45 分，
+  // 过 30 分门槛——卡号读错也不再 fallback 回身份证；只有印字、
+  // 没有卡号时，银行名 + 信用卡 + VISA 也有 40 分，同样过门槛。
   var bankCard = 0;
   if (hasValidBankCard) {
     bankCard += 50;

@@ -17,11 +17,11 @@ import 'package:uuid/uuid.dart';
 
 /// 第 11 条：所有证件类型都可以上传 PDF。
 ///
-/// - 非保险类型（身份证/银行卡等）的编辑页“添加照片”弹层里出现
+/// - 非保险类型（身份证/银行卡等）的编辑页“添加”弹层里出现
 ///   “上传 PDF”入口；保险仍显示“上传 PDF 保单”。
-/// - 入口副标题按各类型照片上限显示本次最多可导入的页数
-///   （身份证/银行卡 2 页，保险 10 页），PDF 页按张数计入上限。
-/// - 已达上限时点 PDF 入口，提示该类型最多添加 N 张照片。
+/// - 入口副标题只写“每页转为图片识别”，不写页数上限：
+///   照片数量不设上限，PDF 全部页都导入。
+/// - 已有 2 张照片的身份证再点 PDF 入口，不再提示上限。
 ///
 /// 与 home_screen_test.dart 同样的原因用 LiveTestWidgetsFlutterBinding
 /// （真实时间）：widget 测试默认的 FakeAsync 区里真实数据库的
@@ -78,8 +78,8 @@ void main() {
       label: '保险',
       memberId: primary.id,
     );
-    // 已满 2 张照片的身份证：上限用例的种子（文件本身不存在，
-    // PhotoImage 会显示缺失占位，不影响上限判断）。
+    // 已有 2 张照片的身份证：不限量用例的种子（文件本身不存在，
+    // PhotoImage 会显示缺失占位，不影响张数显示）。
     fullIdCardDoc = await repo.create(
       typeId: 'id_card',
       label: '身份证',
@@ -104,7 +104,7 @@ void main() {
         .setMockMethodCallHandler(timezoneChannel, null);
   });
 
-  /// 打开编辑页并点“添加照片”，停在底部弹层。
+  /// 打开编辑页并点“添加”，停在底部弹层。
   Future<void> openAddPhotoSheet(
     WidgetTester tester, {
     DocumentRecord? doc,
@@ -113,36 +113,43 @@ void main() {
       MaterialApp(home: DocumentEditScreen(doc: doc)),
     );
     await tester.pumpAndSettle();
-    await tester.tap(find.text('添加照片'));
+    await tester.tap(find.text('添加'));
     await tester.pumpAndSettle();
   }
 
-  testWidgets('新建身份证：弹层出现“上传 PDF”，本次最多 2 页', (tester) async {
+  testWidgets('新建身份证：弹层出现“上传 PDF”，副标题不再写页数上限',
+      (tester) async {
     await openAddPhotoSheet(tester);
     expect(find.text('上传 PDF'), findsOneWidget);
-    expect(find.text('每页转为图片识别，本次最多 2 页'), findsOneWidget);
+    expect(find.text('每页转为图片识别'), findsOneWidget);
     expect(find.text('上传 PDF 保单'), findsNothing);
   });
 
-  testWidgets('银行卡编辑页：出现“上传 PDF”，本次最多 2 页', (tester) async {
+  testWidgets('银行卡编辑页：出现“上传 PDF”，副标题不再写页数上限',
+      (tester) async {
     await openAddPhotoSheet(tester, doc: bankCardDoc);
     expect(find.text('上传 PDF'), findsOneWidget);
-    expect(find.text('每页转为图片识别，本次最多 2 页'), findsOneWidget);
+    expect(find.text('每页转为图片识别'), findsOneWidget);
     expect(find.text('上传 PDF 保单'), findsNothing);
   });
 
-  testWidgets('保险编辑页：仍显示“上传 PDF 保单”，本次最多 10 页',
+  testWidgets('保险编辑页：仍显示“上传 PDF 保单”，副标题不再写页数上限',
       (tester) async {
     await openAddPhotoSheet(tester, doc: insuranceDoc);
     expect(find.text('上传 PDF 保单'), findsOneWidget);
-    expect(find.text('每页转为图片识别，本次最多 10 页'), findsOneWidget);
+    expect(find.text('每页转为图片识别'), findsOneWidget);
   });
 
-  testWidgets('身份证已满 2 张：点“上传 PDF”提示上限', (tester) async {
+  testWidgets('身份证已有 2 张照片：不再提示上限，只显示已添加张数',
+      (tester) async {
+    await tester.pumpWidget(
+      MaterialApp(home: DocumentEditScreen(doc: fullIdCardDoc)),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('已添加 2 张'), findsOneWidget);
+    expect(find.text('该类型最多添加 2 张照片'), findsNothing);
     await openAddPhotoSheet(tester, doc: fullIdCardDoc);
     expect(find.text('上传 PDF'), findsOneWidget);
-    await tester.tap(find.text('上传 PDF'));
-    await tester.pumpAndSettle();
-    expect(find.text('该类型最多添加 2 张照片'), findsOneWidget);
+    expect(find.textContaining('本次最多'), findsNothing);
   });
 }

@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -96,16 +98,6 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
   }
 
   Future<void> _addPhoto() async {
-    // 按证件类型限量：身份证等 2 张、户口本 10 张；到上限时明确提示。
-    final max = maxPhotosForType(_doc.typeId);
-    final remaining = max - _photos.length;
-    if (remaining <= 0) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('$_typeName最多添加 $max 张照片')),
-      );
-      return;
-    }
     final kind = await showModalBottomSheet<ImageSourceKind>(
       context: context,
       builder: (context) => SafeArea(
@@ -121,7 +113,6 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
             ListTile(
               leading: const Icon(Icons.photo_library_outlined),
               title: const Text('从相册选择'),
-              subtitle: Text('本次最多选 $remaining 张'),
               onTap: () =>
                   Navigator.of(context).pop(ImageSourceKind.gallery),
             ),
@@ -156,7 +147,6 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
       pick: () => _repo.addPhotosFromGallery(
         _doc.id,
         _photos.length,
-        maxCount: remaining,
       ),
     );
     await _load();
@@ -206,6 +196,25 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
           builder: (_) => DocumentEditScreen(doc: _doc)),
     );
     _load();
+  }
+
+  /// 分享原 PDF（第 15 条）：调起系统分享菜单，用户可在里面选
+  /// “图书”/“文件”等打开查看，或发给别人；没有原 PDF 的证件
+  /// 不显示入口。文件已不在本机时明确提示，不静默无反应。
+  Future<void> _shareSourcePdf() async {
+    final stored = _doc.sourcePdfPath;
+    if (stored == null) return;
+    final path = await PhotoService.instance.resolveSourcePdfPath(stored);
+    if (!mounted) return;
+    final exists = await File(path).exists();
+    if (!mounted) return;
+    if (!exists) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('原 PDF 文件已不在本机')),
+      );
+      return;
+    }
+    await PhotoShare.sharePhotos(context, [path], subject: '原 PDF');
   }
 
   /// 复制一段文字到剪贴板并提示。
@@ -416,12 +425,15 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
                 Row(
                   children: [
                     Text(
-                      '证件照片',
-                      style: AppText.headline(context),
+                      '证件上传',
+                      // 与右侧“添加”按钮字号对齐到同一大小。
+                      style: AppText.headline(context).copyWith(
+                        fontSize: kPhotoSectionFontSize,
+                      ),
                     ),
                     const Spacer(),
                     Text(
-                      '最多 ${maxPhotosForType(_doc.typeId)} 张 · 已添加 ${_photos.length} 张',
+                      '已添加 ${_photos.length} 张',
                       style: theme.textTheme.bodySmall?.copyWith(
                         color: theme.colorScheme.onSurfaceVariant,
                       ),
@@ -430,7 +442,12 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
                     FilledButton.tonalIcon(
                       onPressed: _addPhoto,
                       icon: const Icon(Icons.add_a_photo_outlined),
-                      label: const Text('添加照片'),
+                      label: const Text(
+                        '添加',
+                        style: TextStyle(
+                          fontSize: kPhotoSectionFontSize,
+                        ),
+                      ),
                     ),
                   ],
                 ),
@@ -493,6 +510,29 @@ class _DocumentDetailScreenState extends State<DocumentDetailScreen> {
                       );
                     },
                   ),
+                // 第 15 条：原 PDF 入口（只在上传过 PDF 的证件上显示）。
+                // 渲染图仍是证件照片；原 PDF 走系统分享菜单打开或分享。
+                if (_doc.sourcePdfPath != null) ...[
+                  const SizedBox(height: 16),
+                  GlassContainer(
+                    borderRadius: 14,
+                    blurSigma: 14,
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 16, vertical: 8),
+                    child: Row(
+                      children: [
+                        const Icon(Icons.picture_as_pdf_outlined),
+                        const SizedBox(width: 12),
+                        const Expanded(child: Text('原 PDF 文件')),
+                        FilledButton.tonalIcon(
+                          onPressed: _shareSourcePdf,
+                          icon: const Icon(Icons.share_outlined),
+                          label: const Text('分享'),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
               ],
             ),
           // 顶部悬浮玻璃长条（第 10 条）：浮在内容上方，滚动时不动。

@@ -262,6 +262,11 @@ class _WalletStackState extends State<WalletStack>
   double _grabSlotTop = 0;
   bool _reorderSettling = false;
 
+  /// 落位弹簧起跑时的余量（松手瞬间“当前屏上位置 − 新槽位”，即
+  /// [_reorderController] 的初值）。落位裁剪用它的归一化进度驱动
+  /// （见 [_positionedCard]）：与落位弹簧同一条曲线、同一时刻。
+  double _settleStartValue = 0;
+
   /// 排序进行中的本地顺序（父组件的 docs 是快照，拖动时先在本地换位）。
   late List<DocumentRecord> _displayDocs;
 
@@ -413,6 +418,22 @@ class _WalletStackState extends State<WalletStack>
           _lastVisualTop.remove(id);
         }
       }
+    } else {
+      // id 顺序没变、但内容变了（编辑页改了类型/名称/号码等）：
+      // _displayDocs 是本地快照，只比 id 顺序会一直留着旧记录，
+      // 卡片颜色与文案就停在旧类型上——改类型后回首页仍显示
+      // 户口本、重启才变保险，就是这个原因。按 id 原地换成新记录，
+      // 本地顺序不动（拖动排序进行中也不受影响）。
+      final fresh = {for (final d in widget.docs) d.id: d};
+      var contentChanged = false;
+      for (var i = 0; i < _displayDocs.length; i++) {
+        final updated = fresh[_displayDocs[i].id];
+        if (updated != null && !_sameContent(_displayDocs[i], updated)) {
+          _displayDocs[i] = updated;
+          contentChanged = true;
+        }
+      }
+      if (contentChanged) layoutChanged = true;
     }
     if (layoutChanged) _layoutGeneration++;
     final maxOffset = (_displayDocs.length - 1).clamp(0, 1 << 30).toDouble();
@@ -428,6 +449,36 @@ class _WalletStackState extends State<WalletStack>
     if (a.length != b.length) return false;
     for (var i = 0; i < a.length; i++) {
       if (a[i] != b[i]) return false;
+    }
+    return true;
+  }
+
+  /// 两条记录除 id/排序/时间戳外的内容是否一致（类型、名称、号码、
+  /// 字段、备注等）。id 顺序不变但内容变了时，didUpdateWidget
+  /// 靠它发现、把 _displayDocs 原地换新；updatedAt 不参与比较——
+  /// 每次保存都会刷新它，算进去等于每次都判变。
+  bool _sameContent(DocumentRecord a, DocumentRecord b) {
+    return a.typeId == b.typeId &&
+        a.label == b.label &&
+        a.number == b.number &&
+        a.issueDate == b.issueDate &&
+        a.expiryDate == b.expiryDate &&
+        a.notes == b.notes &&
+        a.memberId == b.memberId &&
+        a.hidden == b.hidden &&
+        a.deletedAt == b.deletedAt &&
+        a.sourcePdfPath == b.sourcePdfPath &&
+        _mapEquals(a.fields, b.fields) &&
+        _mapEquals(a.fieldConfidence, b.fieldConfidence);
+  }
+
+  /// 两个小 map 内容是否一致（键与值逐项比）。
+  bool _mapEquals<K, V>(Map<K, V> a, Map<K, V> b) {
+    if (a.length != b.length) return false;
+    for (final entry in a.entries) {
+      if (!b.containsKey(entry.key) || b[entry.key] != entry.value) {
+        return false;
+      }
     }
     return true;
   }
@@ -1151,6 +1202,7 @@ class _WalletStackState extends State<WalletStack>
     _reorderDocId = doc.id;
     _grabSlotTop = (index - _offsetController.value) * _carouselPitch();
     _reorderSettling = false;
+    _settleStartValue = 0;
     _reorderController.value = 0;
     HapticFeedback.mediumImpact();
     setState(() {});
@@ -1189,6 +1241,14 @@ class _WalletStackState extends State<WalletStack>
     final visualTop = _grabSlotTop + _reorderController.value;
     _reorderSettling = true;
     _reorderController.value = visualTop - slotTop;
+    // 落位裁剪的起跑余量（见 _positionedCard）：与弹簧初值一致。
+    // 残量几乎为 0 时弹簧几乎不跑、裁剪会在一帧内收完；顶边只挪
+    // 不到 1px、看不见，但给裁剪留出完整的弹簧行程。
+    _settleStartValue = _reorderController.value;
+    if (_settleStartValue.abs() < 1.0) {
+      _settleStartValue = _settleStartValue < 0 ? -1.0 : 1.0;
+      _reorderController.value = _settleStartValue;
+    }
     final velocity = details.velocity.pixelsPerSecond.dy;
     _reorderController
         .springTo(
@@ -1204,6 +1264,7 @@ class _WalletStackState extends State<WalletStack>
           setState(() {
             _reorderDocId = null;
             _reorderSettling = false;
+            _settleStartValue = 0;
           });
           widget.onReorder(ids);
         });
@@ -1215,6 +1276,7 @@ class _WalletStackState extends State<WalletStack>
     setState(() {
       _reorderDocId = null;
       _reorderSettling = false;
+      _settleStartValue = 0;
     });
   }
 
@@ -1510,6 +1572,75 @@ class _WalletStackState extends State<WalletStack>
     // 下滑位移是临时手势量，不参与补偿计算。
     _lastVisualTop[doc.id] = _visualTop(doc.id);
     final swipeDx = doc.id == _swipeDocId ? _swipeController.value : 0.0;
+    // 落位插入裁剪（排序生硬的根因，录屏 f2e67920）：
+    // 松手前被拖的卡画在最上层、全高可见；落位弹簧只动它的顶边，
+    // 弹簧结束清掉 _reorderDocId 的那一帧，下方卡片才瞬间盖住卡身
+    // ——探针实测可见底边一帧跌 144px（256→112），就是用户说的
+    // “插进去那一下生硬”。落位期间用同一根弹簧的归一化进度
+    // （1 − value/_settleStartValue，与顶边弹簧同一条曲线）把卡身
+    // 从全高裁到最终露边（下一张卡顶 − 本卡槽顶 = peekHeight，
+    // 最后一张无下一张卡、全高可见不用裁）：卡片一边滑进槽位、
+    // 下方卡片一边从卡身下沿逐行露出来，弹簧结束时裁剪已等于
+    // 最终露边，清标记不再产生任何可见变化。只在落位期间包裁剪，
+    // 平时不加 ClipRect、不改盒子尺寸与命中测试。
+    // 注意：裁剪高度必须落在外层 SizedBox 的高度上——Align 的
+    // heightFactor 在紧约束下会被忽略（探针实测 ClipRect 恒 200），
+    // 只有外层盒子本身变矮，ClipRect 才会真正裁到。
+    final isSettlingDragged = doc.id == _reorderDocId && _reorderSettling;
+    double clipHeight = widget.cardHeight;
+    if (isSettlingDragged) {
+      final index = _displayDocs.indexWhere((d) => d.id == doc.id);
+      final endClip =
+          (index >= 0 && index + 1 < _displayDocs.length)
+              ? widget.peekHeight
+              : widget.cardHeight;
+      final start = _settleStartValue;
+      // 过冲时 value 变号、进度钳在 0（裁剪停在最终露边、不反弹）；
+      // 松手初速度把卡顶先甩远时进度钳在 1（卡身保持全高）。
+      final ratio = start == 0
+          ? 0.0
+          : (_reorderController.value / start).clamp(0.0, 1.0);
+      clipHeight = endClip + (widget.cardHeight - endClip) * ratio;
+    }
+    final body = Stack(
+      children: [
+        // 左滑操作区（第 13 条）：卡片向左滑开后在右侧露出
+        // “隐藏 + 删除”两个按钮（各 80px，共 160px）；
+        // 卡片盖住的部分看不见，圆角由 ClipRRect 兜底——
+        // 与卡片同圆角（第 9 条 v1.0.21），滑开时底色边缘
+        // 与卡片边缘对齐。
+        if (swipeDx < 0)
+          Positioned.fill(
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(kWalletCardRadius),
+              child: Container(
+                color: Theme.of(context).colorScheme.surfaceContainerHigh,
+                alignment: Alignment.centerRight,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    _swipeActionButton(
+                      context,
+                      icon: Icons.visibility_off_outlined,
+                      label: '隐藏',
+                      onTap: () => _onHideTap(doc),
+                    ),
+                    _swipeActionButton(
+                      context,
+                      icon: Icons.delete_outline,
+                      label: '删除',
+                      background: Theme.of(context).colorScheme.error,
+                      foreground: Colors.white,
+                      onTap: () => _onDeleteTap(doc),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        Transform.translate(offset: Offset(swipeDx, 0), child: child),
+      ],
+    );
     return Transform.translate(
       key: ValueKey(doc.id),
       // Transform 是 Stack 的直接子节点（不用 Positioned 定盒子）：
@@ -1519,47 +1650,24 @@ class _WalletStackState extends State<WalletStack>
       offset: Offset(0, top),
       child: SizedBox(
         width: double.infinity,
-        height: widget.cardHeight,
+        height: isSettlingDragged ? clipHeight : widget.cardHeight,
         child: RepaintBoundary(
-          child: Stack(
-            children: [
-              // 左滑操作区（第 13 条）：卡片向左滑开后在右侧露出
-              // “隐藏 + 删除”两个按钮（各 80px，共 160px）；
-              // 卡片盖住的部分看不见，圆角由 ClipRRect 兜底——
-              // 与卡片同圆角（第 9 条 v1.0.21），滑开时底色边缘
-              // 与卡片边缘对齐。
-              if (swipeDx < 0)
-                Positioned.fill(
-                  child: ClipRRect(
-                    borderRadius: BorderRadius.circular(kWalletCardRadius),
-                    child: Container(
-                      color: Theme.of(context).colorScheme.surfaceContainerHigh,
-                      alignment: Alignment.centerRight,
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          _swipeActionButton(
-                            context,
-                            icon: Icons.visibility_off_outlined,
-                            label: '隐藏',
-                            onTap: () => _onHideTap(doc),
-                          ),
-                          _swipeActionButton(
-                            context,
-                            icon: Icons.delete_outline,
-                            label: '删除',
-                            background: Theme.of(context).colorScheme.error,
-                            foreground: Colors.white,
-                            onTap: () => _onDeleteTap(doc),
-                          ),
-                        ],
-                      ),
+          child: isSettlingDragged
+              ? ClipRect(
+                  // OverflowBox：卡身按全高布局（内部 Column 拿满 200
+                  // 高约束、不溢出），只把绘制裁到 clipHeight——
+                  // 直接把外层盒子压矮会让内容按裁剪高度重排、
+                  // 标题 Column 溢出 8.2px 报错（探针实测）。
+                  child: OverflowBox(
+                    maxHeight: widget.cardHeight,
+                    alignment: Alignment.topCenter,
+                    child: SizedBox(
+                      height: widget.cardHeight,
+                      child: body,
                     ),
                   ),
-                ),
-              Transform.translate(offset: Offset(swipeDx, 0), child: child),
-            ],
-          ),
+                )
+              : body,
         ),
       ),
     );

@@ -99,20 +99,7 @@ void main() {
     });
   });
 
-  group('按证件类型的照片上限（第 3 条反馈）', () {
-    test('身份证/护照/驾驶证/银行卡/社保卡各 2 张', () {
-      expect(maxPhotosForType('id_card'), 2);
-      expect(maxPhotosForType('passport'), 2);
-      expect(maxPhotosForType('driver_license'), 2);
-      expect(maxPhotosForType('bank_card'), 2);
-      expect(maxPhotosForType('social_security'), 2);
-    });
-
-    test('户口本与自定义类型 10 张', () {
-      expect(maxPhotosForType('household'), 10);
-      expect(maxPhotosForType('some_custom_type'), 10);
-    });
-
+  group('照片标注按序号', () {
     test('照片标注按序号：正面/反面/照片 N', () {
       expect(photoLabelForIndex(0), '正面');
       expect(photoLabelForIndex(1), '反面');

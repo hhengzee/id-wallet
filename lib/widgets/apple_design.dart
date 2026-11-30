@@ -126,6 +126,11 @@ double leadingForSize(double fontSize) {
 
 /// 按 Skill 第 15 节做的排版层级：字重 + 字号 + 行高 + 字距成套表达，
 /// 以主题字号为底（跟随系统字体大小设置），只调整字重/字距/行高。
+/// 证件上传区标题与右侧“添加”按钮的字号：两者对齐到同一大小
+/// （labelLarge 尺寸 14），标题不再比按钮大。编辑页与详情页的
+/// 证件上传区共用。
+const double kPhotoSectionFontSize = 14;
+
 class AppText {
   AppText._();
 

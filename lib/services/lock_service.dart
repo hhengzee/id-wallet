@@ -5,13 +5,15 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:local_auth/local_auth.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-/// 应用锁：面容 ID / 指纹优先且必需，PIN 码仅作兜底。
+/// 应用锁：面容 ID / 指纹优先，PIN 码仅作兜底。
 ///
 /// 规则（用户要求）：
-/// - 每次冷启动、从后台返回，都必须先过生物识别才能看到证件内容；
+/// - 面容 ID 开关（设置页，默认开启）打开时：每次冷启动、从后台返回，
+///   都必须先过生物识别才能看到证件内容；
 /// - 只有设备未录入生物识别、或生物识别被系统锁定时，才允许用 PIN 解锁；
 /// - 有生物识别可用时不提供“跳过验证”入口；
-/// - 应用锁不可关闭。
+/// - 面容 ID 开关关闭时：打开应用直接进首页，不再验证
+///   （见 [SettingsService.faceIdEnabled]）。
 /// PIN 本身不保存明文，只保存加盐 SHA-256 摘要（系统钥匙串）。
 enum BiometricKind { face, fingerprint, none }
 
@@ -23,6 +25,9 @@ abstract class LockAuth {
   Future<BiometricResult> authenticateWithBiometrics();
   Future<bool> verifyPin(String pin);
   Future<void> setPin(String pin);
+
+  /// 是否已设置 PIN（设置页据此决定是否显示“修改解锁密码”）。
+  Future<bool> get hasPin;
 }
 
 class LockService implements LockAuth {
@@ -42,6 +47,7 @@ class LockService implements LockAuth {
   }
 
   /// 是否已设置 PIN（首次启动设置，生物识别不可用时作兜底）。
+  @override
   Future<bool> get hasPin async {
     final hash = await _secureStorage.read(key: _pinHashKey);
     return hash != null && hash.isNotEmpty;
@@ -144,5 +150,20 @@ class SettingsService {
   Future<void> setRemindersEnabled(bool enabled) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(_remindersEnabledKey, enabled);
+  }
+
+  static const _faceIdEnabledKey = 'face_id_enabled';
+
+  /// 面容 ID 开关（设置页）：默认开启。关闭后打开 app 不再验证面容 ID，
+  /// 直接进首页；再打开则恢复现有的面容 ID 验证（失败/不可用时仍走 PIN 兜底）。
+  /// 只开关面容 ID 这一层，PIN 本身的逻辑不动。
+  Future<bool> get faceIdEnabled async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getBool(_faceIdEnabledKey) ?? true;
+  }
+
+  Future<void> setFaceIdEnabled(bool enabled) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_faceIdEnabledKey, enabled);
   }
 }

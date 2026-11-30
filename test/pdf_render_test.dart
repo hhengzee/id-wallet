@@ -24,11 +24,13 @@ class FakePdfRenderer implements PdfRenderer {
   @override
   Future<({List<Uint8List> pages, int totalPages})> renderData(
     Uint8List data, {
-    required int maxPages,
+    int? maxPages,
     double scale = 2.0,
   }) async {
     lastData = data;
-    final take = pages.length < maxPages ? pages.length : maxPages;
+    final take = maxPages == null
+        ? pages.length
+        : (pages.length < maxPages ? pages.length : maxPages);
     return (pages: pages.sublist(0, take), totalPages: totalPages);
   }
 }
@@ -49,7 +51,7 @@ class _ErrorRenderer implements PdfRenderer {
   @override
   Future<({List<Uint8List> pages, int totalPages})> renderData(
     Uint8List data, {
-    required int maxPages,
+    int? maxPages,
     double scale = 2.0,
   }) async =>
       throw error;
@@ -87,6 +89,12 @@ void main() {
   setUp(() {
     photosDir = Directory.systemTemp.createTempSync('id_wallet_pdf_test');
     PhotoService.photosDirOverride = photosDir;
+    // importPdfPages 会把原 PDF 存进 source_pdfs/：同样用临时目录
+    // 覆盖，否则 _sourcePdfDir 会走 path_provider（纯 test 里没有
+    // binding，会抛 Binding has not yet been initialized）。
+    PhotoService.sourcePdfDirOverride =
+        Directory('${photosDir.path}/source_pdfs')
+          ..createSync(recursive: true);
     fakePdfBytes = Uint8List.fromList(
         [0x25, 0x50, 0x44, 0x46, 0x2D, 0x31, 0x2E, 0x34]); // '%PDF-1.4'
     fakePdfFile = File('${photosDir.path}/fake.pdf')
@@ -96,13 +104,14 @@ void main() {
 
   tearDown(() {
     PhotoService.photosDirOverride = null;
+    PhotoService.sourcePdfDirOverride = null;
     PhotoService.instance.pdfRenderService.renderer = PdfxPdfRenderer();
     FilePickerPlatform.instance = originalPicker;
     if (photosDir.existsSync()) photosDir.deleteSync(recursive: true);
   });
 
   group('PDF 导入（第 7 条，v1.0.17 字节路线）', () {
-    test('多页 PDF 按 maxCount 截断、按页标注、文件落盘', () async {
+    test('多页 PDF 全部导入、不截断，按页标注、文件落盘', () async {
       PhotoService.instance.pdfRenderService.renderer = FakePdfRenderer(
         pages: [
           fakePageBytes(255, 0, 0),
@@ -115,12 +124,12 @@ void main() {
         fakePdfFile.path,
         'doc-1',
         0,
-        maxCount: 2,
       );
-      expect(result.photos, hasLength(2));
+      expect(result.photos, hasLength(3));
       expect(result.totalPages, 3);
       expect(result.photos[0].label, '第 1 页');
       expect(result.photos[1].label, '第 2 页');
+      expect(result.photos[2].label, '第 3 页');
       for (final photo in result.photos) {
         expect(await File(photo.path).exists(), isTrue);
         // 存入沙盒的文件是真 JPEG，可解码。
@@ -140,7 +149,6 @@ void main() {
         fakePdfFile.path,
         'doc-1',
         2,
-        maxCount: 10,
       );
       expect(result.photos, hasLength(1));
       expect(result.photos.first.label, '第 3 页');
@@ -157,7 +165,6 @@ void main() {
           fakePdfFile.path,
           'doc-1',
           0,
-          maxCount: 10,
         ),
         throwsA(isA<PhotoAddFailure>()),
       );
@@ -171,7 +178,6 @@ void main() {
           fakePdfFile.path,
           'doc-1',
           0,
-          maxCount: 10,
         ),
         throwsA(isA<PhotoAddFailure>()),
       );
@@ -198,7 +204,6 @@ void main() {
         fakePdfFile.path,
         'doc-1',
         0,
-        maxCount: 10,
       );
       expect(fake.lastData, isNotNull);
       expect(fake.lastData, fakePdfBytes);
@@ -216,7 +221,6 @@ void main() {
           missingPath,
           'doc-1',
           0,
-          maxCount: 10,
         ),
         throwsA(isA<PhotoAddFailure>()
             .having((e) => e.kind, 'kind', PhotoAddFailureKind.icloud)
@@ -236,7 +240,6 @@ void main() {
           empty.path,
           'doc-1',
           0,
-          maxCount: 10,
         ),
         throwsA(isA<PhotoAddFailure>().having(
             (e) => e.message, 'message', PhotoAddFailure.pdfEmptyMessage)),
@@ -255,7 +258,6 @@ void main() {
           fakePdfFile.path,
           'doc-1',
           0,
-          maxCount: 10,
         ),
         throwsA(isA<PhotoAddFailure>().having(
             (e) => e.message,
@@ -274,7 +276,6 @@ void main() {
           fakePdfFile.path,
           'doc-1',
           0,
-          maxCount: 10,
         ),
         throwsA(isA<PhotoAddFailure>().having(
             (e) => e.message,

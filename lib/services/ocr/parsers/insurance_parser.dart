@@ -31,6 +31,11 @@ class InsuranceParser extends DocumentParser {
 
     final fields = <ParsedField?>[
       buildField(typeKey, defOf(typeKey, 'policy_name'), _findPolicyName(lines)),
+      buildField(
+        typeKey,
+        defOf(typeKey, 'policy_number'),
+        _findPolicyNumber(lines),
+      ),
       buildField(typeKey, defOf(typeKey, 'insurer'), _findInsurer(lines)),
       buildField(typeKey, defOf(typeKey, 'insured'), _findInsured(lines)),
       _buildPeriod(lines),
@@ -77,6 +82,21 @@ class InsuranceParser extends DocumentParser {
     return null;
   }
 
+  /// 保险单号：按“保险单号 / 保单号”标签取其后数字串（去空格，
+  /// 只认纯数字长串，至少 10 位，短数字不收）。
+  /// 不认旁边的号——“投保确认码 / 业务流水号 / 参考号”都不含
+  /// 这两个标签，不会误取。
+  ({String value, double confidence})? _findPolicyNumber(
+    List<OcrLine> lines,
+  ) {
+    final hit = valueAfterLabel(lines, ['保险单号', '保单号']);
+    if (hit == null) return null;
+    final compact = hit.value.replaceAll(RegExp(r'\s+'), '');
+    final m = RegExp(r'\d{10,}').firstMatch(compact);
+    if (m == null) return null;
+    return (value: m.group(0)!, confidence: hit.confidence);
+  }
+
   /// 保险方（保险公司）：
   /// 1. “保险公司 / 承保公司 / 保险方”标签；
   /// 2. 保单下方“保险人”栏的“公司名称”字段（公司名可能跨行断开，
@@ -105,10 +125,26 @@ class InsuranceParser extends DocumentParser {
       if (!_looksLikeCompanyName(rest)) continue;
       return (value: rest, confidence: line.confidence);
     }
-    final companyPattern = RegExp(
-      r'[\u4e00-\u9fa5]{2,}保险[\u4e00-\u9fa5]*(?:股份有限公司|有限公司|分公司|支公司)',
-    );
-    return firstMatchInLines(lines, companyPattern);
+    // 兜底：公司名正则（去空白后匹配，Vision 常在汉字间插空格；
+    // 行首的“保险人/被保险人”前缀剥掉，不当成公司名的一部分）。
+    for (final line in lines) {
+      final compact =
+          normalizeLine(line.text).replaceAll(RegExp(r'\s+'), '');
+      final m = RegExp(
+        r'[\u4e00-\u9fa5]{2,}保险[\u4e00-\u9fa5]{0,12}(?:股份有限公司|有限公司|分公司|支公司)',
+      ).firstMatch(compact);
+      if (m == null) continue;
+      var name = m.group(0)!;
+      for (final prefix in ['被保险人', '保险人']) {
+        if (name.startsWith(prefix)) {
+          name = name.substring(prefix.length);
+          break;
+        }
+      }
+      if (name.length < 4) continue;
+      return (value: name, confidence: line.confidence);
+    }
+    return null;
   }
 
   /// “公司名称”字段：保单下方“保险人”栏的公司名。
@@ -125,15 +161,21 @@ class InsuranceParser extends DocumentParser {
       rest = rest.replaceAll(RegExp(r'^[:：\s·•\-]+'), '').trim();
       rest = _truncateAtNextField(rest);
       var value = cleanFieldValue(rest);
+      // 续行：最多往后看 4 行、最多拼 2 次；纯其他字段的行
+      // （截断后为空，如“公司地址：……”）跳过不计，不直接断开——
+      // 公司名常断在地址行之后（如“……股份有限公”/“司……支公司”）。
       var j = i + 1;
       var appended = 0;
-      while (j < lines.length && appended < 2) {
+      while (j < lines.length && j <= i + 4 && appended < 2) {
         final next = _truncateAtNextField(normalizeLine(lines[j].text))
             .replaceAll(RegExp(r'\s+'), '');
-        if (next.isEmpty) break;
+        if (next.isEmpty) {
+          j++;
+          continue;
+        }
         if (value.isEmpty) {
-          // 标签独占一行：下一行就是完整公司名。
-          if (!_looksLikeCompanyName(next)) break;
+          // 标签独占一行：下一行是公司名（或其中途断开的前半段）。
+          if (!_isCompanyNameOrPrefix(next)) break;
           value = next;
           appended++;
           j++;
@@ -326,20 +368,97 @@ class InsuranceParser extends DocumentParser {
     return null;
   }
 
-  /// 保险费：按“保险费 / 保费”标签取其后的第一个金额数字
-  /// （去千分位逗号；原文带“元”时保留“元”）。
-  /// “保险金额”是保额，不取。
+  /// 保险费：遍历全部“保险费 / 保费”标签命中，跳过条款句，
+  /// 优先取总额标签（总保险费 / 保险费合计 / 实收保费）的金额。
+  /// 表格格子常被 Vision 拆行（“总保险费”独占一行、金额在下一行），
+  /// 标签行本身无金额时往下看 1~2 行；金额只认带“元 / ¥ / 小数点”
+  /// 的数字，“2 %”这类百分比不算；合计类文本先截到“其中”之前
+  /// （“其中救助基金 ¥: 13.30 元”不是保费）。
+  /// “保险金额”是保额，不取；实在没有合规金额留空、不猜。
   ({String value, double confidence})? _findPremium(List<OcrLine> lines) {
-    final hit = valueAfterLabel(
-      lines,
-      ['保险费', '实收保费', '保费合计', '保费'],
-    );
-    if (hit == null) return null;
-    final m = RegExp(r'[\d,]+(?:\.\d{1,2})?').firstMatch(hit.value);
-    if (m == null) return null;
-    final amount = m.group(0)!.replaceAll(',', '');
-    final suffix = hit.value.contains('元') ? '元' : '';
-    return (value: '$amount$suffix', confidence: hit.confidence);
+    const totalLabels = ['总保险费', '保险费合计', '保费合计', '实收保费'];
+    const labels = [
+      '总保险费',
+      '保险费合计',
+      '保费合计',
+      '实收保费',
+      '保险费',
+      '保费',
+    ];
+    final candidates =
+        <({int index, String label, String rest, double confidence})>[];
+    for (var i = 0; i < lines.length; i++) {
+      final text = normalizeLine(lines[i].text);
+      if (_isClauseLine(text)) continue;
+      // “交付保险费”是条款动作句，不是金额栏。
+      if (text.contains('交付保险费')) continue;
+      var bestIdx = -1;
+      var bestLabel = '';
+      for (final label in labels) {
+        final idx = text.indexOf(label);
+        if (idx >= 0 && (bestIdx < 0 || idx < bestIdx)) {
+          bestIdx = idx;
+          bestLabel = label;
+        }
+      }
+      if (bestIdx < 0) continue;
+      var rest = text.substring(bestIdx + bestLabel.length);
+      rest = rest.replaceAll(RegExp(r'^[:：\s·•\-]+'), '').trim();
+      candidates.add((
+        index: i,
+        label: bestLabel,
+        rest: rest,
+        confidence: lines[i].confidence,
+      ));
+    }
+    // 先看总额标签的候选，再看其余候选（各按文档顺序）。
+    final ordered = [
+      ...candidates.where((c) => totalLabels.contains(c.label)),
+      ...candidates.where((c) => !totalLabels.contains(c.label)),
+    ];
+    for (final c in ordered) {
+      final amount = _moneyAmount(c.rest);
+      if (amount != null) {
+        return (value: amount, confidence: c.confidence);
+      }
+      // 余文无金额：往下 1~2 行找（跳过空行；遇到新字段/新段落、
+      // 或另一个保费标签行即停，不跨栏取数）。
+      for (var j = c.index + 1; j < lines.length && j <= c.index + 2; j++) {
+        final next = normalizeLine(lines[j].text);
+        if (next.isEmpty) continue;
+        if (_startsNextSection(next)) break;
+        if (labels.any(next.contains)) break;
+        final nextAmount = _moneyAmount(next);
+        if (nextAmount != null) {
+          return (value: nextAmount, confidence: lines[j].confidence);
+        }
+      }
+    }
+    return null;
+  }
+
+  /// 从一段文本里取第一个金额数字：数字须带金额上下文
+  /// （后跟“元”、或前面有 ¥、或带小数点），“2 %”这类百分比不算；
+  /// 文本先截到“其中”之前（“其中救助基金”不是保费）。
+  /// 返回去千分位逗号后的数字，原文带“元”时保留“元”。
+  String? _moneyAmount(String text) {
+    var t = text;
+    final qi = t.indexOf('其中');
+    if (qi >= 0) t = t.substring(0, qi);
+    final pattern = RegExp(r'([¥￥])?\s*([\d,]+(?:\.\d{1,2})?)\s*(元)?');
+    for (final m in pattern.allMatches(t)) {
+      final hasYen = m.group(1) != null;
+      final num = m.group(2)!;
+      final hasYuan = m.group(3) != null;
+      final after = t.substring(m.end);
+      // 百分比（如“2 %”）不是金额。
+      if (RegExp(r'^\s*%').hasMatch(after)) continue;
+      if (!hasYen && !hasYuan && !num.contains('.')) continue;
+      final amount = num.replaceAll(',', '');
+      final suffix = t.contains('元') ? '元' : '';
+      return '$amount$suffix';
+    }
+    return null;
   }
 
   /// 车牌：先按“车牌号 / 车牌 / 号牌号码”标签取，再全文匹配车牌格式。
@@ -419,6 +538,16 @@ bool _isCompanyContinuation(String compact) {
   return RegExp(r'^[\u4e00-\u9fa5]{2,12}$').hasMatch(compact);
 }
 
+/// 公司名或其中途断开的前半段：含“保险”、长度足够，
+/// 不含印章字（“承保业务专用章”等不是名称）。
+bool _isCompanyNameOrPrefix(String compact) {
+  if (compact.length < 4) return false;
+  if (!compact.contains('保险')) return false;
+  if (compact.contains('章') || compact.contains('签')) return false;
+  if (_isClauseLine(compact)) return false;
+  return true;
+}
+
 /// 同行下一字段的标签：字段值取到这些词之前为止
 /// （表格行里多个栏位被识别成一行时截断）。
 const List<String> _nextFieldLabels = [
@@ -483,7 +612,44 @@ const Set<String> _insuredNameLabelGuard = {
   '保险金额',
   '公司名称',
   '公司地址',
+  // 承保险种表头：2~4 字纯汉字，_bareName 会误当成姓名取走
+  // （实测“条款名称”进了被保险方）。
+  '条款名称',
+  '条款',
+  '保险条款',
+  '保障内容',
+  '保险责任',
+  '保障责任',
+  '险种名称',
+  '产品名称',
+  '合同名称',
+  '保单名称',
+  '保险名称',
+  '责任名称',
+  '保险项目',
+  '承保险种',
+  '保险种类',
+  '条款内容',
+  '保障项目',
 };
+
+/// 栏目标签词：出现在 2~4 字的人名候选里时，它不可能是人名
+/// （如“条款名称”“保险责任”这类表头），一律拒绝。
+/// 公司名分支（带公司/单位等后缀的长名）不受此限。
+const List<String> _insuredNameLabelWords = [
+  '条款',
+  '名称',
+  '保险',
+  '保单',
+  '合同',
+  '责任',
+  '保障',
+  '险种',
+  '产品',
+];
+
+bool _containsInsuredLabelWord(String value) =>
+    _insuredNameLabelWords.any(value.contains);
 
 /// 文本里任一标签最早出现的位置；都没有返回 -1。
 int _indexOfAny(String text, List<String> labels) {
@@ -524,7 +690,11 @@ bool _looksLikeInsuredName(String value) {
   // 第 6 条 v1.0.21：字段标签本身不是名字（“住所”两个字也像姓名）。
   if (_insuredNameLabelGuard.contains(v)) return false;
   if (_isClauseLine(v)) return false;
-  if (RegExp(r'^[\u4e00-\u9fa5·•]{2,4}$').hasMatch(v)) return true;
+  if (RegExp(r'^[\u4e00-\u9fa5·•]{2,4}$').hasMatch(v)) {
+    // 2~4 字的人名里含栏目标签词时不是人名（如“条款名称”）。
+    if (_containsInsuredLabelWord(v)) return false;
+    return true;
+  }
   if (v.length > 30) return false;
   if (!RegExp(r'^[\u4e00-\u9fa5A-Za-z·•\s]+$').hasMatch(v)) return false;
   return v.contains('公司') ||
@@ -544,6 +714,7 @@ String? _bareName(String text) {
   final compact = text.replaceAll(RegExp(r'\s+'), '');
   if (!RegExp(r'^[\u4e00-\u9fa5·•]{2,4}$').hasMatch(compact)) return null;
   if (_insuredNameLabelGuard.contains(compact)) return null;
+  if (_containsInsuredLabelWord(compact)) return null;
   if (_isClauseLine(compact)) return null;
   return compact;
 }

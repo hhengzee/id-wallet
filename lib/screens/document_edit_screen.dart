@@ -57,10 +57,6 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
   List<Member> _members = [];
   String? _memberId;
 
-  /// 用户是否手动选过证件类型（下拉选择或新建类型）。
-  /// 没手动选过时，拍照识别后自动判断类型并预选。
-  bool _typeManuallySelected = false;
-
   /// 当前展示的照片（含已入库与新暂存的）。
   List<DocumentPhoto> _photos = [];
 
@@ -69,6 +65,14 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
 
   /// 待删除的已入库照片。
   final List<DocumentPhoto> _photosToDelete = [];
+
+  /// 本次编辑暂存的原 PDF 文件名（第 15 条）：新建时为刚导入的 PDF，
+  /// 编辑已有证件时初值是记录原有的 sourcePdfPath；保存时写入记录。
+  String? _stagedSourcePdf;
+
+  /// 被新导入的 PDF 替换掉的旧原 PDF 文件名：只在保存成功后删除
+  /// （取消编辑时旧文件必须保留，记录仍指着它）。
+  String? _replacedSourcePdf;
 
   /// OCR 结构化字段值（键 -> 值）。
   Map<String, String> _fields = {};
@@ -126,6 +130,8 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
       _fields = Map<String, String>.from(doc.fields);
       _fieldConfidence = Map<String, double>.from(doc.fieldConfidence);
       _ocrRawText = doc.ocrText;
+      // 第 15 条：编辑已有证件时，暂存的原 PDF 初值就是记录原有的。
+      _stagedSourcePdf = doc.sourcePdfPath;
       // 老记录的签发日期可能为空：从期限字段文本里取起始日兜底
       // （有效期限 / 保险期，见 periodFieldKey）。
       final periodKey = periodFieldKey(doc.typeId);
@@ -137,7 +143,11 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
     if (!mounted) return;
     setState(() {
       _types = types;
-      _typeId = doc?.typeId ?? types.first.id;
+      // 新建不默认选类型：用户没手动选过、识别也没判断出来时，
+      // 类型保持为空（不默认成列表第一项）；编辑已有证件时沿用它
+      // 自己的类型，无类型（空串）的老记录同样按空处理。
+      final savedTypeId = doc?.typeId ?? '';
+      _typeId = savedTypeId.isEmpty ? null : savedTypeId;
       _members = members;
       // 编辑已有证件：用它自己的成员；老记录 memberId 为空按主成员算；
       // 新建：默认主成员。
@@ -263,16 +273,7 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
   }
 
   Future<void> _addPhoto(ImageSourceKind kind) async {
-    // 按证件类型限量：身份证等 2 张、户口本 10 张；到上限时明确提示。
-    final max = maxPhotosForType(_typeId ?? '');
-    final remaining = max - _photos.length;
-    if (remaining <= 0) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('该类型最多添加 $max 张照片')),
-      );
-      return;
-    }
+    // 照片数量不设上限。
     final docId = widget.doc?.id ?? 'pending-${_uuid.v4()}';
     // 选图可能要等 iCloud 下载原图：显示等待状态，失败时给明确提示。
     if (kind == ImageSourceKind.camera) {
@@ -300,7 +301,6 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
       pick: () => _photoService.pickMultipleFromGalleryToSandbox(
         docId,
         _photos.length,
-        maxCount: remaining,
       ),
     );
     if (added == null || added.isEmpty || !mounted) return;
@@ -320,19 +320,9 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
 
   /// 上传 PDF（第 7 条保险起步，第 11 条起所有类型）：选 PDF → 每页渲染成图片
   /// 存入沙盒 → 走同一套 OCR 识别流程。PDF 页已是整页，不再逐页弹
-  /// 出裁剪；超过本次剩余页数的部分不渲染，并提示用户。
-  /// 页数按张数计入各类型的照片数量上限（maxPhotosForType）；
+  /// 出裁剪；全部页都导入（照片数量不设上限）。
   /// 保险专属字段逻辑只在类型为保险时由解析器走，与本入口无关。
   Future<void> _addPdf() async {
-    final max = maxPhotosForType(_typeId ?? '');
-    final remaining = max - _photos.length;
-    if (remaining <= 0) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('该类型最多添加 $max 张照片')),
-      );
-      return;
-    }
     final docId = widget.doc?.id ?? 'pending-${_uuid.v4()}';
     final pdfPath = await PhotoAddFlow.pickWithProgress<String>(
       context,
@@ -343,7 +333,7 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
     if (pdfPath == null || !mounted) return;
     final imported =
         await PhotoAddFlow.pickWithProgress<
-            ({List<DocumentPhoto> photos, int totalPages})>(
+            ({List<DocumentPhoto> photos, int totalPages, String? sourcePdf})>(
       context,
       progressLabel: '正在渲染 PDF 页面…',
       failureTitle: 'PDF 导入失败',
@@ -351,44 +341,40 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
         pdfPath,
         docId,
         _photos.length,
-        maxCount: remaining,
       ),
     );
     if (imported == null || imported.photos.isEmpty || !mounted) return;
     final added = imported.photos;
+    // 第 15 条：记下导入的原 PDF（渲染图照常走照片流程）；
+    // 已有原 PDF 时被替换掉的旧文件先记下，保存成功后再删。
+    final newSourcePdf = imported.sourcePdf;
+    if (newSourcePdf != null && newSourcePdf != _stagedSourcePdf) {
+      _replacedSourcePdf = _stagedSourcePdf;
+      _stagedSourcePdf = newSourcePdf;
+    }
     setState(() {
       _photos = [..._photos, ...added];
       for (final photo in added) {
         _stagedPhotoIds.add(photo.id);
       }
     });
-    // PDF 页数超过本次剩余量时，只导入了前几页，明确告诉用户。
-    if (imported.totalPages > added.length) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            'PDF 共 ${imported.totalPages} 页，本次只导入了前 ${added.length} 页',
-          ),
-        ),
-      );
-    }
     await _recognizePhotos(added);
   }
 
   /// 对多张新照片做 OCR 识别并合并到表单：只弹一次框、逐张识别后合并。
-  /// 新建且未手动选过类型时，先用第一张自动判断证件类型并预选。
+  /// 没选过类型时，先自动判断证件类型并预选；判断不出则类型保持为空
+  /// （不再默认回落到身份证），用通用字段解析。
   Future<void> _recognizePhotos(List<DocumentPhoto> photos) async {
     if (!mounted) return;
     final paths = photos.map((p) => p.path).toList();
-    if (_isNew && !_typeManuallySelected) {
+    if (_typeId == null) {
       final result = await OcrFlow.recognizePhotosAutoType(
         context,
         photoPaths: paths,
-        fallbackTypeKey: _typeId ?? 'id_card',
+        fallbackTypeKey: '',
       );
       if (result == null || !mounted) return;
-      if (result.typeKey != _typeId) {
+      if (result.typeKey.isNotEmpty && result.typeKey != _typeId) {
         final match = _types.where((t) => t.id == result.typeKey);
         setState(() => _typeId = result.typeKey);
         if (match.isNotEmpty && mounted) {
@@ -400,8 +386,8 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
       await _applyParsed(result.parsed);
       return;
     }
-    final typeKey = _typeId;
-    if (typeKey == null || !mounted) return;
+    final typeKey = _typeId!;
+    if (!mounted) return;
     final parsed = await OcrFlow.recognizePhotos(
       context,
       typeKey: typeKey,
@@ -412,18 +398,18 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
   }
 
   /// 对一张照片做 OCR 识别并合并到表单。
-  /// 新建且用户没手动选过类型时，先自动判断证件类型并预选，
-  /// 再用判断出的类型解析；判断不出则用当前类型解析。
+  /// 没选过类型时，先自动判断证件类型并预选，再用判断出的类型解析；
+  /// 判断不出则类型保持为空，用通用字段解析。
   Future<void> _recognizePhoto(DocumentPhoto photo) async {
     if (!mounted) return;
-    if (_isNew && !_typeManuallySelected) {
+    if (_typeId == null) {
       final result = await OcrFlow.recognizePhotoAutoType(
         context,
         photoPath: photo.path,
-        fallbackTypeKey: _typeId ?? 'id_card',
+        fallbackTypeKey: '',
       );
       if (result == null || !mounted) return;
-      if (result.typeKey != _typeId) {
+      if (result.typeKey.isNotEmpty && result.typeKey != _typeId) {
         final match = _types.where((t) => t.id == result.typeKey);
         setState(() => _typeId = result.typeKey);
         if (match.isNotEmpty && mounted) {
@@ -435,8 +421,8 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
       await _applyParsed(result.parsed);
       return;
     }
-    final typeKey = _typeId;
-    if (typeKey == null || !mounted) return;
+    final typeKey = _typeId!;
+    if (!mounted) return;
     final parsed = await OcrFlow.recognizePhoto(
       context,
       typeKey: typeKey,
@@ -552,8 +538,6 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
   }
 
   void _showAddPhotoSheet() {
-    final max = maxPhotosForType(_typeId ?? '');
-    final remaining = max - _photos.length;
     showModalBottomSheet<void>(
       context: context,
       builder: (context) => SafeArea(
@@ -580,7 +564,6 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
             ListTile(
               leading: const Icon(Icons.photo_library_outlined),
               title: const Text('从相册选择'),
-              subtitle: Text('本次最多选 $remaining 张'),
               onTap: () {
                 Navigator.of(context).pop();
                 _addPhoto(ImageSourceKind.gallery);
@@ -593,7 +576,7 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
               leading: const Icon(Icons.picture_as_pdf_outlined),
               title: Text(
                   _typeId == 'insurance' ? '上传 PDF 保单' : '上传 PDF'),
-              subtitle: Text('每页转为图片识别，本次最多 $remaining 页'),
+              subtitle: const Text('每页转为图片识别'),
               onTap: () {
                 Navigator.of(context).pop();
                 _addPdf();
@@ -773,7 +756,6 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
     setState(() {
       _types = [..._types, type];
       _typeId = type.id;
-      _typeManuallySelected = true;
     });
     _rebuildFieldControllers();
   }
@@ -785,7 +767,9 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
 
   Future<void> _save() async {
     if (!_formKey.currentState!.validate()) return;
-    if (_typeId == null) return;
+    // 类型可以为空：没手动选过、识别也没判断出来时，类型就空着存
+    // （不再默认成身份证）；无类型证件用通用字段。
+    final typeId = _typeId ?? '';
     // 同步结构化字段输入框的值。
     for (final entry in _fieldControllers.entries) {
       _fields[entry.key] = entry.value.text.trim();
@@ -825,7 +809,7 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
     // 期限字段由两个日期框同步：起止日期即该字段的起止，
     // 缺一边时序列化里空着（见 formatPeriodText）。
     // 字段键按类型取（保险是 insurance_period，其余是 valid_period）。
-    final periodKey = periodFieldKey(_typeId ?? '');
+    final periodKey = periodFieldKey(typeId);
     if (periodKey != null) {
       final periodText = formatPeriodText(_issueDate, _expiryDate);
       if (periodText.isEmpty) {
@@ -843,10 +827,11 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
         ..removeWhere((k, _) => !fields.containsKey(k));
       if (_isNew) {
         doc = await _repo.create(
-          typeId: _typeId!,
+          typeId: typeId,
           // 第 3 条修订：证件名称字段已去掉，新证件的 label 直接存类型名
           // （卡片标题用类型名；存量 label 原样保留）。
-          label: _typeNameOf(_typeId!),
+          // 无类型时 label 为“证件”（_typeNameOf 的中性兜底）。
+          label: _typeNameOf(typeId),
           number: _numberController.text,
           issueDate: _issueDate,
           expiryDate: _expiryDate,
@@ -855,10 +840,11 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
           fieldConfidence: confidences,
           ocrText: _ocrRawText,
           memberId: _memberId,
+          sourcePdfPath: _stagedSourcePdf,
         );
       } else {
         doc = await _repo.update(widget.doc!.copyWith(
-          typeId: _typeId,
+          typeId: typeId,
           label: widget.doc!.label,
           number: _numberController.text.trim(),
           issueDate: _issueDate,
@@ -868,6 +854,7 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
           fieldConfidence: confidences,
           ocrText: _ocrRawText,
           memberId: _memberId,
+          sourcePdfPath: _stagedSourcePdf,
         ));
       }
       // 新照片入库（文件已在沙盒中，只需按证件 id 写数据库）。
@@ -880,6 +867,14 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
       for (final photo in _photosToDelete) {
         await _repo.deletePhoto(photo);
       }
+      // 第 15 条：被替换掉的旧原 PDF 只在保存成功后删；
+      // 暂存标记复位到保存前的值，避免返回时 _discardStaged
+      // 把刚保存的原 PDF 当成未入库的暂存文件删掉。
+      if (_replacedSourcePdf != null) {
+        await _photoService.deleteSourcePdfFile(_replacedSourcePdf!);
+        _replacedSourcePdf = null;
+      }
+      _stagedSourcePdf = widget.doc?.sourcePdfPath;
       // 入库完成：清空暂存标记，避免返回时误删刚保存的照片文件。
       _stagedPhotoIds.clear();
       _photosToDelete.clear();
@@ -903,11 +898,17 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
   }
 
   /// 取消时清理未入库的新照片文件，避免沙盒残留。
+  /// 第 15 条：本次新暂存的原 PDF 同样清理（与记录原有的不同才删；
+  /// 被替换的旧原 PDF 不在这里删——记录仍指着它，只在保存成功后删）。
   Future<void> _discardStaged() async {
     for (final photo in _photos) {
       if (_stagedPhotoIds.contains(photo.id)) {
         await _photoService.deleteFile(photo.path);
       }
+    }
+    final originalPdf = widget.doc?.sourcePdfPath;
+    if (_stagedSourcePdf != null && _stagedSourcePdf != originalPdf) {
+      await _photoService.deleteSourcePdfFile(_stagedSourcePdf!);
     }
   }
 
@@ -959,13 +960,27 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
                         children: [
                           Row(
                             children: [
-                              _sectionTitle(context, '证件照片'),
+                              Padding(
+                                padding: const EdgeInsets.only(bottom: 8),
+                                child: Text(
+                                  '证件上传',
+                                  // 与右侧“添加”按钮字号对齐到同一大小。
+                                  style: AppText.section(context).copyWith(
+                                    fontSize: kPhotoSectionFontSize,
+                                  ),
+                                ),
+                              ),
                               const Spacer(),
                               FilledButton.tonalIcon(
                                 onPressed: _showAddPhotoSheet,
                                 icon:
                                     const Icon(Icons.add_a_photo_outlined),
-                                label: const Text('添加照片'),
+                                label: const Text(
+                                  '添加',
+                                  style: TextStyle(
+                                    fontSize: kPhotoSectionFontSize,
+                                  ),
+                                ),
                               ),
                             ],
                           ),
@@ -978,7 +993,7 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
                           ),
                           const SizedBox(height: 4),
                           Text(
-                            '该类型最多添加 ${maxPhotosForType(_typeId ?? '')} 张照片，已添加 ${_photos.length} 张',
+                            '已添加 ${_photos.length} 张',
                             style: theme.textTheme.bodySmall?.copyWith(
                               color: theme.colorScheme.onSurfaceVariant,
                             ),
@@ -1121,6 +1136,8 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
                       decoration: const InputDecoration(
                         border: OutlineInputBorder(),
                       ),
+                      // 类型可以为空：没选时显示提示，不默认选中第一项。
+                      hint: const Text('请选择证件类型'),
                       items: [
                         for (final t in _types)
                           DropdownMenuItem(value: t.id, child: Text(t.name)),
@@ -1135,7 +1152,6 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
                         } else {
                           setState(() {
                             _typeId = value;
-                            _typeManuallySelected = true;
                           });
                           _rebuildFieldControllers();
                         }

@@ -34,7 +34,10 @@ void main() async {
 }
 
 class IdWalletApp extends StatefulWidget {
-  const IdWalletApp({super.key});
+  const IdWalletApp({super.key, this.lockAuth});
+
+  /// 认证能力（默认 LockService.instance；测试注入 FakeLockAuth）。
+  final LockAuth? lockAuth;
 
   @override
   State<IdWalletApp> createState() => _IdWalletAppState();
@@ -70,19 +73,29 @@ class _IdWalletAppState extends State<IdWalletApp> {
   }
 
   Future<void> _initLockState() async {
-    // 应用锁强制开启：有 PIN 时每次启动都锁定；无 PIN 时首次设置。
+    // 面容 ID 开关关掉时：有 PIN 也不上锁，直接进首页。
     final hasPin = await _lock.hasPin;
+    final faceIdEnabled = await SettingsService.instance.faceIdEnabled;
     if (!mounted) return;
     setState(() {
       _needsSetup = !hasPin;
-      _locked = hasPin;
+      _locked = hasPin && faceIdEnabled;
       _ready = true;
     });
   }
 
-  void _lockApp() {
+  Future<void> _lockApp() async {
+    // 切到后台时上锁；面容 ID 开关关掉时不上锁，直接留在首页。
+    // 设置读盘是异步的，读完再决定；读失败时按原有行为上锁，
+    // 不让证件内容暴露。
+    var enabled = true;
+    try {
+      enabled = await SettingsService.instance.faceIdEnabled;
+    } catch (_) {
+      // 读失败：enabled 保持 true，照常上锁。
+    }
     if (!mounted) return;
-    setState(() => _locked = true);
+    if (enabled) setState(() => _locked = true);
   }
 
   void _unlock() {
@@ -129,6 +142,7 @@ class _IdWalletAppState extends State<IdWalletApp> {
                   LockScreen(
                     isSetup: _needsSetup,
                     onUnlocked: _unlock,
+                    lockAuth: widget.lockAuth,
                   ),
               ],
             ),

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 
 /// 裁剪框与图片显示区域的坐标换算（纯函数，可单测）：
@@ -68,6 +69,53 @@ Rect fitCropRectToAspect({
 /// 85.6mm × 53.98mm，约 1.586:1。裁剪框固定用这个比例。
 const double kId1CardAspectRatio = 85.6 / 53.98;
 
+/// 固定比例下按对角线拖动裁剪框（第 4 条 c）：拖动的角只能沿
+/// “对角锚点 → 拖动角” 的对角线走（宽高按比例联动），取目标点
+/// 在该对角线上的垂足投影——离手指最近、跟手性最好；
+/// 再用 [fitCropRectToAspect] 按边界与最小尺寸夹紧（锚点不动）。
+/// [anchor] 是不动的对角（拖动开始时的框角），[target] 是拖动角
+/// 希望到达的位置（可超出图片区，夹紧时处理）。纯函数，可单测。
+Rect resizeCropRectToAspect({
+  required Offset anchor,
+  required Offset target,
+  required double aspect,
+  required Rect bounds,
+  double minWidth = 48,
+}) {
+  final d = target - anchor;
+  // 对角线方向（宽 : 高 = aspect : 1），按拖动角相对锚点的象限取向。
+  final len = math.sqrt(aspect * aspect + 1);
+  final dir = Offset(
+    (d.dx >= 0 ? aspect : -aspect) / len,
+    (d.dy >= 0 ? 1 : -1) / len,
+  );
+  // 目标点在对角线上的投影长度；小于最小宽对应的长度时按最小宽算
+  // （拖过锚点也不翻面）。
+  var s = d.dx * dir.dx + d.dy * dir.dy;
+  final minS = minWidth * len / aspect;
+  if (s < minS) s = minS;
+  final corner = anchor + dir * s;
+  final rect = Rect.fromPoints(anchor, corner);
+  return fitCropRectToAspect(
+    rect: rect,
+    aspect: aspect,
+    bounds: bounds,
+    fixedCorner: anchor,
+  );
+}
+
+/// 抢先认领手势的缩放识别器：手指一落下就赢得手势竞技场，
+/// 不让祖先的右滑返回手势抢走裁剪页里的横向拖动（第 4 条 c）。
+/// 只在裁剪区域内生效；AppBar 与底部提示区不在其内，右滑返回
+/// 在那里仍可用，返回按钮与“取消”也不受影响。
+class _EagerScaleGestureRecognizer extends ScaleGestureRecognizer {
+  @override
+  void addAllowedPointer(PointerDownEvent event) {
+    super.addAllowedPointer(event);
+    resolve(GestureDisposition.accepted);
+  }
+}
+
 /// 照片裁剪页（第 4 条）：全本地。
 /// 图片按 contain 适配显示；裁剪框可拖动（框内拖动移动，拖四角缩放），
 /// 确认后返回原图像素坐标的裁剪矩形与手动旋转的圈数
@@ -98,7 +146,14 @@ enum _DragMode { move, topLeft, topRight, bottomLeft, bottomRight }
 
 class _PhotoCropScreenState extends State<PhotoCropScreen> {
   static const double _minCropSize = 48;
-  static const double _handleHit = 28;
+
+  /// 角手柄命中半径（第 4 条 c：28→40，手指粗、角点小，
+  /// 稍偏一点就该算调大小而不是移动框）。
+  static const double _handleHit = 40;
+
+  /// 图片缩放范围（第 4 条 c）：双指捏合 1x~4x。
+  static const double _kMinScale = 1.0;
+  static const double _kMaxScale = 4.0;
 
   Size? _imageSize;
   String? _loadError;
@@ -106,6 +161,20 @@ class _PhotoCropScreenState extends State<PhotoCropScreen> {
   _DragMode? _dragMode;
   Offset? _dragStart;
   Rect? _dragStartRect;
+
+  /// 图片缩放/平移（第 4 条 c）：双指捏合缩放照片、双指拖动
+  /// 移动照片；裁剪框仍在布局坐标系里，确认时按缩放/平移后
+  /// 的实际图片显示区域换算。
+  double _scale = 1.0;
+  Offset _offset = Offset.zero;
+
+  /// 手势会话：单指为框操作（移动/调角），双指为图片操作。
+  /// 手指数变化时重定基线（缩放识别器在指针增减时也会重定
+  /// 自己的基线），避免焦点跳变带出的位移。
+  Offset _lastFocal = Offset.zero;
+  int _lastPointerCount = 0;
+  double _scaleBase = 1.0;
+  double _imgScaleBase = 1.0;
 
   /// 手动旋转的圈数（第 4 条 b）：每点一次右上角旋转按钮顺时针转 90°。
   /// RotatedBox 与 image 包的 copyRotate 都是正角顺时针，方向一致。
@@ -218,25 +287,162 @@ class _PhotoCropScreenState extends State<PhotoCropScreen> {
     return _DragMode.move;
   }
 
-  void _onPanStart(DragStartDetails details) {
-    final crop = _cropRect;
-    if (crop == null) return;
-    _dragMode = _modeFor(details.localPosition, crop);
-    _dragStart = details.localPosition;
-    _dragStartRect = crop;
+  /// 缩放/平移后的实际图片显示区域（第 4 条 c）：基准 contain
+  /// 矩形绕中心按 [_scale] 缩放、再按 [_offset] 平移。裁剪框的
+  /// 夹紧边界与确认换算都用它，不用未缩放的基准矩形。
+  Rect _effectiveImageRect(Size size, Size imageSize) {
+    final base = _imageRect(size, imageSize);
+    return Rect.fromCenter(
+      center: base.center + _offset,
+      width: base.width * _scale,
+      height: base.height * _scale,
+    );
   }
 
-  void _onPanUpdate(DragUpdateDetails details) {
-    final mode = _dragMode;
-    final start = _dragStart;
+  /// 夹紧图片变换（第 4 条 c）：缩放不小于裁剪框（不够就放大
+  /// 到刚好盖住），且平移后图片仍盖住裁剪框（否则框内没图）。
+  void _clampImageTransform(Size size, Size imageSize) {
+    final crop = _cropRect;
+    if (crop == null) return;
+    final base = _imageRect(size, imageSize);
+    _scale = _scale.clamp(_kMinScale, _kMaxScale);
+    var eff = _effectiveImageRect(size, imageSize);
+    if (eff.width < crop.width || eff.height < crop.height) {
+      final need = math.max(
+        crop.width / base.width,
+        crop.height / base.height,
+      );
+      _scale = need.clamp(_kMinScale, _kMaxScale);
+      eff = _effectiveImageRect(size, imageSize);
+    }
+    var dx = 0.0;
+    var dy = 0.0;
+    if (eff.left > crop.left) dx = crop.left - eff.left;
+    if (eff.right < crop.right) dx = crop.right - eff.right;
+    if (eff.top > crop.top) dy = crop.top - eff.top;
+    if (eff.bottom < crop.bottom) dy = crop.bottom - eff.bottom;
+    _offset += Offset(dx, dy);
+  }
+
+  void _onScaleStart(ScaleStartDetails details) {
+    final crop = _cropRect;
+    if (crop == null) return;
+    _lastFocal = details.localFocalPoint;
+    _lastPointerCount = details.pointerCount;
+    if (details.pointerCount == 1) {
+      _dragMode = _modeFor(details.localFocalPoint, crop);
+      _dragStart = details.localFocalPoint;
+      _dragStartRect = crop;
+    } else {
+      _dragMode = null;
+      _scaleBase = _scale;
+      // 手势开始时缩放基线即 1.0（ScaleStartDetails 没有 scale；
+      // 缩放系数只在 update 里相对手势开始给出）。
+      _imgScaleBase = 1.0;
+    }
+  }
+
+  void _onScaleUpdate(ScaleUpdateDetails details) {
+    final crop = _cropRect;
     final startRect = _dragStartRect;
-    if (mode == null ||
-        start == null ||
-        startRect == null ||
-        _displayedImageSize == null) {
+    final displayedSize = _displayedImageSize;
+    if (crop == null ||
+        displayedSize == null ||
+        _layoutSize == null) {
       return;
     }
-    final delta = details.localPosition - start;
+    final focal = details.localFocalPoint;
+    // 手指数变了：重定基线，本帧不应用（焦点跳变会带出位移）。
+    if (details.pointerCount != _lastPointerCount) {
+      _lastPointerCount = details.pointerCount;
+      _lastFocal = focal;
+      if (details.pointerCount == 1) {
+        _dragMode = _modeFor(focal, crop);
+        _dragStart = focal;
+        _dragStartRect = crop;
+      } else {
+        _dragMode = null;
+        _scaleBase = _scale;
+        _imgScaleBase = details.scale;
+      }
+      return;
+    }
+    if (details.pointerCount >= 2) {
+      // 双指：捏合缩放 + 拖动平移图片。缩放锚在焦点处：
+      // 焦点下的图片点保持不动（纯捏合绕焦点缩放，纯拖动跟手平移）。
+      final s1 =
+          (_scaleBase * details.scale / _imgScaleBase).clamp(
+        _kMinScale,
+        _kMaxScale,
+      );
+      final center = _imageRect(_layoutSize!, displayedSize).center;
+      final fOld = _lastFocal;
+      final fNew = focal;
+      _offset = fNew -
+          center -
+          (fOld - center - _offset) * (s1 / _scale);
+      _scale = s1;
+      _clampImageTransform(_layoutSize!, displayedSize);
+      _lastFocal = focal;
+      setState(() {});
+      return;
+    }
+    // 单指：框操作（移动/调角），位移以拖动开始时为准（绝对量，
+    // 不是逐帧累加，避免中途手指数变化带出的跳变）。
+    final mode = _dragMode;
+    final start = _dragStart;
+    if (mode == null || start == null || startRect == null) return;
+    _lastFocal = focal;
+    final delta = focal - start;
+    setState(() {
+      _cropRect = _applyBoxDrag(mode, startRect, delta, displayedSize);
+    });
+  }
+
+  void _onScaleEnd(ScaleEndDetails _) {
+    _dragMode = null;
+    _dragStart = null;
+    _dragStartRect = null;
+    _lastPointerCount = 0;
+  }
+
+  /// 单指框拖动（第 4 条 c）：移动直接平移；拖角时固定比例用
+  /// [resizeCropRectToAspect] 沿对角线投影（拖动角跟手指走、
+  /// 对角锚点取拖动开始时的框角，不取夹紧后的角——夹紧动过
+  /// 锚点会让框跳变/异常放大）；自由裁剪仍按边改。边界一律
+  /// 用缩放/平移后的实际图片区。
+  Rect _applyBoxDrag(
+    _DragMode mode,
+    Rect startRect,
+    Offset delta,
+    Size displayedSize,
+  ) {
+    final imageRect = _effectiveImageRect(_layoutSize!, displayedSize);
+    final aspect = _effectiveAspectRatio(displayedSize);
+    if (mode != _DragMode.move &&
+        aspect != null &&
+        _layoutSize != null) {
+      final anchor = switch (mode) {
+        _DragMode.topLeft => startRect.bottomRight,
+        _DragMode.topRight => startRect.bottomLeft,
+        _DragMode.bottomLeft => startRect.topRight,
+        _DragMode.bottomRight => startRect.topLeft,
+        _DragMode.move => startRect.center,
+      };
+      final draggedCorner = switch (mode) {
+        _DragMode.topLeft => startRect.topLeft,
+        _DragMode.topRight => startRect.topRight,
+        _DragMode.bottomLeft => startRect.bottomLeft,
+        _DragMode.bottomRight => startRect.bottomRight,
+        _DragMode.move => startRect.center,
+      };
+      return resizeCropRectToAspect(
+        anchor: anchor,
+        target: draggedCorner + delta,
+        aspect: aspect,
+        bounds: imageRect,
+      );
+    }
     var next = startRect;
     switch (mode) {
       case _DragMode.move:
@@ -270,9 +476,8 @@ class _PhotoCropScreenState extends State<PhotoCropScreen> {
           startRect.bottom + delta.dy,
         );
     }
-    // 宽高不小于最小值、且不超出图片显示区域（按旋转后的显示尺寸算）。
-    final displayedSize = _displayedImageSize!;
-    final imageRect = _imageRect(_layoutSize!, displayedSize);
+    // 宽高不小于最小值、且不超出图片显示区域（按缩放/平移后的
+    // 实际图片区算）。
     var left = next.left.clamp(imageRect.left, imageRect.right - _minCropSize);
     var top = next.top.clamp(imageRect.top, imageRect.bottom - _minCropSize);
     var right =
@@ -293,34 +498,7 @@ class _PhotoCropScreenState extends State<PhotoCropScreen> {
         bottom = top + _minCropSize;
       }
     }
-    var crop = Rect.fromLTRB(left, top, right, bottom);
-    // 固定比例（第 4 条 a）：拖四角时按比例重算，对角锚点不动；
-    // 框内拖动只移动、不改尺寸。
-    final aspect = _effectiveAspectRatio(displayedSize);
-    if (aspect != null && mode != _DragMode.move) {
-      final fixedCorner = switch (mode) {
-        _DragMode.topLeft => crop.bottomRight,
-        _DragMode.topRight => crop.bottomLeft,
-        _DragMode.bottomLeft => crop.topRight,
-        _DragMode.bottomRight => crop.topLeft,
-        _DragMode.move => crop.center,
-      };
-      crop = fitCropRectToAspect(
-        rect: crop,
-        aspect: aspect,
-        bounds: imageRect,
-        fixedCorner: fixedCorner,
-      );
-    }
-    setState(() {
-      _cropRect = crop;
-    });
-  }
-
-  void _onPanEnd(DragEndDetails _) {
-    _dragMode = null;
-    _dragStart = null;
-    _dragStartRect = null;
+    return Rect.fromLTRB(left, top, right, bottom);
   }
 
   Size? _layoutSize;
@@ -332,7 +510,9 @@ class _PhotoCropScreenState extends State<PhotoCropScreen> {
     if (crop == null || imageSize == null || layout == null) return;
     final pixels = cropRectToPixels(
       cropRect: crop,
-      imageRect: _imageRect(layout, imageSize),
+      // 第 4 条 c：按缩放/平移后的实际图片显示区域换算，
+      // 不是未缩放的基准矩形。
+      imageRect: _effectiveImageRect(layout, imageSize),
       imageSize: imageSize,
     );
     Navigator.of(context)
@@ -347,6 +527,9 @@ class _PhotoCropScreenState extends State<PhotoCropScreen> {
     setState(() {
       _quarterTurns = (_quarterTurns + 1) % 4;
       _cropRect = null;
+      // 朝向变了，缩放/平移也重置（第 4 条 c）。
+      _scale = 1.0;
+      _offset = Offset.zero;
     });
   }
 
@@ -386,11 +569,12 @@ class _PhotoCropScreenState extends State<PhotoCropScreen> {
     );
   }
 
-  Widget _handle(Offset center) {
+  Widget _handle(Offset center, {required Key key}) {
     return Positioned(
       left: center.dx - 12,
       top: center.dy - 12,
       child: Container(
+        key: key,
         width: 24,
         height: 24,
         decoration: BoxDecoration(
@@ -447,12 +631,29 @@ class _PhotoCropScreenState extends State<PhotoCropScreen> {
                           _layoutSize = size;
                           _initCropRect(size);
                           final imageSize = _displayedImageSize!;
-                          final imageRect = _imageRect(size, imageSize);
+                          // 第 4 条 c：图片按缩放/平移后的实际区域显示；
+                          // 裁剪框仍在布局坐标系里。
+                          final imageRect =
+                              _effectiveImageRect(size, imageSize);
                           final crop = _cropRect;
-                          return GestureDetector(
-                            onPanStart: _onPanStart,
-                            onPanUpdate: _onPanUpdate,
-                            onPanEnd: _onPanEnd,
+                          // 第 4 条 c：抢先认领手势的缩放识别器（单指移框/
+                          // 调角、双指捏合缩放照片+拖动移照片），手指一落
+                          // 下就赢得竞技场，祖先的右滑返回抢不走横向拖动。
+                          return RawGestureDetector(
+                            behavior: HitTestBehavior.opaque,
+                            gestures: <Type, GestureRecognizerFactory>{
+                              _EagerScaleGestureRecognizer:
+                                  GestureRecognizerFactoryWithHandlers<
+                                      _EagerScaleGestureRecognizer>(
+                                () => _EagerScaleGestureRecognizer(),
+                                (_EagerScaleGestureRecognizer instance) {
+                                  instance
+                                    ..onStart = _onScaleStart
+                                    ..onUpdate = _onScaleUpdate
+                                    ..onEnd = _onScaleEnd;
+                                },
+                              ),
+                            },
                             child: Stack(
                               children: [
                                 Positioned.fromRect(
@@ -478,10 +679,18 @@ class _PhotoCropScreenState extends State<PhotoCropScreen> {
                                       ),
                                     ),
                                   ),
-                                  _handle(crop.topLeft),
-                                  _handle(crop.topRight),
-                                  _handle(crop.bottomLeft),
-                                  _handle(crop.bottomRight),
+                                  _handle(crop.topLeft,
+                                      key: const ValueKey(
+                                          'crop-handle-topLeft')),
+                                  _handle(crop.topRight,
+                                      key: const ValueKey(
+                                          'crop-handle-topRight')),
+                                  _handle(crop.bottomLeft,
+                                      key: const ValueKey(
+                                          'crop-handle-bottomLeft')),
+                                  _handle(crop.bottomRight,
+                                      key: const ValueKey(
+                                          'crop-handle-bottomRight')),
                                 ],
                               ],
                             ),
@@ -493,8 +702,8 @@ class _PhotoCropScreenState extends State<PhotoCropScreen> {
                       padding: const EdgeInsets.fromLTRB(16, 8, 16, 28),
                       child: Text(
                         widget.willReRecognize
-                            ? '点右上角旋转照片；拖动框内移动位置，拖四角调整大小${widget.cardAspectRatio == null ? '' : '（裁剪框已按卡片比例固定）'}；确认后将重新识别照片内容'
-                            : '点右上角旋转照片；拖动框内移动位置，拖四角调整大小${widget.cardAspectRatio == null ? '' : '（裁剪框已按卡片比例固定）'}；确认后将按裁剪后的照片识别',
+                            ? '点右上角旋转照片；拖动框内移动位置，拖四角调整大小${widget.cardAspectRatio == null ? '' : '（裁剪框已按卡片比例固定）'}；双指捏合缩放照片、双指拖动移动照片；确认后将重新识别照片内容'
+                            : '点右上角旋转照片；拖动框内移动位置，拖四角调整大小${widget.cardAspectRatio == null ? '' : '（裁剪框已按卡片比例固定）'}；双指捏合缩放照片、双指拖动移动照片；确认后将按裁剪后的照片识别',
                         style: const TextStyle(
                             color: Colors.white70, fontSize: 13),
                         textAlign: TextAlign.center,

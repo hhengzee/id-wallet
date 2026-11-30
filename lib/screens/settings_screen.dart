@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:package_info_plus/package_info_plus.dart';
 
 import '../models/document.dart';
 import '../services/card_color_theme_service.dart';
@@ -12,27 +13,36 @@ import 'hidden_docs_screen.dart';
 import 'members_screen.dart';
 import 'recently_deleted_screen.dart';
 
-/// 设置：应用锁状态（强制开启，不可关闭）、到期提醒、证件类型管理、清空数据。
+/// 设置：面容 ID 开关、到期提醒、证件类型管理、清空数据。
 class SettingsScreen extends StatefulWidget {
-  const SettingsScreen({super.key});
+  const SettingsScreen({super.key, this.lockAuth});
+
+  /// 认证能力（默认 LockService.instance；测试注入 FakeLockAuth）。
+  final LockAuth? lockAuth;
 
   @override
   State<SettingsScreen> createState() => _SettingsScreenState();
 }
 
 class _SettingsScreenState extends State<SettingsScreen> {
-  final _lock = LockService.instance;
+  LockAuth get _lock => widget.lockAuth ?? LockService.instance;
   final _settings = SettingsService.instance;
   final _repo = DocumentRepository.instance;
 
   bool _hasPin = false;
   BiometricKind _bioKind = BiometricKind.none;
+  bool _faceIdEnabled = true;
   bool _remindersEnabled = true;
   CardColorTheme _colorTheme = CardColorTheme.colorlab;
   List<DocumentType> _types = [];
   int _hiddenCount = 0;
   int _deletedCount = 0;
   bool _loading = true;
+
+  /// 底部版本号（如“版本号 v1.0.27（构建 27）”）：从打包进
+  /// Info.plist 的 version/buildNumber 动态读，构建号变了自动跟上；
+  /// 读不到（如测试环境未 mock 通道）为 null，不显示。
+  String? _versionLabel;
 
   @override
   void initState() {
@@ -43,21 +53,34 @@ class _SettingsScreenState extends State<SettingsScreen> {
   Future<void> _load() async {
     final hasPin = await _lock.hasPin;
     final bioKind = await _lock.biometricKind;
+    final faceIdEnabled = await _settings.faceIdEnabled;
     final reminders = await _settings.remindersEnabled;
     final colorTheme = CardColorThemeService.instance.current;
     final types = await _repo.getTypes();
     final hidden = await _repo.getHidden();
     // getRecentlyDeleted 内部先清理过期（超过 30 天）的再计数。
     final deleted = await _repo.getRecentlyDeleted();
+    // 版本号走 PackageInfo 读原生侧 Info.plist：Codemagic 构建时
+    // --build-name=1.0.$BUILD_NUMBER，version 与构建号自动跟上。
+    // 读失败不阻塞设置页加载，只是不显示版本号。
+    String? versionLabel;
+    try {
+      final info = await PackageInfo.fromPlatform();
+      versionLabel = '版本号 v${info.version}（构建 ${info.buildNumber}）';
+    } catch (_) {
+      versionLabel = null;
+    }
     if (!mounted) return;
     setState(() {
       _hasPin = hasPin;
       _bioKind = bioKind;
+      _faceIdEnabled = faceIdEnabled;
       _remindersEnabled = reminders;
       _colorTheme = colorTheme;
       _types = types;
       _hiddenCount = hidden.length;
       _deletedCount = deleted.length;
+      _versionLabel = versionLabel;
       _loading = false;
     });
   }
@@ -74,6 +97,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
     await _settings.setRemindersEnabled(value);
     await _repo.rescheduleAllReminders();
     _load();
+  }
+
+  /// 面容 ID 开关：写盘后立即生效——下次启动、从后台返回时不再验证，
+  /// 直接进首页；再打开则恢复验证（面容 ID 不可用时仍走 PIN 兜底）。
+  /// 只开关面容 ID 这一层，PIN 本身的逻辑不动。
+  Future<void> _toggleFaceId(bool value) async {
+    await _settings.setFaceIdEnabled(value);
+    if (!mounted) return;
+    setState(() => _faceIdEnabled = value);
   }
 
   /// 切换卡片颜色主题：写盘＋立即换色，不用重启（首页卡堆监听
@@ -223,11 +255,20 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final theme = Theme.of(context);
     final customTypes = _types.where((t) => !t.isBuiltin).toList();
     final bioName = _bioKind == BiometricKind.face ? '面容 ID' : '指纹';
+    // 面容 ID 开关关掉时，应用锁实际不起作用：文案要如实说，
+    // 不能还写“始终开启”。未录入时开关不显示（无面容 ID 可开关），
+    // 文案按开关状态区分：开着是密码解锁，关掉是直接进首页。
     final bioSubtitle = switch (_bioKind) {
-      BiometricKind.none =>
-        '未录入面容 ID，将使用密码解锁；在系统设置中录入后自动启用',
-      _ => '已启用（跟随系统设置），打开应用时优先验证',
+      BiometricKind.none => _faceIdEnabled
+          ? '未录入面容 ID，将使用密码解锁；在系统设置中录入后自动启用'
+          : '面容 ID 已关闭：打开应用直接进入首页，无需验证',
+      _ => _faceIdEnabled
+          ? '打开应用时优先验证；面容 ID 不可用时用密码解锁'
+          : '已关闭：打开应用不再验证面容 ID，直接进入首页',
     };
+    final lockSubtitle = _faceIdEnabled
+        ? '始终开启：每次打开应用或从后台返回时都需要验证身份'
+        : '面容 ID 已关闭：打开应用直接进入首页，无需验证';
     // 第 10 条：顶部导航栏改成长条悬浮玻璃（与首页顶部按钮同款），
     // 浮在内容上方；内容滚动时玻璃条不动。
     final topPadding = MediaQuery.paddingOf(context).top;
@@ -246,22 +287,31 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     children: [
                 _sectionTitle(context, '安全'),
                 _card(context, [
-                  const ListTile(
-                    leading: Icon(Icons.lock_outline),
-                    title: Text('应用锁'),
-                    subtitle: Text('始终开启：每次打开应用或从后台返回时都需要验证身份'),
-                  ),
                   ListTile(
-                    leading: Icon(
-                      _bioKind == BiometricKind.face
-                          ? Icons.face
-                          : _bioKind == BiometricKind.fingerprint
-                              ? Icons.fingerprint
-                              : Icons.face_outlined,
-                    ),
-                    title: Text(bioName),
-                    subtitle: Text(bioSubtitle),
+                    leading: const Icon(Icons.lock_outline),
+                    title: const Text('应用锁'),
+                    subtitle: Text(lockSubtitle),
                   ),
+                  // 设备已录入生物识别时给面容 ID 一个开关（默认开启）；
+                  // 未录入时没有可开关的对象，只保留说明行。
+                  if (_bioKind == BiometricKind.none)
+                    ListTile(
+                      leading: const Icon(Icons.face_outlined),
+                      title: Text(bioName),
+                      subtitle: Text(bioSubtitle),
+                    )
+                  else
+                    SwitchListTile(
+                      secondary: Icon(
+                        _bioKind == BiometricKind.face
+                            ? Icons.face
+                            : Icons.fingerprint,
+                      ),
+                      title: Text(bioName),
+                      subtitle: Text(bioSubtitle),
+                      value: _faceIdEnabled,
+                      onChanged: _toggleFaceId,
+                    ),
                   if (_hasPin)
                     ListTile(
                       leading: const Icon(Icons.password_outlined),
@@ -427,6 +477,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     onTap: _deleteAllData,
                   ),
                 ]),
+                // 设置页最底部：版本号（不在卡片里，居中脚注样式）。
+                if (_versionLabel != null) ...[
+                  const SizedBox(height: 24),
+                  Center(
+                    child: Text(
+                      _versionLabel!,
+                      key: const ValueKey('settings-version'),
+                      style: AppText.footnote(context).copyWith(
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
+                ],
               ],
             ),
             // 顶部悬浮玻璃长条（第 10 条）：浮在内容上方，滚动时不动。

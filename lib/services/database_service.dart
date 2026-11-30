@@ -35,7 +35,7 @@ class DatabaseService {
     final path = debugDatabasePath ?? p.join(dir, 'id_wallet.db');
     return openDatabase(
       path,
-      version: 6,
+      version: 7,
       onCreate: (db, version) async {
         await db.execute('''
           CREATE TABLE document_types (
@@ -63,6 +63,7 @@ class DatabaseService {
             member_id TEXT,
             hidden INTEGER NOT NULL DEFAULT 0,
             deleted_at INTEGER,
+            source_pdf_path TEXT,
             FOREIGN KEY (type_id) REFERENCES document_types (id)
           )
         ''');
@@ -197,6 +198,22 @@ class DatabaseService {
           }
           await db.execute(
               'CREATE INDEX IF NOT EXISTS idx_documents_deleted ON documents (deleted_at)');
+        }
+        if (oldVersion < 7) {
+          // v7（第 15 条）：原 PDF 文件引用。上传 PDF 时除渲染图外另存
+          // 一份原 PDF，只存相对文件名（与照片同款做法）；老记录默认
+          // 没有原 PDF（NULL）。先查 PRAGMA 再加列：升级中途被打断后
+          // 重进也不重复加列。
+          final columns = await db.rawQuery(
+            'PRAGMA table_info(documents)',
+          );
+          final names = {
+            for (final c in columns) c['name'] as String?,
+          };
+          if (!names.contains('source_pdf_path')) {
+            await db.execute(
+                'ALTER TABLE documents ADD COLUMN source_pdf_path TEXT');
+          }
         }
       },
     );
