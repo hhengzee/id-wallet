@@ -33,8 +33,11 @@ import 'photo_image.dart';
 /// - 卡片左滑超过阈值：停在操作区露出隐藏与删除（第 13 条），
 ///   点隐藏直接隐藏（设置－已隐藏里可恢复），点删除弹确认框
 ///   （防误删，确认后放进“最近删除”，第 14 条）；没过阈值弹簧弹回；
-/// - 长按拖动：卡片跟手上下移动，越过中线时其他卡让位（弹簧滑开），
-///   松手后顺序写库，下次打开仍是这个顺序；
+/// - 长按拖动：整张卡片被“拿起来”（阴影抬起、跟手指 1:1 走），
+///   卡堆在落点张开一个整卡高的缺口跟着它走、离开的位置合拢，
+///   松手后整卡弹簧落进缺口、缺口再合拢（v1.0.29；v1.0.28 曾把
+///   被拖卡裁成 56px 的带子、只有条子在滑，用户说不对、要整张卡）；
+///   顺序只在松手时定，写库后下次打开仍是这个顺序；
 /// - 堆叠边界用橡皮筋：滑到头再拉，阻力渐增而不是硬停。
 ///
 /// 布局模型：每张卡的 top 由三个连续量决定——轮播偏移 s（单位：张）、
@@ -262,14 +265,37 @@ class _WalletStackState extends State<WalletStack>
   double _grabSlotTop = 0;
   bool _reorderSettling = false;
 
+  /// 排序缺口的额外高度（px，0..卡高 − peek）：被拖卡从卡堆里“拿
+  /// 起来”时，卡堆在落点张开一个整卡高的缺口（缺口高 = peek +
+  /// _gapController.value，满 200 时正好放进一张整卡），邻卡让位；
+  /// 松手落位后缺口弹簧合拢（→0），卡堆恢复折叠间距。
+  /// v1.0.29（录屏 727d7746）：v1.0.28 把被拖卡裁成 56px 的带子，
+  /// 只有条子在滑、卡身留在原地，看着像卡被撕成两截——用户要求
+  /// 拖动时整张卡跟着手指走。所以被拖卡不再裁剪（全程 200 高、
+  /// 浮在卡堆之上 + 阴影抬起），缺口跟着它走。
+  late final AnimationController _gapController;
+
+  /// 缺口合拢进行中（落位弹簧跑完、缺口弹簧合拢中）：被拖卡不再
+  /// 强制画在最上层，改按顶边自然顺序画——下面的卡一边上滑合拢、
+  /// 一边盖住被拖卡的卡身，落位成“插进卡堆”的样子；合拢结束才
+  /// 清 _reorderDocId。合拢开始那一帧，被拖卡正在槽位顶、下面那张
+  /// 卡正在缺口底边（= 被拖卡底边），画序切换前后可见图像相同，
+  /// 不会闪一下。
+  bool _reorderClosing = false;
+
+  /// 排序代次：长按开始时 +1；落位/取消的弹簧 .then 回调只认
+  /// 自己那一代——用户在落位还没跑完就又长按另一张卡时，旧回调
+  /// 不得清掉新一轮的状态。
+  int _reorderGeneration = 0;
+
   /// 拖动中被拖卡当前跨过的槽位（_reorderTop() 折算后四舍五入），
   /// 只用来在跨槽位时给一次触觉反馈；顺序本身不动，松手时才定。
   int _reorderSlot = -1;
 
   /// 排序拖动/落位时被拖卡的当前屏上顶边（相对量，不含 topOffset）：
   /// 拖动中 = 抓取槽位 + 手指位移；落位中 = 新槽位 + 弹簧余量。
-  /// 间隙插值（[_gapTopFor]）与落位裁剪（[_positionedCard]）都以它为准，
-  /// 保证邻卡让位与被拖卡裁剪跟同一根弹簧/同一只手指走。
+  /// 间隙插值（[_gapTopFor]）以它为准，保证邻卡让位与被拖卡跟
+  /// 同一根弹簧/同一只手指走。
 
   /// 排序进行中的本地顺序（父组件的 docs 是快照，拖动时先在本地换位）。
   late List<DocumentRecord> _displayDocs;
@@ -362,6 +388,7 @@ class _WalletStackState extends State<WalletStack>
     _swipeController = AnimationController.unbounded(vsync: this, value: 0);
     _downController = AnimationController.unbounded(vsync: this, value: 0);
     _reorderController = AnimationController.unbounded(vsync: this, value: 0);
+    _gapController = AnimationController.unbounded(vsync: this, value: 0);
     // 展开进度回到 0：收起动画跑完，视觉展开态结束，忘掉上张展开卡。
     // 按值判断而不是等 status == dismissed——弹簧终值不会精确等于 0，
     // 结束时状态是 completed 而不是 dismissed（实测）。
@@ -494,6 +521,7 @@ class _WalletStackState extends State<WalletStack>
     _swipeController.dispose();
     _downController.dispose();
     _reorderController.dispose();
+    _gapController.dispose();
     for (final c in _topOffsets.values) {
       c.dispose();
     }
@@ -560,27 +588,38 @@ class _WalletStackState extends State<WalletStack>
         : _grabSlotTop + _reorderController.value;
   }
 
-  /// 排序拖动/落位时，非被拖卡的顶边（相对量，不含 topOffset）：
-  /// “间隙跟手指”插值——被拖卡在槽位间连续滑动时，其余卡片也连续
-  /// 让位，而不是等手指越过中线才离散换位、再靠位移补偿弹簧追赶。
+  /// 排序拖动/落位/合拢时，非被拖卡的顶边（相对量，不含 topOffset）：
+  /// “整卡缺口跟手指”插值——被拖卡是完整一张卡（200 高、浮在卡堆
+  /// 之上），卡堆在它所在位置张开一个同样 200 高的缺口（缺口高 =
+  /// peek + _gapController.value，缺口弹簧满格时正好放进一张整卡），
+  /// 缺口之外的卡排成紧凑槽位；缺口跟着被拖卡顶边连续滑动。
   ///
-  /// 根因（v1.0.27 录屏 e06929ec、探针实测）：离散换位 + 弹簧滞后
-  /// 时，被挤开的卡还在旧槽位、就被全高画在最上层的被拖卡盖住
-  /// （探针：上拖两格，e 标题被盖满 29px 长达 13/14 帧，d 被盖 6 帧；
-  /// 中间帧 8/16/27px 的部分遮盖就是标题被拦腰切）；落位时顶边
-  /// 只动 7px、裁剪从 375 扫到 224，标题是被裁剪边“扫”出来的。
+  /// 根因（v1.0.28 录屏 727d7746）：v1.0.28 把被拖卡裁成 56px 的
+  /// 带子、缺口也只有 56 高——拖动中途只有条子在滑、卡身留在原地，
+  /// 看着像卡被撕成两截。用户要求拖动时整张卡跟着手指走。
+  /// v1.0.27 的教训仍要守住：被拖卡全高浮在最上层时，它的边扫过
+  /// 邻卡标题行会把标题拦腰切——所以缺口必须正好在被拖卡正下方
+  /// （缺口顶边 = 被拖卡顶边、缺口底边 = 被拖卡底边），邻卡标题
+  /// 要么在缺口之上、要么在缺口之下，永远不落在被拖卡的高度
+  /// 范围里；正在被越过的那一张从缺口下方连续滑到缺口上方，
+  /// 中途藏在被拖卡后面（全程跟手指 1:1，不经过位移补偿弹簧，
+  /// 没有滞后、没有突然出现），只在越过尾声从被拖卡顶边后
+  /// 连续露出——露出过程约 6px 手指行程（1 帧上下），不是
+  /// 长时间拦腰切（v1.0.27 是 13/14 帧）。
   ///
-  /// 算法：把被拖卡看作一条高 peekHeight 的“带子”，位置 p =
-  /// 被拖卡顶边 / peekHeight + s（槽位单位，可取小数）。去掉被拖卡
-  /// 后其余卡片排成紧凑槽位（下标 i，槽顶 i）；带子插进来后：
-  /// - 带子上方的卡不动（槽顶 i）；
-  /// - 带子下方的卡整体下移一个 peek（槽顶 i+1）；
-  /// - 正在被带子越过的那一张（下标 g = floor(p)），槽顶从 g+1
-  ///   连续滑到 g——它从带子下方滑到带子上方，全程跟手指 1:1，
-  ///   不经过位移补偿弹簧，没有滞后、没有突然出现。
-  /// 静止卡的标题行永远碰不到被拖卡的边（它们的条带与带子无重叠）；
-  /// 只有正在越过的那一张会从被拖卡下方滑过（标准换位动作）。
-  /// 带子在槽位 0 之前 / 最后一格之后时不挤占任何卡：其余卡不动。
+  /// 算法：p = 被拖卡顶边 / peekHeight + s（槽位单位，可取小数），
+  /// 夹到 [0, 最后一格]（拖过头时缺口停在端点，不把邻卡推出界）；
+  /// g = floor(p)，frac = p − g；缺口高 G = peek + gapExtra。
+  /// 去掉被拖卡后其余卡片排成紧凑槽位（下标 i，槽顶 i）：
+  /// - 缺口上方的卡不动（槽顶 i）；
+  /// - 缺口下方的卡整体下移一个缺口 G（槽顶 i 的屏上位置 + G）；
+  /// - 正在被越过的那一张（下标 g），槽顶从 (g + G) 连续滑到 g
+  ///   （frac = 0 时在缺口下方、frac = 1 时在缺口上方）。
+  ///   它穿缺口时标题两边各短暂探出一次：钻进时从被拖卡底边下
+  ///   （frac 0→0.11）、探出时从被拖卡顶边后（frac 0.78→0.89），
+  ///   各约 6px 手指行程、1～2 帧，是连续揭示，不是长时间拦腰切。
+  /// 缺口合拢时 G 从 200 收回 56：下面那张卡从被拖卡底边连续
+  /// 上滑到最终槽位，落位成“插进卡堆”的样子（见 _startGapClose）。
   double _gapTopFor(String id) {
     var ci = -1;
     var k = 0;
@@ -594,20 +633,28 @@ class _WalletStackState extends State<WalletStack>
     }
     if (ci < 0) return 0;
     final s = _offsetController.value;
-    final p = _reorderTop() / widget.peekHeight + s;
     final last = _displayDocs.length - 1;
-    if (p < 0 || p > last) return (ci - s) * widget.peekHeight;
+    final p =
+        (_reorderTop() / widget.peekHeight + s).clamp(0.0, last.toDouble());
     final g = p.floor();
     final frac = p - g;
-    double slot;
+    // 弹簧过冲时缺口不超整卡高（超出的 2px 会让缺口底边与被拖卡
+    // 底边错开、露出一条底色缝）。
+    final gap =
+        widget.peekHeight +
+        _gapController.value.clamp(
+          0.0,
+          widget.cardHeight - widget.peekHeight,
+        );
+    double top;
     if (ci < g) {
-      slot = ci.toDouble();
+      top = (ci - s) * widget.peekHeight;
     } else if (ci > g) {
-      slot = (ci + 1).toDouble();
+      top = (ci - s) * widget.peekHeight + gap;
     } else {
-      slot = (g + 1) - frac;
+      top = (g - s) * widget.peekHeight + gap * (1 - frac);
     }
-    return (slot - s) * widget.peekHeight;
+    return top;
   }
 
   /// 某张卡在当前状态下的目标 top（不含位移补偿与左滑让位）。
@@ -1275,7 +1322,19 @@ class _WalletStackState extends State<WalletStack>
     _grabSlotTop = (index - _offsetController.value) * _carouselPitch();
     _reorderSlot = index;
     _reorderSettling = false;
+    _reorderClosing = false;
+    _reorderGeneration++;
     _reorderController.value = 0;
+    // 缺口张开：卡堆在被拖卡位置让出整卡高的缺口（缺口弹簧约 0.2s，
+    // 欠阻尼 0.8）。张开过程里下面的卡从被拖卡底边下滑出来——
+    // 标题是连续露出来的，不是被切的；张开后缺口正好放进一张
+    // 整卡，被拖卡再怎么跟手指走也不盖任何一行标题。
+    _gapController.springTo(
+      widget.cardHeight - widget.peekHeight,
+      dampingRatio: 0.8,
+      response: 0.2,
+      instant: reduceMotion(context),
+    );
     HapticFeedback.mediumImpact();
     setState(() {});
   }
@@ -1332,6 +1391,7 @@ class _WalletStackState extends State<WalletStack>
       _reorderController.value = residual;
     }
     final velocity = details.velocity.pixelsPerSecond.dy;
+    final generation = _reorderGeneration;
     _reorderController
         .springTo(
           0,
@@ -1341,13 +1401,48 @@ class _WalletStackState extends State<WalletStack>
           instant: reduceMotion(context),
         )
         .then((_) {
-          if (!mounted) return;
+          if (!mounted || generation != _reorderGeneration) return;
           final ids = _displayDocs.map((d) => d.id).toList();
+          // 落位弹簧跑完、被拖卡已在槽位顶：再合拢缺口（见
+          // _startGapClose），合拢结束才回调新顺序。
+          _startGapClose(ids, notify: true, generation: generation);
+        });
+  }
+
+  /// 落位/取消的第二段：合拢缺口。
+  ///
+  /// 调用时被拖卡已在目标槽位顶（落位弹簧跑完）或原槽位顶（取消），
+  /// 下面那张卡正在缺口底边（= 被拖卡底边）。这时先把被拖卡改回
+  /// 自然画序（[_reorderClosing]，drawOrder 不再强制置顶），再用
+  /// 缺口弹簧把缺口从整卡高合拢回一个 peek——下面的卡一边上滑、
+  /// 一边盖住被拖卡的卡身，落位成“插进卡堆”的样子。画序切换
+  /// 那一帧可见图像相同（下面那张卡正好从被拖卡底边开始），
+  /// 合拢全程连续、没有一帧跳变；合拢结束才清 _reorderDocId、
+  /// 回调新顺序。
+  void _startGapClose(
+    List<String> ids, {
+    required bool notify,
+    required int generation,
+  }) {
+    if (!mounted || generation != _reorderGeneration) return;
+    setState(() {
+      _reorderClosing = true;
+    });
+    _gapController
+        .springTo(
+          0,
+          dampingRatio: 0.8,
+          response: 0.3,
+          instant: reduceMotion(context),
+        )
+        .then((_) {
+          if (!mounted || generation != _reorderGeneration) return;
           setState(() {
             _reorderDocId = null;
             _reorderSettling = false;
+            _reorderClosing = false;
           });
-          widget.onReorder(ids);
+          if (notify) widget.onReorder(ids);
         });
   }
 
@@ -1355,7 +1450,10 @@ class _WalletStackState extends State<WalletStack>
     if (_reorderDocId != doc.id) return;
     // 取消（手势被打断）：顺序没动过，弹簧把被拖卡送回原槽位，
     // 间隙插值让邻卡跟着连续归位——不要直接清掉（会跳一帧）。
+    // 回到原槽位后再合拢缺口（与松手同一段 _startGapClose），
+    // 顺序没变、不回调 onReorder。
     _reorderSettling = true;
+    final generation = _reorderGeneration;
     _reorderController
         .springTo(
           0,
@@ -1364,11 +1462,12 @@ class _WalletStackState extends State<WalletStack>
           instant: reduceMotion(context),
         )
         .then((_) {
-          if (!mounted) return;
-          setState(() {
-            _reorderDocId = null;
-            _reorderSettling = false;
-          });
+          if (!mounted || generation != _reorderGeneration) return;
+          _startGapClose(
+            _displayDocs.map((d) => d.id).toList(),
+            notify: false,
+            generation: generation,
+          );
         });
   }
 
@@ -1469,6 +1568,7 @@ class _WalletStackState extends State<WalletStack>
             _swipeController,
             _downController,
             _reorderController,
+            _gapController,
             _rebuildSignal,
           ]),
           // 第 3 条：静态子树——卡片内容与信息面板只在外层 build 时建一次；
@@ -1531,7 +1631,11 @@ class _WalletStackState extends State<WalletStack>
                 }
               }
             }
-            if (_reorderDocId != null) {
+            // 长按拖动的卡在拖动/落位时画在最上层（浮在卡堆之上）；
+            // 缺口合拢阶段（_reorderClosing）改回自然顺序：下面的卡
+            // 一边上滑合拢、一边盖住被拖卡的卡身，落位成插进卡堆的
+            // 样子（见 _startGapClose）。
+            if (_reorderDocId != null && !_reorderClosing) {
               final dragged = drawOrder
                   .where((d) => d.id == _reorderDocId)
                   .firstOrNull;
@@ -1664,43 +1768,17 @@ class _WalletStackState extends State<WalletStack>
     // 下滑位移是临时手势量，不参与补偿计算。
     _lastVisualTop[doc.id] = _visualTop(doc.id);
     final swipeDx = doc.id == _swipeDocId ? _swipeController.value : 0.0;
-    // 排序拖动/落位裁剪（录屏 e06929ec，v1.0.28）：
-    // 被拖卡在拖动和落位全程只露一个 peek（56）——它是一条在槽位间
-    // 滑动的“带子”，不是一张全高浮在最上层的卡。v1.0.27 只在落位
-    // 期间裁剪，拖动中仍全高：探针实测被挤开的卡标题被盖满 29px
-    // 长达 13/14 帧（e）和 6 帧（d），中间帧 8/16/27px 的部分遮盖
-    // 就是标题被拦腰切；落位时顶边只动 7px、裁剪边从 375 扫到 224，
-    // 标题是被裁剪边“扫”出来的——这就是用户说的“还是生硬、
-    // 边缘遮挡”。
-    // 裁剪高度只跟被拖卡当前顶边走（不跟弹簧进度）：离最后一格
-    // 一格以上时恒为 peekHeight；滑进最后一格时从 peekHeight
-    // 连续长到 cardHeight（末卡全高、底下没有下一张卡可盖），
-    // 顶边到最后一格槽顶时恰好长满——全程没有一帧的跳变。
-    // 注意：裁剪高度必须落在外层 SizedBox 的高度上——Align 的
-    // heightFactor 在紧约束下会被忽略（探针实测 ClipRect 恒 200），
-    // 只有外层盒子本身变矮，ClipRect 才会真正裁到。
-    // 注意 2：ClipRect + OverflowBox 结构必须常驻、不能只在拖动时
+    // 排序拖动不裁剪（录屏 727d7746，v1.0.29）：v1.0.28 把被拖卡裁成
+    // 56px 的带子、只有条子在滑、卡身留在原地，看着像卡被撕成两截
+    // ——用户要求拖动时整张卡跟着手指走。所以被拖卡全程 200 高、
+    // 不裁剪；缺口（_gapTopFor）正好在它正下方，邻卡标题永远不落
+    // 在它的高度范围里（见 _gapTopFor 的算法注释）。
+    // 注意：ClipRect + OverflowBox 结构必须常驻、不能只在拖动时
     // 才包上——拖动开始（长按触发、手指还按着）时插入/移走它会
     // 改变子树结构，卡片里的 PressScale 被卸载重建，松手时指针
-    // 事件派发到已卸载的监听器上抛错（回归测试实测）。常驻时
-    // 不拖动裁剪高度就是全高、等效于无裁剪；只改外层盒子高度，
-    // 树结构全程不动。
+    // 事件派发到已卸载的监听器上抛错（v1.0.28 回归测试实测）。
+    // 常驻时裁剪高度恒为全高、等效于无裁剪；树结构全程不动。
     final isReorderDragged = doc.id == _reorderDocId;
-    double clipHeight = widget.cardHeight;
-    if (isReorderDragged) {
-      final lastTop =
-          (_displayDocs.length - 1 - _offsetController.value) *
-          widget.peekHeight;
-      // 被拖卡顶边与最后一格槽顶的距离：还差一个 peek 以上时裁到
-      // peek；进入最后一格（顶边 ≥ lastTop − peek）才开始长。
-      final grow =
-          ((_reorderTop() - (lastTop - widget.peekHeight)) /
-                  widget.peekHeight)
-              .clamp(0.0, 1.0);
-      clipHeight =
-          widget.peekHeight +
-          (widget.cardHeight - widget.peekHeight) * grow;
-    }
     final body = Stack(
       children: [
         // 左滑操作区（第 13 条）：卡片向左滑开后在右侧露出
@@ -1740,6 +1818,58 @@ class _WalletStackState extends State<WalletStack>
         Transform.translate(offset: Offset(swipeDx, 0), child: child),
       ],
     );
+    final cardBox = SizedBox(
+      width: double.infinity,
+      height: widget.cardHeight,
+      child: RepaintBoundary(
+        // ClipRect 常驻（见上文“注意”）：裁剪高度恒为全高、等效于
+        // 无裁剪；拖动/落位/合拢都不动它，树结构全程不动。
+        child: ClipRect(
+          // OverflowBox：卡身按全高布局（内部 Column 拿满 200
+          // 高约束、不溢出），只把绘制裁到盒子高度——直接把外层
+          // 盒子压矮会让内容按裁剪高度重排、标题 Column 溢出
+          // 8.2px 报错（v1.0.27 探针实测）。
+          child: OverflowBox(
+            maxHeight: widget.cardHeight,
+            alignment: Alignment.topCenter,
+            child: SizedBox(
+              height: widget.cardHeight,
+              child: body,
+            ),
+          ),
+        ),
+      ),
+    );
+    // 被拖卡“拿起来”的抬起效果：阴影跟缺口张开进度走——缺口张满
+    // 时阴影最重，合拢时阴影跟着淡掉、卡沉回卡堆。阴影画在卡盒
+    // 外面（ClipRect 之外、Transform 之内），不受裁剪；内层 Stack
+    // 是 Clip.none，阴影不会被堆叠盒子裁掉。
+    // 注意：阴影 Container 必须常驻、不能只在拖动时才包上——
+    // 拖动开始（长按触发、手指还按着）时插入/移走它会改变子树
+    // 结构，卡片里的 PressScale 被卸载重建，松手时指针事件派发
+    // 到已卸载的监听器上抛错（v1.0.29 回归测试实测：State 已
+    // unmounted、RenderPointerListener DISPOSED；与 ClipRect 常驻
+    // 是同一个坑）。常驻时不拖动透明度就是 0、等效于无阴影；
+    // key 按卡片区分（供测试读阴影透明度）。
+    final lift = isReorderDragged
+        ? (_gapController.value /
+                (widget.cardHeight - widget.peekHeight))
+            .clamp(0.0, 1.0)
+        : 0.0;
+    final boxChild = Container(
+      key: ValueKey('reorder-lift-shadow-${doc.id}'),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(kWalletCardRadius),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: 0.30 * lift),
+            blurRadius: 18,
+            offset: const Offset(0, 10),
+          ),
+        ],
+      ),
+      child: cardBox,
+    );
     return Transform.translate(
       key: ValueKey(doc.id),
       // Transform 是 Stack 的直接子节点（不用 Positioned 定盒子）：
@@ -1747,28 +1877,7 @@ class _WalletStackState extends State<WalletStack>
       // 测子节点，手指点到的就是视觉上的卡片；同时拖动时不再触发
       // 全栈重新布局，只合成、不重绘。
       offset: Offset(0, top),
-      child: SizedBox(
-        width: double.infinity,
-        height: isReorderDragged ? clipHeight : widget.cardHeight,
-        child: RepaintBoundary(
-          // ClipRect 常驻（见上文“注意 2”）：不拖动时裁剪高度是全高，
-          // 等效于无裁剪；拖动/落位时外层盒子变矮才真正裁到。
-          child: ClipRect(
-            // OverflowBox：卡身按全高布局（内部 Column 拿满 200
-            // 高约束、不溢出），只把绘制裁到 clipHeight——
-            // 直接把外层盒子压矮会让内容按裁剪高度重排、
-            // 标题 Column 溢出 8.2px 报错（探针实测）。
-            child: OverflowBox(
-              maxHeight: widget.cardHeight,
-              alignment: Alignment.topCenter,
-              child: SizedBox(
-                height: widget.cardHeight,
-                child: body,
-              ),
-            ),
-          ),
-        ),
-      ),
+      child: boxChild,
     );
   }
 }

@@ -812,12 +812,17 @@ void main() {
         ),
         findsNWidgets(6),
       );
-      // 卡片由 Transform 直接挂在 Stack 下（不是 Positioned top 驱动）。
+      // 卡片由 Transform 直接挂在 Stack 下（不是 Positioned top 驱动）；
+      // Transform 的直接子节点是常驻的抬起阴影 Container（v1.0.29，
+      // 见 _positionedCard“注意”），其子节点才是卡片 SizedBox。
       expect(
         find.descendant(
           of: find.byType(WalletStack),
           matching: find.byWidgetPredicate(
-            (w) => w is Transform && w.child is SizedBox,
+            (w) =>
+                w is Transform &&
+                w.child is Container &&
+                (w.child as Container).child is SizedBox,
           ),
         ),
         findsNWidgets(3),
@@ -838,14 +843,13 @@ void main() {
       expect(topOf(tester, '银行卡'), lessThan(topOf(tester, '身份证')));
     });
 
-    testWidgets('长按排序落位：被拖卡的卡身跟落位弹簧一起收进槽位、不跳变', (tester) async {
-      // 根因（录屏 e06929ec，v1.0.28）：v1.0.27 只在落位期间裁剪，
-      // 拖动中被拖卡仍全高画在最上层——探针实测上拖两格时被挤开的卡
-      // 标题被盖满 29px 长达 13/14 帧，中间帧 8/16/27px 的部分遮盖
-      // 就是标题被拦腰切；落位时顶边只动 7px、裁剪边从 375 扫到 224，
-      // 标题是被裁剪边“扫”出来的。修法：拖动和落位全程只露一个
-      // peek（56），邻卡按间隙插值跟手指连续让位、不再离散换位。
-      // 几何与真实首页一致（peekHeight 56）。
+    testWidgets('长按排序落位：被拖卡整张跟落位弹簧收进槽位、缺口合拢、不跳变', (tester) async {
+      // 根因（录屏 727d7746，v1.0.29）：v1.0.28 把被拖卡裁成 56px
+      // 的“带子”拖动和落位——拖动中途只有条子在滑、卡身留在原地，
+      // 看着像卡被撕成两截，用户说不对、要整张卡。修法：被拖卡全
+      // 程 200 高、不裁剪（带阴影抬起），卡堆在落点张开一个整卡
+      // 高的缺口跟着它走；松手后整卡弹簧落进缺口、缺口再合拢，
+      // 邻卡标题全程不被拦腰切。几何与真实首页一致（peekHeight 56）。
       List<String>? reordered;
       await pumpStack(
         tester,
@@ -853,16 +857,16 @@ void main() {
         peekHeight: 56,
       );
 
-      double clipHeightOf(String id) {
-        final transform = find.byWidgetPredicate(
-          (w) => w is Transform && w.key == ValueKey(id),
-        );
-        final clip = find.descendant(
-          of: transform,
-          matching: find.byType(ClipRect),
-        );
-        if (clip.evaluate().isEmpty) return -1;
-        return tester.getSize(clip.first).height;
+      /// 抬起阴影的透明度（0 = 无阴影/不在拖动中）。阴影 Container
+      /// 常驻（见 _positionedCard“注意”），key 按卡片区分。
+      double shadowAlpha() {
+        final shadow = find.byKey(const ValueKey('reorder-lift-shadow-a'));
+        if (shadow.evaluate().isEmpty) return 0;
+        final container = tester.widget<Container>(shadow);
+        final decoration = container.decoration as BoxDecoration?;
+        final boxShadow = decoration?.boxShadow;
+        if (boxShadow == null || boxShadow.isEmpty) return 0;
+        return boxShadow.first.color.a;
       }
 
       // 小步跟手往下拖 80px：跨过 28px 中线换到 1 号槽（槽顶 56）。
@@ -875,55 +879,38 @@ void main() {
       }
       // 拖动跟手：卡顶基本在手指位置。
       expect(cardTopOf(tester, 'a'), closeTo(80, 6));
-      // 拖动中被拖卡已裁成一条“带子”：离最后一格一格以上时裁到
-      // 一个 peek（56），滑进最后一格区域（槽顶 112 − peek 56 = 56）
-      // 后按顶边连续长大——卡顶约 80px 时裁剪约
-      // 56 + 144 × (80−56)/56 ≈ 117.7，全程没有一帧的跳变。
-      final dragTopA = cardTopOf(tester, 'a');
-      expect(
-        clipHeightOf('a'),
-        closeTo(56 + 144 * ((dragTopA - 56) / 56), 3),
-      );
+      // 拖动中被拖卡是整张（200 高、不裁剪），且带抬起阴影
+      // （缺口已张开、阴影最重，透明度约 0.30）。
+      expect(shadowAlpha(), closeTo(0.30, 0.05));
       await gesture.up();
 
-      // 落位弹簧逐帧：可见底边 V = 卡顶 + 裁剪高度；裁剪消失后
-      // （落位完成）V = min(卡底, 下一张卡顶)。
-      // 注意：ClipRect 结构常驻（v1.0.28，见 _positionedCard“注意 2”），
-      // 裁剪是否生效不能靠“有没有 ClipRect”判断——落位完成前
-      // （reordered 还是 null）裁剪生效，完成后裁剪高度回到全高、
-      // 不再裁。
+      // 落位弹簧 + 缺口合拢逐帧：可见底边 V = min(被拖卡底边,
+      // 下一张卡顶)——落位时被拖卡浮在最上层、V 是卡底；合拢时
+      // 下一张卡上滑盖住卡身、V 是它的顶边；两段在切换点连续。
+      // 注意：ClipRect 结构常驻（v1.0.28，见 _positionedCard“注意”），
+      // 裁剪高度恒为全高、不再裁被拖卡；落位/合拢是否结束只看
+      // onReorder 有没有回调。
       double? prevV;
       var maxJump = 0.0;
-      var sawClip = false;
-      var lastClip = 200.0;
-      for (var i = 0; i < 120 && reordered == null; i++) {
+      for (var i = 0; i < 200 && reordered == null; i++) {
         await tester.pump(const Duration(milliseconds: 16));
         final topA = cardTopOf(tester, 'a');
         final topC = cardTopOf(tester, 'c');
-        final clip = clipHeightOf('a');
-        final clipping = reordered == null;
-        final v = clipping
-            ? topA + clip
-            : (topA + 200 < topC ? topA + 200 : topC);
+        final v = topA + 200 < topC ? topA + 200 : topC;
         if (prevV != null) {
           final d = (v - prevV).abs();
           if (d > maxJump) maxJump = d;
         }
-        if (clipping) {
-          sawClip = true;
-          lastClip = clip;
-        }
         prevV = v;
       }
       expect(reordered, ['b', 'a', 'c']);
-      // 落位期间裁剪生效、最后收到最终露边 56。
-      expect(sawClip, isTrue);
-      expect(lastClip, closeTo(56, 2));
       // 可见底边全程连续：单帧最大变化远小于修复前的一帧 144px。
       expect(maxJump, lessThan(40));
       await tester.pumpAndSettle();
       expect(cardTopOf(tester, 'a'), closeTo(56, 2));
       expect(cardTopOf(tester, 'c'), closeTo(112, 2));
+      // 落位结束：阴影已随缺口合拢淡掉。
+      expect(shadowAlpha(), 0);
     });
 
     group('v1.0.20 面板不透光 / 插入 / 回弹', () {

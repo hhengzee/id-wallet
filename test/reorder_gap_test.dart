@@ -4,23 +4,43 @@ import 'package:id_wallet/models/document.dart';
 import 'package:id_wallet/widgets/document_card.dart';
 import 'package:id_wallet/widgets/wallet_stack.dart';
 
-/// 回归（v1.0.28，录屏 e06929ec）：卡片排序插入动画——
-/// ① 松手落位还是生硬；② 边缘遮挡（标题被拦腰切）。
-/// 根因（探针实测）：v1.0.27 只在落位期间裁剪，拖动中被拖卡全高画在
-/// 最上层，被挤开的卡标题被盖满 29px 长达 13/14 帧；落位时顶边只动
-/// 7px、裁剪边从 375 扫到 224，标题是被裁剪边“扫”出来的。
-/// 修法：被拖卡在拖动和落位全程只露一个 peek（56），邻卡按间隙插值
-/// 跟手指连续让位，不再离散换位加弹簧滞后。
+/// 回归（v1.0.29，录屏 727d7746）：卡片排序拖动——用户反馈 v1.0.28
+/// “只移了顶部部分，是不对的，要移动整张卡片”：v1.0.28 把被拖卡裁成
+/// 56px 的带子，拖动中途只有条子在滑、卡身留在原地，像卡被撕成两截。
+/// 修法（v1.0.29）：被拖卡全程 200 高、不裁剪，带阴影抬起、跟手指
+/// 1:1 走；卡堆在落点张开一个整卡高的缺口跟着它走、离开的位置合拢；
+/// 松手后整卡弹簧落进缺口、缺口再合拢。守住的两点：邻卡标题全程不
+/// 被拦腰切（v1.0.27 的教训），邻卡跟手指连续让位、落位无跳变
+/// （v1.0.28 修好的）。
 ///
 /// 断言口径：
+/// - 被拖卡全程完整可见：外框高度恒为 200（不是 56 的条子）；
+/// - 被拖卡顶边跟手指 1:1（误差 ≤2px）；
+/// - 长按后缺口已张开：缺口下方第一张卡的顶边 ≥ 被拖卡底边 − 1；
 /// - 静止卡（顶边落在离散槽位上，误差 ≤0.5px）的标题行全程不被
-///   被拖卡的可见带子盖住（相交高度 0）；
-/// - 正在越过的卡（顶边在槽位之间）不判标题遮挡——它从带子下方
-///   滑过是标准换位动作，但它的顶边必须跟手指连续动（单帧 ≤16px），
-///   不能滞后、不能突然出现；
-/// - 被拖卡可见底边 V（顶边 + 裁剪；裁剪消失后取下一张卡顶）单帧
-///   最大变化 < 40px；
-/// - 落位后顺序与各卡顶边精确到位。
+///   被拖卡盖住（相交高度 0）；
+/// - 标题部分遮盖分边统计：只在被拖卡确实画在最上层时才算（抬起
+///   阴影透明度 > 0.29），且只算拖动/落位阶段（长按抬起的 ~200ms
+///   过渡不采样——下面那张卡从被拖卡底边下连续滑出、标题是被
+///   自己的滑动揭示的，不是被静止的裁剪边切的）；被越过的卡在穿
+///   缺口时标题两边都会短暂探出——钻进时从被拖卡底边下（frac
+///   0→0.11，约 6px 手指行程）、探出时从被拖卡顶边后（frac
+///   0.78→0.89，同样约 6px）——每边 1～2 帧，是设计固有的连续揭示，
+///   不是 v1.0.27 的签名（静止标题被裁剪边“扫”出来、连续 13/14
+///   帧）。所以断言的是连续帧数（同一张卡连续被部分遮盖 ≤3 帧）
+///   和总数（≤12），而不是某条边为 0；静止卡标题零遮挡另由
+///   violations 兜底；
+/// - 正在越过的卡（顶边在槽位之间）不判标题遮挡——它从被拖卡后方
+///   滑过是标准换位动作，但它的顶边必须跟手指连续动（单帧 ≤40px），
+///   不能滞后、不能突然出现；40px 而不是 v1.0.28 的 16px：缺口是
+///   整卡高 200px，被越过的卡要在手指走一格（56px）的时间里穿过
+///   整个缺口，速度是手指的 200/56 ≈ 3.57 倍（8px 步进时 28.6px/
+///   帧）；合拢时缺口弹簧把下面卡上拉，峰值约 24px/帧——两者都是
+///   连续的公式/弹簧驱动运动，不是跳变；真正的跳变（v1.0.27 的
+///   一帧 144px）40px 仍能抓住；
+/// - 被拖卡可见底边 V（抬起时 = 卡底；合拢时 = 下一张卡顶，两段在
+///   切换点连续）单帧最大变化 < 40px；
+/// - 落位后顺序与各卡顶边精确到位；取消时顺序不变、各卡回原槽位。
 
 DocumentRecord _doc(String id, String typeId) => DocumentRecord(
   id: id,
@@ -75,15 +95,19 @@ class _GapHarness extends StatelessWidget {
 class _DragTrace {
   final List<String> violations = [];
   double maxVJump = 0;
-  double lastClip = -1;
-  bool sawClip = false;
-  final List<double> clipSeries = [];
+  double draggedHeightMin = double.infinity;
+  double topFollowMaxErr = 0;
+  int topEdgePartials = 0;
+  int bottomEdgePartials = 0;
+  int maxPartialRun = 0;
+  double shadowAlphaDrag = -1;
+  bool gapOpenAtLongpress = false;
   List<String>? reordered;
   Map<String, double> finalTops = {};
 }
 
 void main() {
-  group('v1.0.28 排序间隙跟手', () {
+  group('v1.0.29 排序整卡跟手', () {
     late Map<String, String> labels;
     late List<String> ids;
 
@@ -113,17 +137,22 @@ void main() {
       return rectOf(tester, text);
     }
 
-    double clipHeightOf(WidgetTester tester, String id) {
-      final transform = find.byWidgetPredicate(
-        (w) => w is Transform && w.key == ValueKey(id),
+    /// 抬起阴影的透明度（0 = 无阴影/不在拖动中）。阴影 Container
+    /// 常驻（见 _positionedCard“注意”），key 按卡片区分。
+    double shadowAlpha(WidgetTester tester, String dragId) {
+      final shadow = find.byKey(
+        ValueKey('reorder-lift-shadow-$dragId'),
       );
-      final clip = find.descendant(
-        of: transform,
-        matching: find.byType(ClipRect),
-      );
-      if (clip.evaluate().isEmpty) return -1;
-      return tester.getSize(clip.first).height;
+      if (shadow.evaluate().isEmpty) return 0;
+      final container = tester.widget<Container>(shadow);
+      final decoration = container.decoration as BoxDecoration?;
+      final boxShadow = decoration?.boxShadow;
+      if (boxShadow == null || boxShadow.isEmpty) return 0;
+      return boxShadow.first.color.a;
     }
+
+    bool shadowPresent(WidgetTester tester, String dragId) =>
+        shadowAlpha(tester, dragId) > 0;
 
     double coverPx(Rect title, Rect over) {
       final inter = title.intersect(over);
@@ -142,6 +171,7 @@ void main() {
       required String dragId,
       required int steps,
       required double dyPerStep,
+      bool cancel = false,
     }) async {
       labels = docLabels;
       ids = docs.map((d) => d.id).toList();
@@ -156,28 +186,57 @@ void main() {
 
       var prevTops = <String, double>{};
       double? prevV;
+      double baseTop = 0;
+      var dragStep = -1;
+      String? partialRunCard;
+      var partialRunLen = 0;
 
       void sample(String phase) {
         final dRect = cardRect(tester, dragId);
-        final clip = clipHeightOf(tester, dragId);
-        // 裁剪是否生效：只在拖动/落位进行中（ClipRect 结构常驻，
-        // 见 _positionedCard“注意 2”，不能靠有没有 ClipRect 判断）。
-        // 长按瞬间排序已开始，也算生效期。
-        final clipping =
+        final alpha = shadowAlpha(tester, dragId);
+        final reorderActive =
+            trace.reordered == null &&
             (phase == 'longpress' ||
                 phase.startsWith('drag') ||
-                phase.startsWith('settle')) &&
-            trace.reordered == null;
-        if (clipping) {
-          trace.sawClip = true;
-          trace.lastClip = clip;
-          trace.clipSeries.add(clip);
+                phase.startsWith('settle'));
+        // 被拖卡是否确实画在最上层：合拢阶段（_reorderClosing）改回
+        // 自然画序、下面的卡盖住被拖卡，几何重叠不再是遮挡。画序
+        // 状态没有直接的 widget 可读，用阴影透明度当观测值：抬起/
+        // 落位时阴影最重（≈0.30），合拢时跟着缺口淡掉。
+        final draggedOnTop = reorderActive && alpha > 0.29;
+        if (phase.startsWith('drag')) {
+          trace.shadowAlphaDrag = alpha;
         }
-        // 可见底边 V：裁剪生效时 = 卡顶 + 裁剪；否则 =
-        // min(卡底, 下一张卡顶)——与旧测试同一口径。
+        // 被拖卡外框高度：全程 200（不是 56 的条子）。
+        if (phase == 'longpress' ||
+            phase.startsWith('drag') ||
+            phase.startsWith('settle')) {
+          if (dRect.height < trace.draggedHeightMin) {
+            trace.draggedHeightMin = dRect.height;
+          }
+        }
+        // 跟手 1:1：顶边 = 长按时顶边 + 累计手指位移。
+        if (phase.startsWith('drag')) {
+          dragStep++;
+          final expected = baseTop + (dragStep + 1) * dyPerStep;
+          final err = (dRect.top - expected).abs();
+          if (err > trace.topFollowMaxErr) trace.topFollowMaxErr = err;
+        }
+        // 长按时缺口已张开：缺口下方第一张卡的顶边 ≥ 被拖卡底边。
+        if (phase == 'longpress') {
+          final below = ids
+              .where((id) => id != dragId)
+              .map((id) => cardRect(tester, id).top)
+              .where((t) => t > dRect.top + 1)
+              .fold<double?>(null, (m, t) => m == null || t < m ? t : m);
+          trace.gapOpenAtLongpress =
+              below == null || below >= dRect.bottom - 1;
+        }
+        // 可见底边 V：抬起时 = 被拖卡底边；合拢/静止时 =
+        // min(卡底, 下一张卡顶)——两段在切换点连续。
         double v;
-        if (clipping) {
-          v = dRect.top + clip;
+        if (draggedOnTop) {
+          v = dRect.bottom;
         } else {
           final below = ids
               .where((id) => id != dragId)
@@ -185,8 +244,8 @@ void main() {
               .where((t) => t > dRect.top + 1)
               .fold<double?>(null, (m, t) => m == null || t < m ? t : m);
           v = below == null
-              ? dRect.top + 200
-              : (dRect.top + 200 < below ? dRect.top + 200 : below);
+              ? dRect.bottom
+              : (dRect.bottom < below ? dRect.bottom : below);
         }
         if (prevV != null) {
           final d = (v - prevV!).abs();
@@ -194,20 +253,15 @@ void main() {
         }
         prevV = v;
         // 各卡标题遮挡与顶边连续性。
-        // 遮挡要按绘制顺序算：排序进行中（_reorderDocId 非空）被拖卡
-        // 强制画在最上层，几何重叠即被盖；排序结束/未开始时按顶边
-        // 升序绘制，下面的卡画在被拖卡上面、几何重叠也不被盖。
-        // （不分这个，start/end 帧会把静止态下被拖卡 200 高的盒子
-        // 与下方卡的几何重叠误判成遮挡。）
-        final reorderActive =
-            trace.reordered == null &&
-            (phase == 'longpress' ||
-                phase.startsWith('drag') ||
-                phase.startsWith('settle'));
+        // 遮挡要按绘制顺序算：被拖卡画在最上层时几何重叠即被盖；
+        // 合拢/静止时按顶边升序绘制，下面的卡画在被拖卡上面、
+        // 几何重叠也不被盖。（不分这个，start/end 帧会把静止态下
+        // 被拖卡 200 高的盒子与下方卡的几何重叠误判成遮挡。）
+        final partialCards = <String>{};
         for (final id in ids) {
           final top = cardRect(tester, id).top;
           final prev = prevTops[id];
-          if (prev != null && (top - prev).abs() > 16) {
+          if (prev != null && (top - prev).abs() > 40) {
             trace.violations.add(
               '$phase 卡 $id 顶边一帧跳 ${(top - prev).toStringAsFixed(1)}px'
               '（${prev.toStringAsFixed(1)} → ${top.toStringAsFixed(1)}）',
@@ -218,13 +272,44 @@ void main() {
           final title = titleRect(tester, id, labels[id]!);
           final cover = coverPx(title, dRect);
           final covered =
-              cover > 0.5 && (reorderActive || top < dRect.top);
+              cover > 0.5 && (draggedOnTop || top < dRect.top);
           if (isStationary(top) && covered) {
             trace.violations.add(
               '$phase 卡 $id 静止在槽位顶 ${top.toStringAsFixed(1)}，'
               '标题被盖 ${cover.toStringAsFixed(1)}px',
             );
           }
+          // 标题部分遮盖分边统计（只在被拖卡画在最上层时算）：
+          // 被越过的卡穿缺口时标题两边都会短暂探出——钻进时从
+          // 被拖卡底边下、探出时从被拖卡顶边后，各 1～2 帧。
+          if (draggedOnTop &&
+              cover > 0.5 &&
+              cover < title.height - 0.5) {
+            if (dRect.top > title.top && dRect.top < title.bottom) {
+              trace.topEdgePartials++;
+              partialCards.add(id);
+            } else if (dRect.bottom > title.top &&
+                dRect.bottom < title.bottom) {
+              trace.bottomEdgePartials++;
+              partialCards.add(id);
+            }
+          }
+        }
+        // 部分遮盖连续帧：同一张卡连续多帧被部分遮盖 = v1.0.27
+        // 的签名（标题被裁剪边“扫”出来、连续 13/14 帧）；新设计
+        // 里被越过的卡每边只探出 1～2 帧。
+        if (partialCards.length == 1 &&
+            partialCards.first == partialRunCard) {
+          partialRunLen++;
+        } else if (partialCards.length == 1) {
+          partialRunCard = partialCards.first;
+          partialRunLen = 1;
+        } else {
+          partialRunCard = null;
+          partialRunLen = 0;
+        }
+        if (partialRunLen > trace.maxPartialRun) {
+          trace.maxPartialRun = partialRunLen;
         }
       }
 
@@ -241,14 +326,37 @@ void main() {
       );
       final gesture = await tester.startGesture(center);
       await tester.pump(const Duration(milliseconds: 600));
+      // 长按抬起的 ~200ms 过渡不采样：缺口张开、下面那张卡从被拖卡
+      // 底边下连续滑出。过渡跑完再开始断言——否则 start 帧到
+      // longpress 帧之间下面那张卡顶边一共要滑 144px，会被误判成
+      // “一帧跳变”。过渡本身是连续的（缺口弹簧），不采样不等于不验：
+      // longpress 帧断言缺口已张开。
+      for (var i = 0; i < 40; i++) {
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      prevTops = {};
+      prevV = null;
+      partialRunCard = null;
+      partialRunLen = 0;
       sample('longpress');
+      baseTop = cardRect(tester, dragId).top;
       for (var i = 0; i < steps; i++) {
         await gesture.moveBy(Offset(0, dyPerStep));
         await tester.pump(const Duration(milliseconds: 16));
         sample('drag$i');
       }
-      await gesture.up();
-      for (var i = 0; i < 120 && trace.reordered == null; i++) {
+      if (cancel) {
+        await gesture.cancel();
+      } else {
+        await gesture.up();
+      }
+      // 落位弹簧 + 缺口合拢逐帧：松手时 onReorder 回调，取消时阴影
+      // 消失（缺口合拢完、_reorderDocId 清掉）；任一条件满足即结束。
+      for (var i = 0;
+          i < 200 &&
+              (trace.reordered == null || cancel) &&
+              shadowPresent(tester, dragId);
+          i++) {
         await tester.pump(const Duration(milliseconds: 16));
         sample('settle$i');
       }
@@ -286,21 +394,21 @@ void main() {
       );
       expect(trace.violations, isEmpty, reason: trace.violations.join('\n'));
       expect(trace.reordered, ['a', 'b', 'c', 'f', 'd', 'e']);
+      // 被拖卡全程整张：外框恒 200、跟手 1:1、缺口已张开、带阴影。
+      expect(trace.draggedHeightMin, closeTo(200, 1));
+      expect(trace.topFollowMaxErr, lessThanOrEqualTo(2));
+      expect(trace.gapOpenAtLongpress, isTrue);
+      expect(trace.shadowAlphaDrag, closeTo(0.30, 0.05));
+      // 标题部分遮盖：同一张卡连续 ≤3 帧、总数 ≤12（见文件头口径）。
+      // 标题部分遮盖：同一张卡连续 ≤3 帧（不是 v1.0.27 的 13 帧连扫），
+      // 总数 ≤12。
+      expect(trace.maxPartialRun, lessThanOrEqualTo(3));
+      expect(
+        trace.topEdgePartials + trace.bottomEdgePartials,
+        lessThanOrEqualTo(12),
+      );
       // 可见底边全程连续（v1.0.27 修复前一帧 144px）。
       expect(trace.maxVJump, lessThan(40));
-      // 落位收尾时被拖卡已裁到一个 peek（56）。
-      expect(trace.sawClip, isTrue);
-      expect(trace.lastClip, closeTo(56, 2));
-      // 拖出最后一格时裁剪从全高 200 连续收到 56（不跳变）。
-      expect(trace.clipSeries.first, closeTo(200, 2));
-      expect(trace.clipSeries.last, closeTo(56, 2));
-      for (var i = 1; i < trace.clipSeries.length; i++) {
-        expect(
-          trace.clipSeries[i],
-          lessThanOrEqualTo(trace.clipSeries[i - 1] + 1),
-          reason: '裁剪第 $i 帧反向长回去了',
-        );
-      }
       // 落位后各卡精确到位。
       expect(trace.finalTops['a'], closeTo(0, 2));
       expect(trace.finalTops['b'], closeTo(56, 2));
@@ -325,14 +433,24 @@ void main() {
       );
       expect(trace.violations, isEmpty, reason: trace.violations.join('\n'));
       expect(trace.reordered, ['b', 'a', 'c']);
+      expect(trace.draggedHeightMin, closeTo(200, 1));
+      expect(trace.topFollowMaxErr, lessThanOrEqualTo(2));
+      expect(trace.gapOpenAtLongpress, isTrue);
+      expect(trace.shadowAlphaDrag, closeTo(0.30, 0.05));
+      // 标题部分遮盖：同一张卡连续 ≤3 帧（不是 v1.0.27 的 13 帧连扫），
+      // 总数 ≤12。
+      expect(trace.maxPartialRun, lessThanOrEqualTo(3));
+      expect(
+        trace.topEdgePartials + trace.bottomEdgePartials,
+        lessThanOrEqualTo(12),
+      );
       expect(trace.maxVJump, lessThan(40));
-      expect(trace.lastClip, closeTo(56, 2));
       expect(trace.finalTops['b'], closeTo(0, 2));
       expect(trace.finalTops['a'], closeTo(56, 2));
       expect(trace.finalTops['c'], closeTo(112, 2));
     });
 
-    testWidgets('拖到最后一格：被拖卡连续长到全高', (tester) async {
+    testWidgets('拖到最后一格：整卡到底、不变坏', (tester) async {
       final trace = await runDrag(
         tester,
         docs: [
@@ -347,22 +465,134 @@ void main() {
       );
       expect(trace.violations, isEmpty, reason: trace.violations.join('\n'));
       expect(trace.reordered, ['b', 'c', 'a']);
+      expect(trace.draggedHeightMin, closeTo(200, 1));
+      expect(trace.topFollowMaxErr, lessThanOrEqualTo(2));
+      expect(trace.gapOpenAtLongpress, isTrue);
+      expect(trace.shadowAlphaDrag, closeTo(0.30, 0.05));
+      // 标题部分遮盖：同一张卡连续 ≤3 帧（不是 v1.0.27 的 13 帧连扫），
+      // 总数 ≤12。
+      expect(trace.maxPartialRun, lessThanOrEqualTo(3));
+      expect(
+        trace.topEdgePartials + trace.bottomEdgePartials,
+        lessThanOrEqualTo(12),
+      );
       expect(trace.maxVJump, lessThan(40));
-      // 滑进最后一格时裁剪从 peek 连续长到全高 200。
-      expect(trace.clipSeries.first, closeTo(56, 2));
-      expect(trace.lastClip, closeTo(200, 2));
-      // 落位弹簧是欠阻尼（阻尼比 0.8），顶边过冲时裁剪会跟着回落
-      // 一两 px——连续变化不是跳变，容差 5px；真跳变是几十 px。
-      for (var i = 1; i < trace.clipSeries.length; i++) {
-        expect(
-          trace.clipSeries[i],
-          greaterThanOrEqualTo(trace.clipSeries[i - 1] - 5),
-          reason: '裁剪第 $i 帧反向缩回去了',
-        );
-      }
       expect(trace.finalTops['b'], closeTo(0, 2));
       expect(trace.finalTops['c'], closeTo(56, 2));
       expect(trace.finalTops['a'], closeTo(112, 2));
+    });
+
+    testWidgets('用户录屏场景：中行卡下拖一格，整张卡跟着手指走', (tester) async {
+      // 录屏 727d7746：起始 身份证/工行储蓄/中行信用/机动车商业/
+      // 交强险/浙商驾乘，结束 身份证/工行储蓄/机动车商业/中行信用/
+      // 交强险/浙商驾乘。b、c 都是银行卡（工行储蓄/中行信用卡），
+      // d、e、f 都是保险——标题按卡片定位，不按文本区分。
+      final trace = await runDrag(
+        tester,
+        docs: [
+          _doc('a', 'id_card'),
+          _doc('b', 'bank_card'),
+          _doc('c', 'bank_card'),
+          _doc('d', 'insurance'),
+          _doc('e', 'insurance'),
+          _doc('f', 'insurance'),
+        ],
+        docLabels: {
+          'a': '身份证',
+          'b': '银行卡',
+          'c': '银行卡',
+          'd': '保险',
+          'e': '保险',
+          'f': '保险',
+        },
+        dragId: 'c',
+        steps: 7,
+        dyPerStep: 8,
+      );
+      expect(trace.violations, isEmpty, reason: trace.violations.join('\n'));
+      expect(trace.reordered, ['a', 'b', 'd', 'c', 'e', 'f']);
+      expect(trace.draggedHeightMin, closeTo(200, 1));
+      expect(trace.topFollowMaxErr, lessThanOrEqualTo(2));
+      expect(trace.gapOpenAtLongpress, isTrue);
+      expect(trace.shadowAlphaDrag, closeTo(0.30, 0.05));
+      // 标题部分遮盖：同一张卡连续 ≤3 帧（不是 v1.0.27 的 13 帧连扫），
+      // 总数 ≤12。
+      expect(trace.maxPartialRun, lessThanOrEqualTo(3));
+      expect(
+        trace.topEdgePartials + trace.bottomEdgePartials,
+        lessThanOrEqualTo(12),
+      );
+      expect(trace.maxVJump, lessThan(40));
+      expect(trace.finalTops['a'], closeTo(0, 2));
+      expect(trace.finalTops['b'], closeTo(56, 2));
+      expect(trace.finalTops['d'], closeTo(112, 2));
+      expect(trace.finalTops['c'], closeTo(168, 2));
+      expect(trace.finalTops['e'], closeTo(224, 2));
+      expect(trace.finalTops['f'], closeTo(280, 2));
+    });
+
+    testWidgets('取消拖动：顺序不变、各卡回原槽位、不跳变', (tester) async {
+      final trace = await runDrag(
+        tester,
+        docs: [
+          _doc('a', 'id_card'),
+          _doc('b', 'bank_card'),
+          _doc('c', 'insurance'),
+        ],
+        docLabels: {'a': '身份证', 'b': '银行卡', 'c': '保险'},
+        dragId: 'b',
+        steps: 7,
+        dyPerStep: 8,
+        cancel: true,
+      );
+      expect(trace.violations, isEmpty, reason: trace.violations.join('\n'));
+      expect(trace.reordered, isNull);
+      expect(trace.draggedHeightMin, closeTo(200, 1));
+      expect(trace.topFollowMaxErr, lessThanOrEqualTo(2));
+      expect(trace.gapOpenAtLongpress, isTrue);
+      // 标题部分遮盖：同一张卡连续 ≤3 帧（不是 v1.0.27 的 13 帧连扫），
+      // 总数 ≤12。
+      expect(trace.maxPartialRun, lessThanOrEqualTo(3));
+      expect(
+        trace.topEdgePartials + trace.bottomEdgePartials,
+        lessThanOrEqualTo(12),
+      );
+      expect(trace.maxVJump, lessThan(40));
+      expect(trace.finalTops['a'], closeTo(0, 2));
+      expect(trace.finalTops['b'], closeTo(56, 2));
+      expect(trace.finalTops['c'], closeTo(112, 2));
+    });
+
+    testWidgets('从最后一格上拖一格：整卡跟手、顺序正确', (tester) async {
+      final trace = await runDrag(
+        tester,
+        docs: [
+          _doc('a', 'id_card'),
+          _doc('b', 'bank_card'),
+          _doc('c', 'insurance'),
+        ],
+        docLabels: {'a': '身份证', 'b': '银行卡', 'c': '保险'},
+        dragId: 'c',
+        steps: 7,
+        dyPerStep: -8,
+      );
+      expect(trace.violations, isEmpty, reason: trace.violations.join('\n'));
+      expect(trace.reordered, ['a', 'c', 'b']);
+      expect(trace.draggedHeightMin, closeTo(200, 1));
+      expect(trace.topFollowMaxErr, lessThanOrEqualTo(2));
+      expect(trace.gapOpenAtLongpress, isTrue);
+      expect(trace.shadowAlphaDrag, closeTo(0.30, 0.05));
+      // 标题部分遮盖：同一张卡连续 ≤3 帧（不是 v1.0.27 的 13 帧连扫），
+      // 总数 ≤12。
+      expect(trace.maxPartialRun, lessThanOrEqualTo(3));
+      expect(
+        trace.topEdgePartials + trace.bottomEdgePartials,
+        lessThanOrEqualTo(12),
+      );
+      expect(trace.maxVJump, lessThan(40));
+      expect(trace.finalTops['a'], closeTo(0, 2));
+      expect(trace.finalTops['c'], closeTo(56, 2));
+      expect(trace.finalTops['b'], closeTo(112, 2));
     });
   });
 }
