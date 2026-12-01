@@ -14,6 +14,7 @@ class OcrLine {
     this.y = 0,
     this.width = 0,
     this.height = 0,
+    this.source = 'raw',
   });
 
   factory OcrLine.fromMap(Map<String, dynamic> map) => OcrLine(
@@ -35,6 +36,31 @@ class OcrLine {
   final double y;
   final double width;
   final double height;
+
+  /// 这行来自哪一路识别：'raw'（原图）或 'enhanced'（增强图）。
+  /// Swift 通道只返回原图行，默认 'raw'；双路合并时增强图胜出的
+  /// 行由 [mergeOcrLines] 标成 'enhanced'，供“识别原文”调试
+  /// 入口展示，解析层不依赖它。
+  final String source;
+
+  OcrLine copyWith({
+    String? text,
+    double? confidence,
+    double? x,
+    double? y,
+    double? width,
+    double? height,
+    String? source,
+  }) =>
+      OcrLine(
+        text: text ?? this.text,
+        confidence: confidence ?? this.confidence,
+        x: x ?? this.x,
+        y: y ?? this.y,
+        width: width ?? this.width,
+        height: height ?? this.height,
+        source: source ?? this.source,
+      );
 
   /// 是否带有可用包围盒。
   bool get hasBox => width > 0 && height > 0;

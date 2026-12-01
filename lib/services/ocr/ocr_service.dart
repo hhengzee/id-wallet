@@ -60,6 +60,50 @@ class OcrService {
   /// 文件被裁剪替换后由 [invalidateRecognition] 清除（旧试认失效）。
   final Map<String, Map<int, OcrResult>> _orientationTrials = {};
 
+  /// 最近一次识别的调试文本（照片路径 -> 文本）：最终进解析器的那组行
+  /// （双路合并后的结果），每行标来源（原图/增强图）与置信度；
+  /// 只保存在内存里，供编辑页“识别原文”入口展示，不入库、不上传。
+  /// 文件被裁剪替换后由 [invalidateRecognition] 清除。
+  final Map<String, String> _recognitionDebug = {};
+
+  /// 取某张照片最近一次识别的调试文本；没有记录时返回 null。
+  String? recognitionDebug(String imagePath) => _recognitionDebug[imagePath];
+
+  /// 供 180° 重认分支调用：重认被采用后，调试文本改为重认的那组行，
+  /// 否则“识别原文”里还是旧方向的旧行、与最终字段对不上。
+  void noteRecognitionDebug(String imagePath, String debugText) {
+    _recognitionDebug[imagePath] = debugText;
+  }
+
+  /// 把一组识别行格式化为调试文本：标题 + 每行来源与置信度。
+  static String formatOcrDebugLines(String title, List<OcrLine> lines) {
+    final buf = StringBuffer(title);
+    if (lines.isEmpty) {
+      buf.write('\n（无识别行）');
+      return buf.toString();
+    }
+    for (final line in lines) {
+      final src = line.source == 'enhanced' ? '增强' : '原图';
+      buf.write(
+        '\n[$src ${line.confidence.toStringAsFixed(2)}] ${line.text}',
+      );
+    }
+    return buf.toString();
+  }
+
+  void _storeRecognitionDebug(
+    String imagePath,
+    String title,
+    List<OcrLine> lines,
+  ) {
+    var text = formatOcrDebugLines(title, lines);
+    final orientation = _orientationDebug[imagePath];
+    if (orientation != null) {
+      text += '\n$orientation';
+    }
+    _recognitionDebug[imagePath] = text;
+  }
+
   /// 取某张照片的方向决策调试文字；没有记录时返回 null。
   String? orientationDebug(String imagePath) => _orientationDebug[imagePath];
 
@@ -81,6 +125,7 @@ class OcrService {
     _recognizedCache.remove(imagePath);
     _orientationDebug.remove(imagePath);
     _orientationTrials.remove(imagePath);
+    _recognitionDebug.remove(imagePath);
   }
 
   void _cacheResult(String path, OcrResult result) {
@@ -120,20 +165,47 @@ class OcrService {
   /// 只在最终解析前用。增强的临时文件用完即删。
   Future<OcrResult> recognizeEnhanced(String imagePath) async {
     final base = await recognize(imagePath);
-    if (!isSupported || base.status != OcrStatus.ok) return base;
+    if (!isSupported || base.status != OcrStatus.ok) {
+      _storeRecognitionDebug(
+        imagePath,
+        '识别未成功（${base.status.name}），未做增强合并',
+        const [],
+      );
+      return base;
+    }
     // 文件不存在时直接回落原图结果（同步判断，不启动异步读文件——
     // testWidgets 的 FakeAsync 区里真实异步 I/O 等不到，会挂住）。
-    if (!File(imagePath).existsSync()) return base;
+    if (!File(imagePath).existsSync()) {
+      _storeRecognitionDebug(imagePath, '原图文件不存在，未做增强合并', base.lines);
+      return base;
+    }
     try {
       final bytes = await File(imagePath).readAsBytes();
       final enhancedBytes = await enhanceImageBytes(bytes);
-      if (enhancedBytes == null) return base;
+      if (enhancedBytes == null) {
+        _storeRecognitionDebug(imagePath, '增强失败，未做合并', base.lines);
+        return base;
+      }
       final enhancedPath = '$imagePath.enhanced.jpg';
       try {
         await File(enhancedPath).writeAsBytes(enhancedBytes);
         final enhanced = await recognize(enhancedPath);
-        if (enhanced.status != OcrStatus.ok) return base;
-        return OcrResult.fromLines(mergeOcrLines(base.lines, enhanced.lines));
+        if (enhanced.status != OcrStatus.ok) {
+          _storeRecognitionDebug(
+            imagePath,
+            '增强图识别未成功，未做合并',
+            base.lines,
+          );
+          return base;
+        }
+        final merged = mergeOcrLines(base.lines, enhanced.lines);
+        _storeRecognitionDebug(
+          imagePath,
+          '合并后 ${merged.length} 行'
+          '（原图 ${base.lines.length} 行，增强图 ${enhanced.lines.length} 行）',
+          merged,
+        );
+        return OcrResult.fromLines(merged);
       } finally {
         try {
           await File(enhancedPath).delete();
@@ -142,6 +214,7 @@ class OcrService {
         }
       }
     } catch (_) {
+      _storeRecognitionDebug(imagePath, '增强过程异常，未做合并', base.lines);
       return base;
     }
   }

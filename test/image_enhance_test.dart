@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:id_wallet/services/ocr/image_enhance.dart';
 import 'package:id_wallet/services/ocr/ocr_models.dart';
 import 'package:id_wallet/services/ocr/ocr_service.dart';
+import 'package:id_wallet/services/ocr/validators.dart';
 import 'package:image/image.dart' as img;
 
 /// 识别前图像增强 + 双路合并测试（第 1 项）。
@@ -29,32 +30,53 @@ OcrLine line(
       height: height,
     );
 
+/// Luhn-valid Visa test card number, generated at runtime from a fixed
+/// test prefix (never a real card number).
+String _luhnValid16(String prefix15) {
+  for (var d = 0; d <= 9; d++) {
+    final candidate = '$prefix15$d';
+    if (luhnCheck(candidate)) return candidate;
+  }
+  throw StateError('no Luhn check digit for $prefix15');
+}
+
+String _grouped(String number) =>
+    '${number.substring(0, 4)} ${number.substring(4, 8)} '
+    '${number.substring(8, 12)} ${number.substring(12, 16)}';
+
+/// 正确的测试卡号（分组形式）与一位读错的版本（末位 +1）。
+final _visaCard = _luhnValid16('411111111111111');
+final _visaCardGrouped = _grouped(_visaCard);
+final _visaCardWrongGrouped = _grouped(
+  '${_visaCard.substring(0, 15)}${(int.parse(_visaCard[15]) + 1) % 10}',
+);
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   group('mergeOcrLines', () {
     test('增强图同位置更高置信度的行替换原图行', () {
       final base = [
-        line('4662 4559 2514 8394', 0.55, y: 0.5),
+        line(_visaCardGrouped, 0.55, y: 0.5),
         line('中国银行', 0.9, y: 0.7),
       ];
       final enhanced = [
-        line('4662 4559 2514 8394', 0.93, y: 0.5),
+        line(_visaCardGrouped, 0.93, y: 0.5),
         line('中国银行', 0.9, y: 0.7),
       ];
       final merged = mergeOcrLines(base, enhanced);
       expect(merged.length, 2);
-      expect(merged[1].text, '4662 4559 2514 8394');
+      expect(merged[1].text, _visaCardGrouped);
       expect(merged[1].confidence, 0.93);
     });
 
     test('增强图置信度只高一点点时不替换（噪声级差异不换行）', () {
-      final base = [line('4662 4559 2514 8394', 0.9, y: 0.5)];
-      final enhanced = [line('4662 4559 2514 8395', 0.92, y: 0.5)];
+      final base = [line(_visaCardGrouped, 0.9, y: 0.5)];
+      final enhanced = [line(_visaCardWrongGrouped, 0.92, y: 0.5)];
       final merged = mergeOcrLines(base, enhanced);
       expect(merged.length, 1);
       // 只高 0.02，没过 +0.05 的门槛：保留原图读数，不采增强版。
-      expect(merged.first.text, '4662 4559 2514 8394');
+      expect(merged.first.text, _visaCardGrouped);
     });
 
     test('增强图新认出的行（原图没有）补进来，低置信度的不补', () {
@@ -72,7 +94,7 @@ void main() {
     test('原图行一行都不少：增强图少认了也不丢', () {
       final base = [
         line('中国银行', 0.9, y: 0.7),
-        line('4662 4559 2514 8394', 0.55, y: 0.5),
+        line(_visaCardGrouped, 0.55, y: 0.5),
       ];
       final merged = mergeOcrLines(base, const []);
       expect(merged.length, 2);
@@ -81,7 +103,7 @@ void main() {
     test('正常印刷字：两路相同，合并结果与原图一致', () {
       final base = [
         line('中国银行', 0.92, y: 0.7),
-        line('4662 4559 2514 8394', 0.91, y: 0.5),
+        line(_visaCardGrouped, 0.91, y: 0.5),
         line('VALID THRU 06/31', 0.9, y: 0.3),
       ];
       final merged = mergeOcrLines(base, List.of(base));
@@ -171,7 +193,7 @@ void main() {
             // 增强图：卡号读对且置信度高。
             return [
               {
-                'text': '4662 4559 2514 8394',
+                'text': _visaCardGrouped,
                 'confidence': 0.93,
                 'x': 0.1,
                 'y': 0.5,
@@ -183,7 +205,7 @@ void main() {
           // 原图：浮雕字读错一位且置信度低。
           return [
             {
-              'text': '4662 4559 2514 8395',
+              'text': _visaCardWrongGrouped,
               'confidence': 0.55,
               'x': 0.1,
               'y': 0.5,
@@ -197,7 +219,7 @@ void main() {
             await OcrService.instance.recognizeEnhanced(path);
         expect(result.status, OcrStatus.ok);
         expect(result.lines.length, 1);
-        expect(result.lines.first.text, '4662 4559 2514 8394');
+        expect(result.lines.first.text, _visaCardGrouped);
         // 增强临时文件用完即删。
         expect(await File('$path.enhanced.jpg').exists(), isFalse);
       } finally {

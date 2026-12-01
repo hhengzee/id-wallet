@@ -5,8 +5,20 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:id_wallet/models/document.dart';
 import 'package:id_wallet/services/card_color_theme_service.dart';
+import 'package:id_wallet/services/ocr/validators.dart';
 import 'package:id_wallet/utils/card_colors.dart';
 import 'package:id_wallet/widgets/document_card.dart';
+
+/// Luhn-valid test card number, generated at runtime (never a real number).
+String _luhnValid16(String prefix15) {
+  for (var d = 0; d <= 9; d++) {
+    final candidate = '$prefix15$d';
+    if (luhnCheck(candidate)) return candidate;
+  }
+  throw StateError('no Luhn check digit for $prefix15');
+}
+
+final _cmbCard = _luhnValid16('622588012345100');
 
 /// 卡片副标题与正面排版测试（参考随身卡夹：左类型名加粗 + 副标题，
 /// 右上角只留小图标；第 3 条修订后证件名称字段已去掉，卡片标题恒为类型名）。
@@ -35,8 +47,8 @@ void main() {
     test('银行卡显示尾号', () {
       expect(
         cardSubtitleFor(
-            fakeDoc(typeId: 'bank_card', number: '6225880123451002')),
-        '尾号1002',
+            fakeDoc(typeId: 'bank_card', number: _cmbCard)),
+        '尾号${_cmbCard.substring(12)}',
       );
     });
 
@@ -44,7 +56,7 @@ void main() {
       expect(
         cardSubtitleFor(fakeDoc(
           typeId: 'bank_card',
-          number: '6225880123451002',
+          number: _cmbCard,
           fields: const {'bank_name': '招商银行'},
         )),
         '招商银行',
@@ -134,7 +146,7 @@ void main() {
 
   testWidgets('卡片正面：左上角为类型名、副标题为尾号', (tester) async {
     final doc =
-        fakeDoc(typeId: 'bank_card', number: '6225880123451002');
+        fakeDoc(typeId: 'bank_card', number: _cmbCard);
     await tester.pumpWidget(
       MaterialApp(
         home: Scaffold(
@@ -147,13 +159,13 @@ void main() {
       ),
     );
     expect(find.text('银行卡'), findsOneWidget);
-    expect(find.text('尾号1002'), findsOneWidget);
+    expect(find.text('尾号${_cmbCard.substring(12)}'), findsOneWidget);
   });
 
   testWidgets('银行卡有银行名时副标题显示银行名', (tester) async {
     final doc = fakeDoc(
       typeId: 'bank_card',
-      number: '6225880123451002',
+      number: _cmbCard,
       fields: const {'bank_name': '招商银行'},
     );
     await tester.pumpWidget(
@@ -168,7 +180,7 @@ void main() {
       ),
     );
     expect(find.text('招商银行'), findsOneWidget);
-    expect(find.text('尾号1002'), findsNothing);
+    expect(find.text('尾号${_cmbCard.substring(12)}'), findsNothing);
   });
 
   testWidgets('卡片底部有效期至用中文年月日', (tester) async {
@@ -192,7 +204,7 @@ void main() {
   testWidgets('副标题接在大字后面、同一行（第 9 条）', (tester) async {
     final doc = fakeDoc(
       typeId: 'bank_card',
-      number: '6225880123451002',
+      number: _cmbCard,
       fields: const {'bank_name': '招商银行', 'card_type': '储蓄卡'},
     );
     await tester.pumpWidget(
@@ -225,7 +237,7 @@ void main() {
   testWidgets('showSubtitle=false 时只显示大字证件名（第 9 条）', (tester) async {
     final doc = fakeDoc(
       typeId: 'bank_card',
-      number: '6225880123451002',
+      number: _cmbCard,
       fields: const {'bank_name': '招商银行', 'card_type': '储蓄卡'},
     );
     await tester.pumpWidget(
@@ -728,7 +740,7 @@ void main() {
           home: Scaffold(
             body: WalletCard(
               doc: fakeDoc(
-                number: '6225880123451002',
+                number: _cmbCard,
                 expiryDate: DateTime(2028, 9, 8),
               ),
               typeName: '身份证',
@@ -761,7 +773,8 @@ void main() {
       );
       expect(zone, findsOneWidget);
       // 下部一行（号码）在大色块上，用白字 0.85，不是上部深字。
-      final number = find.text('622•••••••••1002');
+      final number =
+          find.text('622${'•' * 9}${_cmbCard.substring(12)}');
       expect(number, findsOneWidget);
       expect(
         tester.widget<Text>(number).style?.color,

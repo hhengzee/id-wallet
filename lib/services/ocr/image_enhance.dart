@@ -75,12 +75,13 @@ List<OcrLine> mergeOcrLines(List<OcrLine> base, List<OcrLine> enhanced) {
     }
     if (best >= 0 && bestDist < 0.04) {
       if (line.confidence > base[best].confidence + 0.05) {
-        merged[best] = line;
+        // 增强图胜出：标来源，供“识别原文”调试入口展示是哪路读出的。
+        merged[best] = line.copyWith(source: 'enhanced');
       }
       continue;
     }
     if (line.confidence >= 0.5) {
-      merged.add(line);
+      merged.add(line.copyWith(source: 'enhanced'));
     }
   }
   merged.sort(_visionOrder);

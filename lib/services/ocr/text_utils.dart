@@ -451,9 +451,10 @@ Iterable<({String value, double confidence})> _bankCardCandidates(
 /// - 候选来源见 [_bankCardCandidates]：单行数字串、相邻多行纯片段行
 ///   的拼接、以及纠正后过 Luhn 的易混字母串（无上下文时每串最多纠
 ///   2 个字符，有强银行卡上下文时最多纠 3 个，低置信度行最多纠
-///   4 个且须同时过 Luhn 与已知 BIN；低置信度行上的纯数字串不过
-///   Luhn 时还可逐位翻转一位数字，同样须过 Luhn 与已知 BIN，
-///   不猜号）；
+///   4 个且须同时过 Luhn 与已知 BIN）。
+///   数字读成另一位数字（如 6 读成 8）不在这里纠：逐位试翻会造出
+///   多个同样过 Luhn 与 BIN 的候选、无法判定真值，等于猜号，
+///   已否决（见 [findBankCardNumber]）。
 /// - 优先同时满足“已知卡组织 BIN 前缀 + Luhn 通过”的候选
 ///   （如银联 62 开头且 Luhn 通过）；
 /// - 其次 Luhn 通过的候选；再次 BIN 已知的候选；

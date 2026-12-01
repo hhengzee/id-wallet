@@ -103,6 +103,12 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
   /// 识别全文（随记录保存，不再单独展示点选）。
   String? _ocrRawText;
 
+  /// 最近一次识别的调试文本：最终进解析器的那组行（双路合并后），
+  /// 每行标来源（原图/增强图）与置信度。只保存在内存里，不入库、
+  /// 不上传；有内容时照片区下方出现“识别原文”入口，可查看与复制，
+  /// 用于向开发者反馈识别问题。
+  String? _ocrDebugText;
+
   bool _loading = true;
   bool _saving = false;
 
@@ -361,6 +367,23 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
     await _recognizePhotos(added);
   }
 
+  /// 刷新“识别原文”调试文本：从识别服务里取最近一次识别合并后的
+  /// 原始行（每行来源与置信度），按照片标注拼起来；识别失败时也
+  /// 刷新（调试文本里会写明未做合并的原因）。
+  void _refreshOcrDebug(List<DocumentPhoto> photos) {
+    final parts = <String>[];
+    for (final photo in photos) {
+      final debug = OcrService.instance.recognitionDebug(photo.path);
+      if (debug != null && debug.isNotEmpty) {
+        parts.add('【${photo.label}】\n$debug');
+      }
+    }
+    if (!mounted) return;
+    setState(() {
+      _ocrDebugText = parts.isEmpty ? null : parts.join('\n\n');
+    });
+  }
+
   /// 对多张新照片做 OCR 识别并合并到表单：只弹一次框、逐张识别后合并。
   /// 没选过类型时，先自动判断证件类型并预选；判断不出则类型保持为空
   /// （不再默认回落到身份证），用通用字段解析。
@@ -373,6 +396,7 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
         photoPaths: paths,
         fallbackTypeKey: '',
       );
+      _refreshOcrDebug(photos);
       if (result == null || !mounted) return;
       if (result.typeKey.isNotEmpty && result.typeKey != _typeId) {
         final match = _types.where((t) => t.id == result.typeKey);
@@ -393,6 +417,7 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
       typeKey: typeKey,
       photoPaths: paths,
     );
+    _refreshOcrDebug(photos);
     if (parsed == null || !mounted) return;
     await _applyParsed(parsed);
   }
@@ -408,6 +433,7 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
         photoPath: photo.path,
         fallbackTypeKey: '',
       );
+      _refreshOcrDebug([photo]);
       if (result == null || !mounted) return;
       if (result.typeKey.isNotEmpty && result.typeKey != _typeId) {
         final match = _types.where((t) => t.id == result.typeKey);
@@ -428,6 +454,7 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
       typeKey: typeKey,
       photoPath: photo.path,
     );
+    _refreshOcrDebug([photo]);
     if (parsed == null || !mounted) return;
     await _applyParsed(parsed);
   }
@@ -1127,6 +1154,30 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
                                 );
                               },
                             ),
+                          // 调试入口：最近一次识别的原始行（来源+置信度），
+                          // 只在识别过后出现；文本只保存在内存里，可一键
+                          // 复制发回来定位识别问题，不改变正常流程。
+                          if (_ocrDebugText != null &&
+                              _ocrDebugText!.isNotEmpty) ...[
+                            const SizedBox(height: 8),
+                            Align(
+                              alignment: Alignment.centerLeft,
+                              child: TextButton.icon(
+                                onPressed: () => showOcrDebugDialog(
+                                  context,
+                                  _ocrDebugText!,
+                                ),
+                                icon: const Icon(
+                                  Icons.text_snippet_outlined,
+                                  size: 16,
+                                ),
+                                label: const Text(
+                                  '识别原文',
+                                  style: TextStyle(fontSize: 13),
+                                ),
+                              ),
+                            ),
+                          ],
                         ],
                       ),
                     ),
@@ -1468,3 +1519,46 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
 }
 
 enum ImageSourceKind { camera, gallery }
+
+/// 识别原文调试弹窗：展示最近一次识别合并后的原始文本行（含每行
+/// 来源与置信度），可一键复制；只用于向开发者反馈识别问题，
+/// 文本只保存在内存里、不上传、不入库。
+Future<void> showOcrDebugDialog(
+  BuildContext context,
+  String debugText,
+) async {
+  await showDialog<void>(
+    context: context,
+    builder: (context) => AlertDialog(
+      title: const Text('识别原文'),
+      content: SizedBox(
+        width: double.maxFinite,
+        child: SingleChildScrollView(
+          child: SelectableText(
+            debugText,
+            style: const TextStyle(fontSize: 13),
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('关闭'),
+        ),
+        FilledButton(
+          onPressed: () async {
+            await Clipboard.setData(ClipboardData(text: debugText));
+            if (context.mounted) {
+              final messenger = ScaffoldMessenger.of(context);
+              Navigator.of(context).pop();
+              messenger.showSnackBar(
+                const SnackBar(content: Text('已复制识别原文')),
+              );
+            }
+          },
+          child: const Text('复制'),
+        ),
+      ],
+    ),
+  );
+}

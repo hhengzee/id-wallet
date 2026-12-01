@@ -1,7 +1,17 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:id_wallet/models/document.dart';
+import 'package:id_wallet/services/ocr/validators.dart';
 import 'package:id_wallet/utils/card_colors.dart';
 import 'package:id_wallet/utils/format.dart';
+
+/// Luhn-valid test card number, generated at runtime (never a real number).
+String _luhnValid16(String prefix15) {
+  for (var d = 0; d <= 9; d++) {
+    final candidate = '$prefix15$d';
+    if (luhnCheck(candidate)) return candidate;
+  }
+  throw StateError('no Luhn check digit for $prefix15');
+}
 
 void main() {
   group('maskNumber', () {
@@ -12,7 +22,8 @@ void main() {
 
     test('长号码保留前 3 后 4，中间打码', () {
       expect(maskNumber('110101199001011234'), '110•••••••••••1234');
-      expect(maskNumber('6222021234567890'), '622•••••••••7890');
+      final card = _luhnValid16('622202123456789');
+      expect(maskNumber(card), '622${'•' * 9}${card.substring(12)}');
     });
 
     test('短号码只保留首尾', () {

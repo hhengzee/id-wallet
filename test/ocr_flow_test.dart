@@ -4,6 +4,26 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:id_wallet/services/ocr/ocr_flow.dart';
 import 'package:id_wallet/services/ocr/ocr_models.dart';
 import 'package:id_wallet/services/ocr/ocr_service.dart';
+import 'package:id_wallet/services/ocr/validators.dart';
+
+/// Luhn-valid test card numbers, generated at runtime from a fixed test
+/// prefix (never a real card number); failing variants flip the check
+/// digit (guaranteed Luhn failure).
+String _withCheckDigit(String prefix) {
+  for (var d = 0; d <= 9; d++) {
+    final candidate = '$prefix$d';
+    if (luhnCheck(candidate)) return candidate;
+  }
+  throw StateError('no Luhn check digit for $prefix');
+}
+
+String _flipCheckDigit(String number, int by) =>
+    '${number.substring(0, number.length - 1)}'
+    '${(int.parse(number[number.length - 1]) + by) % 10}';
+
+final _icbcValid = _withCheckDigit('622202123456789');
+final _icbcFailA = _flipCheckDigit(_icbcValid, 1);
+final _icbcFailB = _flipCheckDigit(_icbcValid, 2);
 
 /// OcrFlow 的 180° 校验驱动重认测试：关键号码校验失败（疑似照片上下颠倒）
 /// 时，把图片转 180° 重认一次，通过则采用新结果，否则转回原样。
@@ -102,17 +122,17 @@ void main() {
     mockChannel(
       firstLines: [
         line('中国工商银行', 0.9),
-        line('6222021234567890', 0.9), // Luhn 失败（倒置误读）
+        line(_icbcFailA, 0.9), // Luhn 失败（倒置误读）
       ],
       retryLines: [
         line('中国工商银行', 0.92),
-        line('6222021234567894', 0.93), // Luhn 通过
+        line(_icbcValid, 0.93), // Luhn 通过
       ],
       calls: calls,
     );
     final result = await runRecognize(tester, typeKey: 'bank_card');
     expect(result, isNotNull);
-    expect(result!.valueOf('card_number'), '6222021234567894');
+    expect(result!.valueOf('card_number'), _icbcValid);
     expect(result.field('card_number')?.hasIssue, isFalse);
     // 只转了一次 180°（没转回去）。
     expect(rotateCount(calls), 1);
@@ -127,17 +147,17 @@ void main() {
     mockChannel(
       firstLines: [
         line('中国工商银行', 0.9),
-        line('6222021234567890', 0.9), // Luhn 失败
+        line(_icbcFailA, 0.9), // Luhn 失败
       ],
       retryLines: [
         line('中国工商银行', 0.9),
-        line('6222021234567891', 0.9), // 仍 Luhn 失败
+        line(_icbcFailB, 0.9), // 仍 Luhn 失败
       ],
       calls: calls,
     );
     final result = await runRecognize(tester, typeKey: 'bank_card');
     expect(result, isNotNull);
-    expect(result!.valueOf('card_number'), '6222021234567890');
+    expect(result!.valueOf('card_number'), _icbcFailA);
     expect(result.field('card_number')?.hasIssue, isTrue);
     // 转过去一次、转回来一次。
     expect(rotateCount(calls), 2);
@@ -169,17 +189,17 @@ void main() {
     mockChannel(
       firstLines: [
         line('中国工商银行', 0.9),
-        line('6222021234567894', 0.93), // Luhn 通过
+        line(_icbcValid, 0.93), // Luhn 通过
       ],
       retryLines: [
         line('中国工商银行', 0.9),
-        line('6222021234567894', 0.93),
+        line(_icbcValid, 0.93),
       ],
       calls: calls,
     );
     final result = await runRecognize(tester, typeKey: 'bank_card');
     expect(result, isNotNull);
-    expect(result!.valueOf('card_number'), '6222021234567894');
+    expect(result!.valueOf('card_number'), _icbcValid);
     expect(rotateCount(calls), 0);
   });
 }

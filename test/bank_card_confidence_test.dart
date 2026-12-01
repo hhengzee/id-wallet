@@ -24,19 +24,28 @@ String withCheckDigit(String first15) {
   throw StateError('no Luhn check digit for $first15');
 }
 
+String _grouped(String number) =>
+    '${number.substring(0, 4)} ${number.substring(4, 8)} '
+    '${number.substring(8, 12)} ${number.substring(12, 16)}';
+
+/// Visa 测试号（现算）与第 6 位读错的版本（1 被读成 8）。
+final _visaBase = withCheckDigit('411111111111111');
+final _visaCorrupted =
+    '${_visaBase.substring(0, 5)}8${_visaBase.substring(6)}';
+
 void main() {
   group('低置信度行纠 4 个（须同时过 Luhn 与已知 BIN）', () {
     test('4 处误读在低置信度行上被救回', () {
-      // Visa 测试号 4111111111111111，末 4 位被读成 llll（4 处误读）。
+      // Visa 测试号（现算），末 4 位被读成 llll（4 处误读）。
       final best = pickBestBankCardNumber([
-        lines(['4111 1111 1111 llll'], confidence: 0.5),
+        lines(['${_grouped(_visaBase).substring(0, 14)} llll'], confidence: 0.5),
       ]);
-      expect(best?.value, '4111111111111111');
+      expect(best?.value, _visaBase);
     });
 
     test('同一串在高置信度行上不救（只纠没把握的字）', () {
       final best = pickBestBankCardNumber([
-        lines(['4111 1111 1111 llll'], confidence: 0.9),
+        lines(['${_grouped(_visaBase).substring(0, 14)} llll'], confidence: 0.9),
       ]);
       expect(best, isNull);
     });
@@ -55,19 +64,19 @@ void main() {
 
     test('断成两行的片段共 4 处误读，低置信度时拼回', () {
       final best = pickBestBankCardNumber([
-        lines(['4111 llll', '1111 1111'], confidence: 0.5),
+        lines(['${_visaBase.substring(0, 4)} llll', '${_visaBase.substring(4, 8)} ${_visaBase.substring(8, 12)}'], confidence: 0.5),
       ]);
-      expect(best?.value, '4111111111111111');
+      expect(best?.value, _visaBase);
     });
   });
 
   group('数字读成另一位数字时不猜（留给多路试认）', () {
     test('一位数字读错时不逐位翻猜', () {
-      // 4111111111111111 的第 6 位 1 被读成 8，Luhn 不过。
+      // 测试号的第 6 位 1 被读成 8，Luhn 不过。
       // 逐位试翻会造出多个同样过 Luhn 与 BIN 的候选、无法判定真值，
       // 所以不翻猜：第 1 路原样返回读错的串（界面标橙请核对），
       // 而不是凭空翻出一个“正确”的号。
-      const corrupted = '4111181111111111';
+      final corrupted = _visaCorrupted;
       expect(luhnCheck(corrupted), isFalse);
       final best = pickBestBankCardNumber([
         lines([corrupted], confidence: 0.5),
@@ -76,12 +85,12 @@ void main() {
     });
 
     test('另一路试认读对时汇总取读对的一路', () {
-      const corrupted = '4111181111111111';
+      final corrupted = _visaCorrupted;
       final best = pickBestBankCardNumber([
         lines([corrupted], confidence: 0.5),
-        lines(['4111111111111111'], confidence: 0.9),
+        lines([_visaBase], confidence: 0.9),
       ]);
-      expect(best?.value, '4111111111111111');
+      expect(best?.value, _visaBase);
     });
   });
 }

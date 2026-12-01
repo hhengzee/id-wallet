@@ -2,7 +2,17 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:id_wallet/services/ocr/field_dedup.dart';
 import 'package:id_wallet/services/ocr/ocr_models.dart';
 import 'package:id_wallet/services/ocr/parser_registry.dart';
+import 'package:id_wallet/services/ocr/validators.dart';
 import 'package:id_wallet/services/photo_service.dart';
+
+/// Luhn-valid test card number, generated at runtime (never a real number).
+String _luhnValid16(String prefix15) {
+  for (var d = 0; d <= 9; d++) {
+    final candidate = '$prefix15$d';
+    if (luhnCheck(candidate)) return candidate;
+  }
+  throw StateError('no Luhn check digit for $prefix15');
+}
 
 void main() {
   group('展示去重（第 6 条反馈）', () {
@@ -44,7 +54,11 @@ void main() {
       final rows = dedupeDisplayFields(
         [
           (key: 'id_number', label: '身份证号', value: '110101199001011237'),
-          (key: 'card_number', label: '卡号', value: '6222021234567894'),
+          (
+            key: 'card_number',
+            label: '卡号',
+            value: _luhnValid16('622202123456789')
+          ),
         ],
         typeKey: 'id_card',
         coreNumber: '110101199001011237',

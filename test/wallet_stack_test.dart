@@ -5,11 +5,23 @@ import 'package:flutter/physics.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:id_wallet/models/document.dart';
 import 'package:id_wallet/screens/photo_crop_screen.dart';
+import 'package:id_wallet/services/ocr/validators.dart';
 import 'package:id_wallet/widgets/apple_design.dart';
 import 'package:id_wallet/widgets/document_card.dart';
 import 'package:id_wallet/widgets/photo_image.dart';
 import 'package:id_wallet/widgets/wallet_stack.dart';
 import 'package:image/image.dart' as img;
+
+/// Luhn-valid test card number, generated at runtime (never a real number).
+String _luhnValid16(String prefix15) {
+  for (var d = 0; d <= 9; d++) {
+    final candidate = '$prefix15$d';
+    if (luhnCheck(candidate)) return candidate;
+  }
+  throw StateError('no Luhn check digit for $prefix15');
+}
+
+final _cmbCard = _luhnValid16('622588012345100');
 
 /// WalletStack 测试：吸附计算（纯函数）与四种手势
 /// （上下滑动切换、点卡展开、右滑删除确认、长按拖动排序）。
@@ -608,7 +620,7 @@ void main() {
           id: 'b',
           typeId: 'bank_card',
           label: '测试证件',
-          number: '6225880123451002',
+          number: _cmbCard,
           createdAt: DateTime(2026, 1, 1),
           updatedAt: DateTime(2026, 1, 1),
         ),
@@ -616,22 +628,22 @@ void main() {
       ];
       await tester.pumpWidget(_Harness(docs: docsWithNumber));
       await tester.pumpAndSettle();
-      // 折叠态：副标题（尾号1002）也显示，用来分辨不同的卡。
-      expect(find.text('尾号1002'), findsOneWidget);
+      // 折叠态：副标题（尾号）也显示，用来分辨不同的卡。
+      expect(find.text('尾号${_cmbCard.substring(12)}'), findsOneWidget);
       // 点开银行卡：副标题仍在，大字后面、同一行。
       await tester.tap(find.text('银行卡').first);
       await tester.pumpAndSettle();
-      expect(find.text('尾号1002'), findsOneWidget);
+      expect(find.text('尾号${_cmbCard.substring(12)}'), findsOneWidget);
       final titleTop = tester.getTopLeft(find.text('银行卡').first).dy;
       final titleBottom = tester.getBottomLeft(find.text('银行卡').first).dy;
-      final subTop = tester.getTopLeft(find.text('尾号1002')).dy;
-      final subBottom = tester.getBottomLeft(find.text('尾号1002')).dy;
+      final subTop = tester.getTopLeft(find.text('尾号${_cmbCard.substring(12)}')).dy;
+      final subBottom = tester.getBottomLeft(find.text('尾号${_cmbCard.substring(12)}')).dy;
       expect(subTop, greaterThan(titleTop));
       expect(subBottom, lessThan(titleBottom));
       // 再收起：副标题仍显示，折叠态不再只剩大字。
       await tester.tap(find.text('银行卡').first);
       await tester.pumpAndSettle();
-      expect(find.text('尾号1002'), findsOneWidget);
+      expect(find.text('尾号${_cmbCard.substring(12)}'), findsOneWidget);
     });
 
     testWidgets('第 1 条：按压缩放在 RepaintBoundary 之外（卡片光栅可缓存）', (tester) async {

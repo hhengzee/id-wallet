@@ -12,6 +12,54 @@ import 'package:id_wallet/services/ocr/validators.dart';
 List<OcrLine> lines(List<String> texts, {double confidence = 0.9}) =>
     texts.map((t) => OcrLine(text: t, confidence: confidence)).toList();
 
+/// Luhn-valid test card numbers, generated at runtime from fixed test
+/// prefixes (never real card numbers). Prefixes keep their BIN meaning
+/// (622202 → ICBC, 622588 → CMB, 999999/61 → unknown, 4 → Visa).
+String _withCheckDigit(String prefix) {
+  for (var d = 0; d <= 9; d++) {
+    final candidate = '$prefix$d';
+    if (luhnCheck(candidate)) return candidate;
+  }
+  throw StateError('no Luhn check digit for $prefix');
+}
+
+/// Same number with the check digit shifted (guaranteed Luhn failure).
+String _flipCheckDigit(String number, int by) =>
+    '${number.substring(0, number.length - 1)}'
+    '${(int.parse(number[number.length - 1]) + by) % 10}';
+
+String _grouped(String number) =>
+    '${number.substring(0, 4)} ${number.substring(4, 8)} '
+    '${number.substring(8, 12)} ${number.substring(12, 16)}';
+
+final _icbc16 = _withCheckDigit('622202123456789');
+final _icbc16Fail = _flipCheckDigit(_icbc16, 1);
+final _icbc16Grouped = _grouped(_icbc16);
+final _icbc16FailGrouped = _grouped(_icbc16Fail);
+final _cmb16 = _withCheckDigit('622588012345678');
+final _cmb16Grouped = _grouped(_cmb16);
+final _cmb18 = _withCheckDigit('62258801234567890');
+final _cmb19 = _withCheckDigit('622588012345678901');
+final _cmb19Fail = _flipCheckDigit(_cmb19, 1);
+final _unknown19 = _withCheckDigit('611111111111111111');
+final _cmbBin = _withCheckDigit('622588123456789');
+final _unknownBin = _withCheckDigit('999999123456789');
+final _bocBin = _withCheckDigit('621660012345678');
+final _len17 = _cmb18.substring(0, 17);
+final _visaBase = _withCheckDigit('411111111111111');
+final _visaGrouped = _grouped(_visaBase);
+final _visaFragA = _visaGrouped.substring(0, 9);
+final _visaFragB = _visaGrouped.substring(10, 19);
+final _visaMisread1 = '${_visaGrouped.substring(0, 14)} 11l1';
+final _visaMisread3 = '${_visaGrouped.substring(0, 14)} 1lll';
+final _unionpay16 = _withCheckDigit('620000000000000');
+final _mc51 = _withCheckDigit('510000000000000');
+final _mc2221 = _withCheckDigit('222100000000000');
+final _jcb = _withCheckDigit('353011133330000');
+final _amex = _withCheckDigit('340000000000000');
+final _discover = _withCheckDigit('601100000000000');
+final _unknownGrouped = _grouped(_withCheckDigit('999999999999999'));
+
 void main() {
   group('身份证号校验（GB11643）', () {
     test('合法 18 位通过', () {
@@ -52,28 +100,28 @@ void main() {
 
   group('银行卡 Luhn 校验', () {
     test('合法卡号通过', () {
-      expect(validateBankCardNumber('6222021234567894'), isNull);
+      expect(validateBankCardNumber(_icbc16), isNull);
     });
 
     test('Luhn 不通过', () {
-      expect(validateBankCardNumber('6222021234567890'), '卡号校验未通过（Luhn）');
+      expect(validateBankCardNumber(_icbc16Fail), '卡号校验未通过（Luhn）');
     });
 
     test('长度：只接受 16、18、19 位（第 5c 条）', () {
       // 以下均为按 Luhn 算出的通用假卡号，与任何真实卡号无关。
-      expect(validateBankCardNumber('6225880123456783'), isNull);
-      expect(validateBankCardNumber('622588012345678904'), isNull);
-      expect(validateBankCardNumber('6225880123456789017'), isNull);
-      expect(validateBankCardNumber('62258801234567890'),
+      expect(validateBankCardNumber(_cmb16), isNull);
+      expect(validateBankCardNumber(_cmb18), isNull);
+      expect(validateBankCardNumber(_cmb19), isNull);
+      expect(validateBankCardNumber(_len17),
           '卡号应为 16、18 或 19 位');
       expect(validateBankCardNumber('123456789012'), '卡号应为 16、18 或 19 位');
-      expect(validateBankCardNumber('6222 0212 3456 7894'), isNull);
+      expect(validateBankCardNumber(_icbc16Grouped), isNull);
     });
 
     test('BIN 识别银行', () {
-      expect(bankNameFromBin('6222021234567894'), '中国工商银行');
-      expect(bankNameFromBin('6225881234567890'), '招商银行');
-      expect(bankNameFromBin('9999991234567890'), isNull);
+      expect(bankNameFromBin(_icbc16), '中国工商银行');
+      expect(bankNameFromBin(_cmbBin), '招商银行');
+      expect(bankNameFromBin(_unknownBin), isNull);
     });
   });
 
@@ -259,12 +307,12 @@ void main() {
         'bank_card',
         lines([
           '中国工商银行',
-          '6222 0212 3456 7894',
+          _icbc16Grouped,
           'ZHANG SAN',
           '有效期 09/28',
         ]),
       );
-      expect(parsed.valueOf('card_number'), '6222021234567894');
+      expect(parsed.valueOf('card_number'), _icbc16);
       expect(parsed.valueOf('bank_name'), '中国工商银行');
       expect(parsed.valueOf('holder_name'), 'ZHANG SAN');
       expect(parsed.valueOf('expiry_date'), '09/28');
@@ -274,12 +322,12 @@ void main() {
     test('无卡面文字时用 BIN 识别银行；BIN 对不上留空', () {
       final withBin = parseOcr(
         'bank_card',
-        lines(['6222 0212 3456 7894']),
+        lines([_icbc16Grouped]),
       );
       expect(withBin.valueOf('bank_name'), '中国工商银行');
       final unknownBin = parseOcr(
         'bank_card',
-        lines(['9999 9999 9999 9999']),
+        lines([_unknownGrouped]),
       );
       expect(unknownBin.valueOf('bank_name'), isNull);
     });
@@ -287,7 +335,7 @@ void main() {
     test('Luhn 不通过标出', () {
       final parsed = parseOcr(
         'bank_card',
-        lines(['6222 0212 3456 7890']),
+        lines([_icbc16FailGrouped]),
       );
       expect(parsed.field('card_number')?.issue, '卡号校验未通过（Luhn）');
     });
@@ -298,12 +346,12 @@ void main() {
         'bank_card',
         lines([
           '中国银行',
-          '4111 1111',
-          '1111 1111',
+          _visaFragA,
+          _visaFragB,
           'VALID THRU 06/31',
         ]),
       );
-      expect(parsed.valueOf('card_number'), '4111111111111111');
+      expect(parsed.valueOf('card_number'), _visaBase);
       expect(parsed.field('card_number')?.issue, isNull);
     });
 
@@ -311,16 +359,16 @@ void main() {
       // Visa 测试号，与任何真实卡号无关；末位 l 是数字 1 的误读。
       final parsed = parseOcr(
         'bank_card',
-        lines(['中国银行', '4111 1111 1111 11l1']),
+        lines(['中国银行', _visaMisread1]),
       );
-      expect(parsed.valueOf('card_number'), '4111111111111111');
+      expect(parsed.valueOf('card_number'), _visaBase);
       expect(parsed.field('card_number')?.issue, isNull);
     });
 
     test('持卡人姓名不像名字时丢弃、不进字段（倒置误读的杂项，如“1”）', () {
       final parsed = parseOcr(
         'bank_card',
-        lines(['中国工商银行', '6222 0212 3456 7894', '持卡人 1']),
+        lines(['中国工商银行', _icbc16Grouped, '持卡人 1']),
       );
       expect(parsed.valueOf('holder_name'), isNull);
     });
@@ -328,7 +376,7 @@ void main() {
     test('持卡人姓名是拼音时保留', () {
       final parsed = parseOcr(
         'bank_card',
-        lines(['中国工商银行', '6222 0212 3456 7894', '持卡人 ZHANG SAN']),
+        lines(['中国工商银行', _icbc16Grouped, '持卡人 ZHANG SAN']),
       );
       expect(parsed.valueOf('holder_name'), 'ZHANG SAN');
     });
@@ -337,31 +385,31 @@ void main() {
   group('卡组织识别（第 1 条）', () {
     test('BIN 前缀识别各卡组织', () {
       expect(
-          parseOcr('bank_card', lines(['6200000000000005']))
+          parseOcr('bank_card', lines([_unionpay16]))
               .valueOf('card_scheme'),
           '银联');
       expect(
-          parseOcr('bank_card', lines(['4111111111111111']))
+          parseOcr('bank_card', lines([_visaBase]))
               .valueOf('card_scheme'),
           'Visa');
       expect(
-          parseOcr('bank_card', lines(['5100000000000008']))
+          parseOcr('bank_card', lines([_mc51]))
               .valueOf('card_scheme'),
           '万事达');
       expect(
-          parseOcr('bank_card', lines(['2221000000000009']))
+          parseOcr('bank_card', lines([_mc2221]))
               .valueOf('card_scheme'),
           '万事达');
       expect(
-          parseOcr('bank_card', lines(['3530111333300000']))
+          parseOcr('bank_card', lines([_jcb]))
               .valueOf('card_scheme'),
           'JCB');
       expect(
-          parseOcr('bank_card', lines(['3400000000000000']))
+          parseOcr('bank_card', lines([_amex]))
               .valueOf('card_scheme'),
           '美国运通');
       expect(
-          parseOcr('bank_card', lines(['6011000000000004']))
+          parseOcr('bank_card', lines([_discover]))
               .valueOf('card_scheme'),
           'Discover');
     });
@@ -369,12 +417,12 @@ void main() {
     test('BIN 对不上时用卡面标志文字', () {
       final visa = parseOcr(
         'bank_card',
-        lines(['9999 9999 9999 9999', 'VISA']),
+        lines([_unknownGrouped, 'VISA']),
       );
       expect(visa.valueOf('card_scheme'), 'Visa');
       final unionpay = parseOcr(
         'bank_card',
-        lines(['9999 9999 9999 9999', 'UnionPay']),
+        lines([_unknownGrouped, 'UnionPay']),
       );
       expect(unionpay.valueOf('card_scheme'), '银联');
     });
@@ -382,7 +430,7 @@ void main() {
     test('两路不一致时以 BIN 为准', () {
       final parsed = parseOcr(
         'bank_card',
-        lines(['4111111111111111', 'Mastercard']),
+        lines([_visaBase, 'Mastercard']),
       );
       expect(parsed.valueOf('card_scheme'), 'Visa');
     });
@@ -390,7 +438,7 @@ void main() {
     test('两路都认不到留空，不猜', () {
       final parsed = parseOcr(
         'bank_card',
-        lines(['9999 9999 9999 9999']),
+        lines([_unknownGrouped]),
       );
       expect(parsed.valueOf('card_scheme'), isNull);
     });
@@ -405,19 +453,19 @@ void main() {
   group('卡类识别（第 3 条）', () {
     test('借记/DEBIT/储蓄卡 → 储蓄卡；贷记/信用卡/CREDIT → 信用卡', () {
       expect(
-          parseOcr('bank_card', lines(['借记卡', '6222 0212 3456 7894']))
+          parseOcr('bank_card', lines(['借记卡', _icbc16Grouped]))
               .valueOf('card_type'),
           '储蓄卡');
       expect(
-          parseOcr('bank_card', lines(['DEBIT', '6222 0212 3456 7894']))
+          parseOcr('bank_card', lines(['DEBIT', _icbc16Grouped]))
               .valueOf('card_type'),
           '储蓄卡');
       expect(
-          parseOcr('bank_card', lines(['贷记卡', '6222 0212 3456 7894']))
+          parseOcr('bank_card', lines(['贷记卡', _icbc16Grouped]))
               .valueOf('card_type'),
           '信用卡');
       expect(
-          parseOcr('bank_card', lines(['CREDIT', '6222 0212 3456 7894']))
+          parseOcr('bank_card', lines(['CREDIT', _icbc16Grouped]))
               .valueOf('card_type'),
           '信用卡');
     });
@@ -425,7 +473,7 @@ void main() {
     test('认不到留空，不用 BIN 猜', () {
       final parsed = parseOcr(
         'bank_card',
-        lines(['6222 0212 3456 7894']),
+        lines([_icbc16Grouped]),
       );
       expect(parsed.valueOf('card_type'), isNull);
     });
@@ -441,7 +489,7 @@ void main() {
     test('CVV 同行数字', () {
       final parsed = parseOcr(
         'bank_card',
-        lines(['6222 0212 3456 7894', 'CVV 123']),
+        lines([_icbc16Grouped, 'CVV 123']),
       );
       expect(parsed.valueOf('security_code'), '123');
     });
@@ -449,7 +497,7 @@ void main() {
     test('CVV 标签在上一行、数字在下一行', () {
       final parsed = parseOcr(
         'bank_card',
-        lines(['6222 0212 3456 7894', 'CVV', '456']),
+        lines([_icbc16Grouped, 'CVV', '456']),
       );
       expect(parsed.valueOf('security_code'), '456');
     });
@@ -457,7 +505,7 @@ void main() {
     test('签名条“1234 567”取最后一段 3 位数', () {
       final parsed = parseOcr(
         'bank_card',
-        lines(['6222 0212 3456 7894', 'CVV 1234 567']),
+        lines([_icbc16Grouped, 'CVV 1234 567']),
       );
       expect(parsed.valueOf('security_code'), '567');
     });
@@ -465,7 +513,7 @@ void main() {
     test('没有 CVV 标签留空', () {
       final parsed = parseOcr(
         'bank_card',
-        lines(['6222 0212 3456 7894']),
+        lines([_icbc16Grouped]),
       );
       expect(parsed.valueOf('security_code'), isNull);
     });
@@ -602,16 +650,16 @@ void main() {
         id: '1',
         typeId: 'bank_card',
         label: '银行卡',
-        number: '6222021234567894',
+        number: _icbc16,
         createdAt: now,
         updatedAt: now,
       );
       final parsed = parseOcr(
         'bank_card',
-        lines(['6222 5888 8888 8888', '有效期 09/28']),
+        lines([_cmb16Grouped, '有效期 09/28']),
       );
       final applied = applyParsedToRecord(doc, parsed);
-      expect(applied.number, '6222021234567894');
+      expect(applied.number, _icbc16);
       expect(applied.expiryDate, DateTime(2028, 9, 30));
     });
 
@@ -678,7 +726,7 @@ void main() {
       );
       final parsed = parseOcr(
         'bank_card',
-        lines(['中国工商银行', '6222 0212 3456 7894', 'ZHANG SAN']),
+        lines(['中国工商银行', _icbc16Grouped, 'ZHANG SAN']),
       );
       final applied = applyParsedToRecord(doc, parsed);
       expect(applied.label, '');
@@ -696,10 +744,10 @@ void main() {
       );
       // 直接构造带 issue 的 holder_name 字段：label 仍原样透传，
       // 字段本身照常进 fields（校验问题由界面标橙，用户核对）。
-      const parsed = ParsedDocument(
+      final parsed = ParsedDocument(
         typeKey: 'bank_card',
         fields: [
-          ParsedField(key: 'card_number', label: '卡号', value: '6222021234567894'),
+          ParsedField(key: 'card_number', label: '卡号', value: _icbc16),
           ParsedField(
             key: 'holder_name',
             label: '持卡人姓名',
@@ -887,7 +935,7 @@ void main() {
       expect(
         detectDocumentType([
           '中国工商银行',
-          '6222 0212 3456 7894',
+          _icbc16Grouped,
           'ZHANG SAN',
           '有效期 09/28',
         ]),
@@ -1035,28 +1083,28 @@ void main() {
 
   group('银行卡多路汇总选号（第 5b 条）', () {
     // 以下均为按 Luhn 算出的通用假卡号，与任何真实卡号无关。
-    // 19 位 BIN+Luhn 双过：6225880123456789017
-    // 19 位仅 Luhn 通过（61 开头，BIN 未知）：6111111111111111118
-    // 19 位 BIN 已知但 Luhn 不通过：622588012345678902
+    // 19 位 BIN+Luhn 双过（现算，62 开头）
+    // 19 位仅 Luhn 通过（61 开头，BIN 未知，现算）
+    // 19 位 BIN 已知但 Luhn 不通过（现算，末位改过）
     test('BIN+Luhn 双过者胜过仅 Luhn 通过的候选', () {
       final best = pickBestBankCardNumber([
-        lines(['6111111111111111118'], confidence: 0.9),
-        lines(['6225880123456789017'], confidence: 0.6),
+        lines([_unknown19], confidence: 0.9),
+        lines([_cmb19], confidence: 0.6),
       ]);
-      expect(best?.value, '6225880123456789017');
+      expect(best?.value, _cmb19);
     });
 
     test('仅 Luhn 通过胜过 BIN 已知但 Luhn 不过的候选', () {
       final best = pickBestBankCardNumber([
-        lines(['622588012345678902'], confidence: 0.9),
-        lines(['6111111111111111118'], confidence: 0.6),
+        lines([_cmb19Fail], confidence: 0.9),
+        lines([_unknown19], confidence: 0.6),
       ]);
-      expect(best?.value, '6111111111111111118');
+      expect(best?.value, _unknown19);
     });
 
     test('17 位等非 16/18/19 位数字串不算卡号', () {
       final best = pickBestBankCardNumber([
-        lines(['62258801234567890'], confidence: 0.9),
+        lines([_len17], confidence: 0.9),
       ]);
       expect(best, isNull);
     });
@@ -1064,22 +1112,22 @@ void main() {
     test('卡号被断成两行时拼接（银色浮雕卡）', () {
       // Visa 测试号，与任何真实卡号无关。
       final best = pickBestBankCardNumber([
-        lines(['4111 1111', '1111 1111'], confidence: 0.9),
+        lines([_visaFragA, _visaFragB], confidence: 0.9),
       ]);
-      expect(best?.value, '4111111111111111');
+      expect(best?.value, _visaBase);
     });
 
     test('个别数字读成易混字母时纠正后过 Luhn 才收', () {
       // Visa 测试号，与任何真实卡号无关；末位 l 是数字 1 的误读。
       final best = pickBestBankCardNumber([
-        lines(['4111 1111 1111 11l1'], confidence: 0.9),
+        lines([_visaMisread1], confidence: 0.9),
       ]);
-      expect(best?.value, '4111111111111111');
+      expect(best?.value, _visaBase);
     });
 
     test('纠错超过 2 个字符时不收（不猜号）', () {
       final best = pickBestBankCardNumber([
-        lines(['4111 1111 1111 1lll'], confidence: 0.9),
+        lines([_visaMisread3], confidence: 0.9),
       ]);
       expect(best, isNull);
     });
@@ -1087,7 +1135,7 @@ void main() {
     test('带符号的行不参与拼接', () {
       // 下行带有效期符号，不是纯数字行，不拼。
       final best = pickBestBankCardNumber([
-        lines(['4111 1111', '1111 1111 06/31'], confidence: 0.9),
+        lines([_visaFragA, '$_visaFragB 06/31'], confidence: 0.9),
       ]);
       expect(best, isNull);
     });
@@ -1095,12 +1143,12 @@ void main() {
     test('解析时汇总各路试认行选号，不只取最好的一路', () {
       final parsed = parseOcr(
         'bank_card',
-        lines(['中国工商银行', '6111111111111111118']),
+        lines(['中国工商银行', _unknown19]),
         extraAttempts: [
-          lines(['6225880123456789017'], confidence: 0.6),
+          lines([_cmb19], confidence: 0.6),
         ],
       );
-      expect(parsed.valueOf('card_number'), '6225880123456789017');
+      expect(parsed.valueOf('card_number'), _cmb19);
       expect(parsed.field('card_number')?.issue, isNull);
     });
   });
@@ -1109,7 +1157,7 @@ void main() {
     test('招商银行不加“中国”前缀', () {
       final parsed = parseOcr(
         'bank_card',
-        lines(['招商银行', '6225880123456783', 'ZHANG SAN']),
+        lines(['招商银行', _cmb16, 'ZHANG SAN']),
       );
       expect(parsed.valueOf('bank_name'), '招商银行');
     });
@@ -1117,7 +1165,7 @@ void main() {
     test('中国银行不拼成“中国中国银行”', () {
       final parsed = parseOcr(
         'bank_card',
-        lines(['中国银行', '6216600123456789', 'ZHANG SAN']),
+        lines(['中国银行', _bocBin, 'ZHANG SAN']),
       );
       expect(parsed.valueOf('bank_name'), '中国银行');
     });
@@ -1125,7 +1173,7 @@ void main() {
     test('银行英文缩写不当持卡人姓名', () {
       final parsed = parseOcr(
         'bank_card',
-        lines(['中国工商银行', '6222021234567894', 'ICBC']),
+        lines(['中国工商银行', _icbc16, 'ICBC']),
       );
       expect(parsed.valueOf('holder_name'), isNull);
       expect(parsed.valueOf('bank_name'), '中国工商银行');
@@ -1136,26 +1184,26 @@ void main() {
     test('旧候选串的 Luhn issue 不带到合并后的正确号码上', () {
       final stale = parseOcr(
         'bank_card',
-        lines(['6222021234567890']),
+        lines([_icbc16Fail]),
       );
       expect(stale.field('card_number')?.issue, '卡号校验未通过（Luhn）');
       final fixed = parseOcr(
         'bank_card',
-        lines(['6222021234567894'], confidence: 0.95),
+        lines([_icbc16], confidence: 0.95),
       );
       final merged = mergeParsed(stale, fixed);
-      expect(merged.valueOf('card_number'), '6222021234567894');
+      expect(merged.valueOf('card_number'), _icbc16);
       expect(merged.field('card_number')?.issue, isNull);
     });
 
     test('合并后仍不通过的号码保留 issue', () {
       final a = parseOcr(
         'bank_card',
-        lines(['6222021234567890']),
+        lines([_icbc16Fail]),
       );
       final b = parseOcr(
         'bank_card',
-        lines(['6222021234567890']),
+        lines([_icbc16Fail]),
       );
       final merged = mergeParsed(a, b);
       expect(merged.field('card_number')?.issue, '卡号校验未通过（Luhn）');
@@ -1167,7 +1215,7 @@ void main() {
       expect(
         detectDocumentType([
           '中国工商银行',
-          '622588012345678902',
+          _cmb19Fail,
           'VALID THRU 09/28',
         ]),
         'bank_card',

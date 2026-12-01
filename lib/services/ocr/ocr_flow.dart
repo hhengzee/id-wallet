@@ -289,6 +289,15 @@ class OcrFlow {
     );
     if (_keyNumberClean(retryParsed)) {
       debugPrint('[ocr] 180° 重认后关键号码通过校验，采用新结果');
+      // 调试文本同步换成重认的那组行，否则“识别原文”里还是
+      // 旧方向的旧行、与最终字段对不上。
+      OcrService.instance.noteRecognitionDebug(
+        photoPath,
+        OcrService.formatOcrDebugLines(
+          '180° 重认后采用（原识别关键号码校验失败）',
+          retryResult.lines,
+        ),
+      );
       return retryParsed;
     }
     // 仍未通过：转回原样，保留原结果。
