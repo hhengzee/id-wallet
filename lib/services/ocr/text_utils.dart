@@ -186,8 +186,20 @@ double _crossLineConfidence(List<OcrLine> lines, String matched) {
   return (value: found.value.toUpperCase(), confidence: found.confidence);
 }
 
+/// 低置信度行的门槛（第 2 项）：Vision 自己的置信度低于它，说明这行
+/// 它也没把握——只有这种行才允许最激进的纠错（纠 4 个、单位数字翻转）。
+/// 与 [ParsedField] 的“< 0.6 视为低置信度”是同一约定。
+/// Vision 只给行级置信度，没有逐字置信度（VNRecognizedTextObservation
+/// 只有 observation 级别的 confidence），所以“没把握的字”只能按行
+/// 判断——Swift 通道早已把行置信度传回（见 [OcrLine.confidence]），
+/// 这里直接用，不用再改通道。
+const double _lowConfidenceThreshold = 0.6;
+
 /// Vision 读浮雕数字时的常见单字误读：字母与数字的易混对。
-/// 纠正后必须通过 Luhn 才收，且每串最多纠 2 个字符——不猜号。
+/// 纠正后必须通过 Luhn 才收（见 [_bankCardCandidates] 第 3 路），
+/// 且每串的纠错个数有上限（见 [_correctConfusedDigits]）——不猜号。
+/// 一对一映射：每个字母只对应一个数字；映射错时（如 6 被读成 b、
+/// b 只对应 8）纠出的串过不了 Luhn，仍留空。
 const Map<String, String> _digitConfusions = {
   'l': '1',
   'L': '1',
@@ -202,20 +214,74 @@ const Map<String, String> _digitConfusions = {
   'g': '6',
   'Z': '2',
   'z': '2',
+  // 浮雕银字还常把 7 读成 T、4 读成 A、3 读成 E、9 读成 q：
+  // 同样是一对一映射，纠后仍须过 Luhn；16 位以上的长度门槛
+  // 拦住了卡面短词（如 CREDIT、VISA），不会把英文单词当成卡号。
+  'T': '7',
+  't': '7',
+  'A': '4',
+  'a': '4',
+  'E': '3',
+  'e': '3',
+  'Q': '9',
+  'q': '9',
 };
 
-/// 一行去掉空格/连字符后是否只剩纯数字；是则返回数字串，否则 null。
-String? _digitsOnly(String text) {
+/// 数字 + 易混字母的字符集（与 [_digitConfusions] 的键保持一致）。
+const String _confusableChars = '0-9lLIOoSsBbGgZzTtAaEeQq';
+
+/// 一行去掉空格/连字符后是否只剩数字与易混字母；是则返回该串，
+/// 否则 null（带符号、汉字、其他字母的行不是卡号片段，不参与拼接）。
+String? _digitsAndConfusable(String text) {
   final compact = text.replaceAll(RegExp(r'[\s\-]'), '');
   if (compact.isEmpty) return null;
-  if (!RegExp(r'^\d+$').hasMatch(compact)) return null;
+  if (!RegExp('^[$_confusableChars]+\$').hasMatch(compact)) return null;
   return compact;
 }
 
-/// 把含易混字母的数字串纠成纯数字；含其他字母、或纠错超过 2 个、
-/// 或一个字母都没纠时返回 null。只做一对一映射，不猜：
-/// 调用方须再过 Luhn（见 [_bankCardCandidates]）。
-String? _correctConfusedDigits(String run) {
+/// 同张照片里有没有“这是一张银行卡”的强证据：银行名、卡组织、
+/// 卡类、有效期（MM/YY）任一。浮雕卡号的纠错预算只在有强证据时
+/// 才从 2 放宽到 3——3 处误读的串仍是一对一映射纠回、且必须过
+/// Luhn；没有上下文时仍按 2 卡（不猜号，见 ocr_test
+/// “纠错超过 2 个字符时不收”：光秃秃一行 3 处误读不收）。
+bool _hasStrongBankCardContext(List<OcrLine> lines) {
+  for (final line in lines) {
+    final text = normalizeLine(line.text).toUpperCase();
+    if (text.contains('银行')) return true;
+    if (text.contains('VISA') ||
+        text.contains('MASTERCARD') ||
+        text.contains('UNIONPAY') ||
+        text.contains('银联') ||
+        text.contains('万事达') ||
+        text.contains('JCB') ||
+        text.contains('AMEX') ||
+        text.contains('美国运通') ||
+        text.contains('DISCOVER') ||
+        text.contains('DINERS') ||
+        text.contains('大来')) {
+      return true;
+    }
+    if (text.contains('借记卡') ||
+        text.contains('贷记卡') ||
+        text.contains('信用卡') ||
+        text.contains('储蓄卡') ||
+        text.contains('DEBIT') ||
+        text.contains('CREDIT')) {
+      return true;
+    }
+    if (RegExp(r'\b(0[1-9]|1[0-2])[/\-]\d{2}\b').hasMatch(text)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// 把含易混字母的数字串纠成纯数字；含其他字母、或纠错超过
+/// [maxCorrections] 个、或一个字母都没纠时返回 null。只做一对一
+/// 映射，不猜：调用方须再过 Luhn（见 [_bankCardCandidates]）。
+/// 默认上限 2；有强银行卡上下文时调用方传 3（见
+/// [_hasStrongBankCardContext]）。
+String? _correctConfusedDigits(String run, {int maxCorrections = 2}) {
   var corrections = 0;
   var corrected = false;
   final buf = StringBuffer();
@@ -229,7 +295,7 @@ String? _correctConfusedDigits(String run) {
     final mapped = _digitConfusions[ch];
     if (mapped == null) return null;
     corrections++;
-    if (corrections > 2) return null;
+    if (corrections > maxCorrections) return null;
     corrected = true;
     buf.write(mapped);
   }
@@ -239,15 +305,25 @@ String? _correctConfusedDigits(String run) {
 
 /// 从一组识别行里提取银行卡号候选（值 + 置信度），按可信度排序：
 /// 1. 单行连续数字串（现有行为，16/18/19 位）；
-/// 2. 相邻两行纯数字行的拼接——浮雕数字对比度低时 Vision 可能把
-///    16 位卡号断成两行（如上行 '4111 1111'、下行 '1111 1111'）；
-///    只拼首行 4/8/12 位、合计 16/18/19 位的，日期、流水号等
-///    带符号的行不会被拼进来；
-/// 3. 含 1~2 个易混字母的数字串，纠正后须通过 Luhn 才收。
+/// 2. 相邻多行卡号片段的拼接——浮雕数字对比度低时 Vision 可能把
+///    16 位卡号断成多行（如 4 组各一行、或 8+8 两行），且某组里可
+///    能含易混字母；只拼连续的“纯片段行”（去空白后只剩数字与易混
+///    字母），非末段须为 4/8/12 位（按 4 位分组的边界），合计
+///    16/18/19 位；纯数字拼接沿用旧行为直接收，含字母的拼完纠错
+///    （预算同第 3 路）+ 过 Luhn 才收；带符号的行（如含有效期
+///    06/31）不是纯片段行，不参与拼接；
+/// 3. 含易混字母的数字串，纠正后须通过 Luhn 才收；纠错预算平时
+///    2 个，同张照片有强银行卡上下文（银行名/卡组织/卡类/有效期）
+///    时放宽到 3 个——浮雕银字印在风景图上时 3 处误读很常见，
+///    一对一映射 + Luhn 把关，纠错预算放宽不等于猜号。
+///    低置信度行（< 0.6，Vision 自己都没把握）再放宽到 4 个，
+///    但须同时过 Luhn 与已知 BIN（第 2 项，置信度层）。
 /// 只做候选提取，不决定取舍；调用方按需取首个或排序取最优。
 Iterable<({String value, double confidence})> _bankCardCandidates(
   List<OcrLine> lines,
 ) sync* {
+  // 有强上下文时单串纠错预算放宽到 3，否则仍为 2。
+  final maxCorrections = _hasStrongBankCardContext(lines) ? 3 : 2;
   // 1. 单行连续数字串。
   for (final line in lines) {
     final text = normalizeLine(line.text);
@@ -258,32 +334,94 @@ Iterable<({String value, double confidence})> _bankCardCandidates(
       yield (value: digits, confidence: line.confidence);
     }
   }
-  // 2. 相邻两行纯数字行的拼接。
-  for (var i = 0; i + 1 < lines.length; i++) {
-    final a = _digitsOnly(normalizeLine(lines[i].text));
-    final b = _digitsOnly(normalizeLine(lines[i + 1].text));
-    if (a == null || b == null) continue;
-    if (a.length != 4 && a.length != 8 && a.length != 12) continue;
-    final joined = a + b;
-    if (!validBankCardLengths.contains(joined.length)) continue;
-    final confidence = lines[i].confidence < lines[i + 1].confidence
-        ? lines[i].confidence
-        : lines[i + 1].confidence;
-    yield (value: joined, confidence: confidence);
+  // 2. 相邻多行纯片段行的拼接（2~5 行连续窗口）。
+  for (var i = 0; i < lines.length; i++) {
+    for (var j = i + 1; j < lines.length && j <= i + 4; j++) {
+      final frags = <String>[];
+      var ok = true;
+      for (var k = i; k <= j; k++) {
+        final frag = _digitsAndConfusable(normalizeLine(lines[k].text));
+        if (frag == null) {
+          ok = false;
+          break;
+        }
+        frags.add(frag);
+      }
+      if (!ok) continue;
+      // 非末段须为 4/8/12 位（按 4 位分组的边界）。
+      for (var k = 0; k < frags.length - 1; k++) {
+        if (frags[k].length != 4 &&
+            frags[k].length != 8 &&
+            frags[k].length != 12) {
+          ok = false;
+          break;
+        }
+      }
+      if (!ok) continue;
+      final joined = frags.join();
+      if (!validBankCardLengths.contains(joined.length)) continue;
+      var confidence = lines[i].confidence;
+      for (var k = i + 1; k <= j; k++) {
+        if (lines[k].confidence < confidence) {
+          confidence = lines[k].confidence;
+        }
+      }
+      if (RegExp(r'^\d+$').hasMatch(joined)) {
+        // 纯数字拼接：沿用旧行为，不预检 Luhn（由调用方排序与
+        // 界面校验标出）。
+        yield (value: joined, confidence: confidence);
+        continue;
+      }
+      var corrected = _correctConfusedDigits(
+        joined,
+        maxCorrections: maxCorrections,
+      );
+      var correctedConfidence = confidence;
+      if (corrected == null && confidence < _lowConfidenceThreshold) {
+        // 置信度层（第 2 项）：Vision 自己都没把握的片段行，才允许纠
+        // 4 个；且纠后须同时过 Luhn 与已知 BIN——比 3 档更严的双重
+        // 把关。可信度打九折，排在更干净的候选之后。
+        corrected = _correctConfusedDigits(joined, maxCorrections: 4);
+        if (corrected != null && !hasKnownCardBin(corrected)) {
+          corrected = null;
+        } else {
+          correctedConfidence = confidence * 0.9;
+        }
+      }
+      if (corrected == null) continue;
+      if (!validBankCardLengths.contains(corrected.length)) continue;
+      if (!luhnCheck(corrected)) continue;
+      yield (value: corrected, confidence: correctedConfidence);
+    }
   }
   // 3. 易混字母纠正（须通过 Luhn）。
   for (final line in lines) {
     final text = normalizeLine(line.text);
     final compact = text.replaceAll(RegExp(r'[\s\-]'), '');
-    for (final m in RegExp(r'[0-9lLIOoSsBbGgZz]{16,19}')
+    for (final m in RegExp('[$_confusableChars]{16,19}')
         .allMatches(compact)) {
       final run = m.group(0)!;
       if (!validBankCardLengths.contains(run.length)) continue;
-      final corrected = _correctConfusedDigits(run);
+      var corrected = _correctConfusedDigits(
+        run,
+        maxCorrections: maxCorrections,
+      );
+      var correctedConfidence = line.confidence;
+      if (corrected == null &&
+          line.confidence < _lowConfidenceThreshold) {
+        // 置信度层（第 2 项）：同第 2 路的 4 档兜底——低置信度行才
+        // 允许纠 4 个，且须同时过 Luhn 与已知 BIN；可信度打九折。
+        corrected = _correctConfusedDigits(run, maxCorrections: 4);
+        if (corrected != null && !hasKnownCardBin(corrected)) {
+          corrected = null;
+        } else {
+          correctedConfidence = line.confidence * 0.9;
+        }
+      }
       if (corrected == null) continue;
       if (!validBankCardLengths.contains(corrected.length)) continue;
       if (!luhnCheck(corrected)) continue;
-      yield (value: corrected, confidence: line.confidence);
+      yield (value: corrected, confidence: correctedConfidence);
     }
   }
 }
@@ -291,8 +429,14 @@ Iterable<({String value, double confidence})> _bankCardCandidates(
 /// 查找银行卡号：16 / 18 / 19 位连续数字（卡面常以 4 位一组分隔）。
 /// 只接受用户确认的三种长度；17 位等其他长度的数字串不算卡号
 /// （避免把日期、流水号等杂散数字拼进来）。
-/// 容忍两种浮雕误读（见 [_bankCardCandidates]）：卡号被断成两行时
-/// 拼相邻纯数字行；个别数字被读成易混字母时纠正后过 Luhn 才收。
+/// 容忍三种浮雕误读（见 [_bankCardCandidates]）：卡号被断成多行时
+/// 拼相邻纯片段行；个别数字被读成易混字母时纠正后过 Luhn 才收，
+/// 有强银行卡上下文时单串可纠 3 个、无上下文时仍只纠 2 个；
+/// 低置信度行可纠 4 个（须同时过 Luhn 与已知 BIN）。
+///
+/// 数字读成另一位数字（如 6 读成 8）不在这里纠：单次读数无法区分
+/// 哪一位读错，逐位试翻会造出多个同样过 Luhn 与 BIN 的候选、
+//  无法判定真值，只能留空或靠多路试认/增强图重读（见第 1 项）。
 ({String value, double confidence})? findBankCardNumber(List<OcrLine> lines) {
   for (final candidate in _bankCardCandidates(lines)) {
     return candidate;
@@ -304,9 +448,12 @@ Iterable<({String value, double confidence})> _bankCardCandidates(
 /// 里汇总银行卡号候选串，挑最好的一个：
 ///
 /// - 只收 16 / 18 / 19 位的数字串；
-/// - 候选来源见 [_bankCardCandidates]：单行数字串、相邻两行纯数字行
-///   的拼接、以及纠正后过 Luhn 的易混字母串（每串最多纠 2 个字符，
-///   纠正结果须通过 Luhn，不猜号）；
+/// - 候选来源见 [_bankCardCandidates]：单行数字串、相邻多行纯片段行
+///   的拼接、以及纠正后过 Luhn 的易混字母串（无上下文时每串最多纠
+///   2 个字符，有强银行卡上下文时最多纠 3 个，低置信度行最多纠
+///   4 个且须同时过 Luhn 与已知 BIN；低置信度行上的纯数字串不过
+///   Luhn 时还可逐位翻转一位数字，同样须过 Luhn 与已知 BIN，
+///   不猜号）；
 /// - 优先同时满足“已知卡组织 BIN 前缀 + Luhn 通过”的候选
 ///   （如银联 62 开头且 Luhn 通过）；
 /// - 其次 Luhn 通过的候选；再次 BIN 已知的候选；

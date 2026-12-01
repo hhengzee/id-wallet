@@ -111,8 +111,13 @@ const Map<String, String> shootingTips = {
 
 const String defaultShootingTip = '请拍证件信息面，保持文字清晰、光线充足';
 
+/// 所有拍摄提示的通用后缀：浮雕字（银行卡号）和浅色印刷字最怕反光
+/// 与斜拍，光线不均、卡没占满画面时识别率明显下降。
+/// 统一追加到各类提示后面，添加照片弹窗与证件上传区都显示同一句。
+const String shootingTipCommonSuffix = '光线均匀、避免反光，证件占满画面';
+
 String shootingTipFor(String typeKey) =>
-    shootingTips[typeKey] ?? defaultShootingTip;
+    '${shootingTips[typeKey] ?? defaultShootingTip}，$shootingTipCommonSuffix';
 
 /// “复制信息”（第 11 条）：各类型只复制的重要字段键（按顺序）。
 /// 号码类字段取核心记录号码（doc.number），期限类字段取格式化后的

@@ -31,7 +31,7 @@ class OcrFlow {
         ),
       ),
     );
-    final result = await OcrService.instance.recognize(photoPath);
+    final result = await OcrService.instance.recognizeEnhanced(photoPath);
     if (context.mounted) Navigator.of(context).pop();
     if (!context.mounted) return null;
 
@@ -100,7 +100,7 @@ class OcrFlow {
         ),
       ),
     );
-    final result = await OcrService.instance.recognize(photoPath);
+    final result = await OcrService.instance.recognizeEnhanced(photoPath);
     if (context.mounted) Navigator.of(context).pop();
     if (!context.mounted) return null;
 
@@ -324,7 +324,7 @@ class OcrFlow {
     String? lastError;
     var unsupported = false;
     for (final path in photoPaths) {
-      final result = await OcrService.instance.recognize(path);
+      final result = await OcrService.instance.recognizeEnhanced(path);
       switch (result.status) {
         case OcrStatus.ok:
           sawText = true;

@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import 'ocr_models.dart';
+import 'image_enhance.dart';
 import 'photo_orientation.dart';
 
 /// 设备端文字识别服务（Apple Vision 平台通道）。
@@ -107,6 +108,41 @@ class OcrService {
       return OcrResult.failure(e.message ?? '识别失败');
     } catch (e) {
       return OcrResult.failure(e.toString());
+    }
+  }
+
+  /// 识别一张照片：原图识别 + 增强图识别（灰度/对比度/锐化，
+  /// 见 [enhanceImageBytes]），两路按行置信度合并（见 [mergeOcrLines]）。
+  /// 浮雕银字在原图上读错、增强图上读对时，合并结果取读对的那路；
+  /// 正常印刷字两路相同，合并结果与原图一致。
+  /// 增强或增强路识别任何一步失败都原样返回原图结果——增强只加分
+  /// 不减分。autoOrient 不走这里（方向判断只看原始像素分数），
+  /// 只在最终解析前用。增强的临时文件用完即删。
+  Future<OcrResult> recognizeEnhanced(String imagePath) async {
+    final base = await recognize(imagePath);
+    if (!isSupported || base.status != OcrStatus.ok) return base;
+    // 文件不存在时直接回落原图结果（同步判断，不启动异步读文件——
+    // testWidgets 的 FakeAsync 区里真实异步 I/O 等不到，会挂住）。
+    if (!File(imagePath).existsSync()) return base;
+    try {
+      final bytes = await File(imagePath).readAsBytes();
+      final enhancedBytes = await enhanceImageBytes(bytes);
+      if (enhancedBytes == null) return base;
+      final enhancedPath = '$imagePath.enhanced.jpg';
+      try {
+        await File(enhancedPath).writeAsBytes(enhancedBytes);
+        final enhanced = await recognize(enhancedPath);
+        if (enhanced.status != OcrStatus.ok) return base;
+        return OcrResult.fromLines(mergeOcrLines(base.lines, enhanced.lines));
+      } finally {
+        try {
+          await File(enhancedPath).delete();
+        } catch (_) {
+          // 临时文件删不掉不阻塞识别结果。
+        }
+      }
+    } catch (_) {
+      return base;
     }
   }
 
