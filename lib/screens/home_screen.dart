@@ -486,15 +486,36 @@ class _HomeScreenState extends State<HomeScreen> {
     setState(() => _expandedDocId = null);
   }
 
+  /// 首页的操作提示条（删除/隐藏后）：2 秒自动消失；浮在底部两个
+  /// 悬浮按钮之上，不挡住它们——按钮在 SafeArea 内 bottom:16、高 56，
+  /// 顶沿离屏底 72px；floating SnackBar 的底边已含安全区，
+  /// margin bottom 88px 再留 16px 空隙。点一下内容立刻消失
+  /// （floating 默认可滑动关闭，点按是额外入口）。
+  void _showHomeSnackBar(String message) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: () => ScaffoldMessenger.of(context).hideCurrentSnackBar(),
+          child: Text(message),
+        ),
+        duration: const Duration(seconds: 2),
+        behavior: SnackBarBehavior.floating,
+        margin: const EdgeInsets.only(left: 16, right: 16, bottom: 88),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(14),
+        ),
+      ),
+    );
+  }
+
   /// 左滑删除确认后：放进“最近删除”（软删除，第 14 条），
   /// 30 天内可在设置－最近删除中恢复；删的是展开那张就先收起。
   Future<void> _deleteDoc(DocumentRecord doc) async {
     await _repo.delete(doc);
     if (!mounted) return;
     if (_expandedDocId == doc.id) _expandedDocId = null;
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('已移入最近删除，30 天内可在设置里恢复')),
-    );
+    _showHomeSnackBar('已移入最近删除，30 天内可在设置里恢复');
     _load();
   }
 
@@ -503,9 +524,7 @@ class _HomeScreenState extends State<HomeScreen> {
     await _repo.setHidden(doc, true);
     if (!mounted) return;
     if (_expandedDocId == doc.id) _expandedDocId = null;
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('已隐藏，可在设置－已隐藏中恢复')),
-    );
+    _showHomeSnackBar('已隐藏，可在设置－已隐藏中恢复');
     _load();
   }
 
