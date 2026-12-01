@@ -45,6 +45,8 @@ final _unknown19 = _withCheckDigit('611111111111111111');
 final _cmbBin = _withCheckDigit('622588123456789');
 final _unknownBin = _withCheckDigit('999999123456789');
 final _bocBin = _withCheckDigit('621660012345678');
+final _bocVisa16 = _withCheckDigit('456351123456789');
+final _bocVisa16Grouped = _grouped(_bocVisa16);
 final _len17 = _cmb18.substring(0, 17);
 final _visaBase = _withCheckDigit('411111111111111');
 final _visaGrouped = _grouped(_visaBase);
@@ -524,6 +526,144 @@ void main() {
       expect(validateSecurityCode('12'), isNotNull);
       expect(validateSecurityCode('12345'), isNotNull);
       expect(validateSecurityCode('12a'), isNotNull);
+    });
+
+    test('无标签兜底：单独 3 位数字一行', () {
+      final parsed = parseOcr('bank_card', lines(['123']));
+      expect(parsed.valueOf('security_code'), '123');
+    });
+
+    test('无标签兜底：4 位 + 3 位取后 3 位（空格分隔）', () {
+      final parsed = parseOcr('bank_card', lines(['1234 567']));
+      expect(parsed.valueOf('security_code'), '567');
+    });
+
+    test('无标签兜底：4 位 + 3 位（连字符分隔）', () {
+      final parsed = parseOcr('bank_card', lines(['1234-567']));
+      expect(parsed.valueOf('security_code'), '567');
+    });
+
+    test('无标签兜底：4 位 + 3 位（连写 7 位）', () {
+      final parsed = parseOcr('bank_card', lines(['1234567']));
+      expect(parsed.valueOf('security_code'), '567');
+    });
+
+    test('无标签兜底：4+3 优先于单独 3 位', () {
+      final parsed = parseOcr('bank_card', lines(['1234 567', '890']));
+      expect(parsed.valueOf('security_code'), '567');
+    });
+
+    test('无标签兜底：电话号码与带字母的串不误认', () {
+      final parsed = parseOcr(
+        'bank_card',
+        lines(['40066-95569', '+86-10-66086569', 'TKIZH14501/26 HiCo']),
+      );
+      expect(parsed.valueOf('security_code'), isNull);
+    });
+
+    test('无标签兜底：有卡号的正面不触发', () {
+      final parsed = parseOcr(
+        'bank_card',
+        lines([_icbc16Grouped, '123']),
+      );
+      expect(parsed.valueOf('security_code'), isNull);
+    });
+
+    test('有 CVV 标签时标签路径优先于兜底', () {
+      final parsed = parseOcr('bank_card', lines(['CVV 999', '123']));
+      expect(parsed.valueOf('security_code'), '999');
+    });
+  });
+
+  /// 中行长城环球通信用卡真机样本（v1.0.35“识别原文”，2026-12-01）：
+  /// 卡号与持卡人姓名均为程序现算的假值（456351 为中行 Visa 白金卡
+  /// BIN），反面安全码用 123 代替真机读数；置信度按原文照抄。
+  /// 正面 10 行；反面取与安全码相关的行。
+  List<OcrLine> bocFrontLines() => [
+        OcrLine(text: '中國銀行', confidence: 0.50),
+        OcrLine(text: 'BANK OF CHINA CREDIT', confidence: 0.50),
+        OcrLine(text: 'CREDIT', confidence: 0.50, source: 'enhanced'),
+        OcrLine(text: '长城环球通信用卡', confidence: 1.00),
+        OcrLine(text: _bocVisa16Grouped, confidence: 0.30),
+        OcrLine(text: 'MONTH/YEAR', confidence: 0.50),
+        OcrLine(text: '06/31', confidence: 0.50),
+        OcrLine(text: 'LI WEI', confidence: 0.30),
+        OcrLine(text: 'VISA', confidence: 1.00, source: 'enhanced'),
+        OcrLine(text: 'Platinum', confidence: 0.50),
+      ];
+
+  List<OcrLine> bocBackLines() => [
+        OcrLine(text: 'TKIZH14501/26 HiCo', confidence: 1.00),
+        // 真机反面这行是单独 3 位数字（安全码），此处用假值 123。
+        OcrLine(text: '123', confidence: 1.00),
+        OcrLine(text: 'AUTHONIZED SIGNATURE', confidence: 0.50),
+        OcrLine(text: 'PPE8NA', confidence: 0.30),
+        OcrLine(text: '中国银行信用卡贵宾服务专线', confidence: 1.00),
+        OcrLine(text: '40066-95569', confidence: 1.00),
+        OcrLine(text: '境外找打 +86-10-66086569', confidence: 0.30),
+        OcrLine(text: '银行网站|Wwwidc.cn', confidence: 0.30),
+        OcrLine(text: 'BOC', confidence: 0.30),
+        OcrLine(text: 'G BANK OF CHINA', confidence: 0.50),
+        OcrLine(text: 'REWARDS', confidence: 1.00),
+      ];
+
+  group('中行卡真机样本（v1.0.35 识别原文）', () {
+    test('正面：低置信度卡号 0.30 也能认出，有效期 06/31 在', () {
+      final parsed = parseOcr('bank_card', bocFrontLines());
+      expect(parsed.valueOf('card_number'), _bocVisa16);
+      expect(parsed.field('card_number')?.issue, isNull);
+      expect(parsed.valueOf('expiry_date'), '06/31');
+      expect(parsed.field('expiry_date')?.issue, isNull);
+      expect(parsed.valueOf('bank_name'), '中国银行');
+      expect(parsed.valueOf('card_scheme'), 'Visa');
+      expect(parsed.valueOf('card_type'), '信用卡');
+      expect(parsed.valueOf('holder_name'), 'LI WEI');
+      // 正面有卡号，无标签兜底不触发，安全码留空。
+      expect(parsed.valueOf('security_code'), isNull);
+    });
+
+    test('反面：无标签兜底填入安全码，电话与带字母串不误认', () {
+      final parsed = parseOcr('bank_card', bocBackLines());
+      expect(parsed.valueOf('security_code'), '123');
+      expect(parsed.valueOf('card_number'), isNull);
+      // 反面“AUTHONIZED SIGNATURE”是签名条标签行，不是持卡人：
+      // 以前它会被拼音姓名正则匹配，合并时 0.50 置信度盖掉正面真名。
+      expect(parsed.valueOf('holder_name'), isNull);
+    });
+
+    test('卡面标签行（VALID THRU / MEMBER SINCE / 签名条）不是持卡人', () {
+      final parsed = parseOcr(
+        'bank_card',
+        lines([
+          'VALID THRU',
+          'MEMBER SINCE',
+          'AUTHORIZED SIGNATURE',
+          'EXPIRY DATE',
+          'ZHANG SAN',
+        ]),
+      );
+      expect(parsed.valueOf('holder_name'), 'ZHANG SAN');
+      expect(
+        parseOcr('bank_card', lines(['VALID THRU'])).valueOf('holder_name'),
+        isNull,
+      );
+      expect(
+        parseOcr('bank_card', lines(['MEMBER SINCE']))
+            .valueOf('holder_name'),
+        isNull,
+      );
+    });
+
+    test('正反面合并：卡号、有效期、安全码都在，只在空字段填入', () {
+      final front = parseOcr('bank_card', bocFrontLines());
+      final back = parseOcr('bank_card', bocBackLines());
+      final merged = mergeParsed(front, back);
+      expect(merged.valueOf('card_number'), _bocVisa16);
+      expect(merged.valueOf('expiry_date'), '06/31');
+      expect(merged.valueOf('security_code'), '123');
+      expect(merged.field('security_code')?.issue, isNull);
+      // 正面真名 0.30 不能被反面签名条行 0.50 盖掉。
+      expect(merged.valueOf('holder_name'), 'LI WEI');
     });
   });
 

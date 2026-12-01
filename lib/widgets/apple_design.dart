@@ -586,8 +586,9 @@ class AppleSpringCurve extends Curve {
   }
 }
 
-/// 弹簧页面路由：进出用同一条弹簧曲线（路径对称），新页面从
-/// 触发源方向轻微滑入（4% 宽度）+ 淡入。替代 MaterialPageRoute。
+/// 弹簧页面路由：进场用弹簧曲线轻微滑入（4% 宽度）+ 淡入；
+/// 返回整页向右滑出、不淡出（见 [_AppleRouteTransition]，
+/// 第 6 条修法：旧的“进出同一条淡入”让返回时两页文字重叠）。
 /// 第 9 条：页面包一层 _SwipeBackPage——任何位置向右滑都可返回。
 /// 第 6 条：右滑手势直接 scrub 路由动画控制器（见
 /// [routeAnimationController]），上一页由 [SwipeBackUnderlay] 跟随
@@ -600,23 +601,8 @@ class ApplePageRoute<T> extends PageRouteBuilder<T> {
           transitionDuration: const Duration(milliseconds: 400),
           reverseTransitionDuration: const Duration(milliseconds: 400),
           transitionsBuilder:
-              (context, animation, secondaryAnimation, child) {
-            final curved = CurvedAnimation(
-              parent: animation,
-              curve: AppleSpringCurve(),
-            );
-            final offset =
-                Tween<Offset>(
-                  begin: const Offset(0.04, 0),
-                  end: Offset.zero,
-                ).animate(curved);
-            final fade =
-                Tween<double>(begin: 0.0, end: 1.0).animate(curved);
-            return SlideTransition(
-              position: offset,
-              child: FadeTransition(opacity: fade, child: child),
-            );
-          },
+              (context, animation, secondaryAnimation, child) =>
+                  _AppleRouteTransition(animation: animation, child: child),
         );
 
   /// 驱动本路由进出过渡的动画控制器（[TransitionRoute.controller] 的
@@ -660,6 +646,106 @@ class ApplePageRoute<T> extends PageRouteBuilder<T> {
       // 包一层底层视差：有页面盖到本页上面时，本页向左滑 60px 并变暗。
       child: SwipeBackUnderlay(
         child: super.buildPage(context, animation, secondaryAnimation),
+      ),
+    );
+  }
+}
+
+/// 路由进出过渡（第 6 条修法：返回不再交叉淡化）。
+///
+/// 旧问题：进出共用同一条“4% 滑入 + 淡入”，返回时详情页只右移
+/// 4% 屏宽、原地淡出；上一页只回 60px 视差，两页版式几乎重合，
+/// 全程文字压文字（实测 1.60s 那帧两页 50/50 重叠）。
+///
+/// 现在按方向与阶段分三路：
+///
+/// - 进场（forward，未跑完过）：4% 滑入 + 淡入，旧行为不变；
+/// - 进场跑完后（forward，已跑完过）：透明度恒 1、位移 0——拖动
+///   跟手与弹簧归位/滑出的位置由 [_SwipeBackPage] 的 _dx 提供，
+///   这里不再叠加淡出或位移。必须单独分这一路：拖动 scrub 的是
+///   同一个控制器，但进场跑完后控制器的 _direction 仍是 forward，
+///   所以拖动时 status 是 forward 不是 reverse，只按 status 分支
+///   会漏掉拖动那条路（拖到 1/3 屏宽时透明度会掉到约 0.67）；
+/// - 返回（reverse）：透明度恒 1，详情页向右整页滑出（线性，
+///   400ms）；反转起点按进场映射取值，进场中途点返回也不跳变。
+///
+/// [SwipeBackUnderlay] 的 60px 视差 + 变暗不动。
+class _AppleRouteTransition extends StatefulWidget {
+  const _AppleRouteTransition({required this.animation, required this.child});
+
+  final Animation<double> animation;
+  final Widget child;
+
+  @override
+  State<_AppleRouteTransition> createState() => _AppleRouteTransitionState();
+}
+
+class _AppleRouteTransitionState extends State<_AppleRouteTransition> {
+  /// 进场弹簧曲线（与旧 transitionsBuilder 同款，只用于进场映射）。
+  final _springCurve = AppleSpringCurve();
+
+  /// 进场动画是否跑完过一次（值到 1 且 status completed）。
+  /// 跑完之前是进场阶段；跑完之后 forward 都是拖动 scrub/弹簧归位，
+  /// 不再走进场的淡入/滑入。
+  bool _entryDone = false;
+
+  /// 反向开始时的控制器值（null = 当前不在反向）。
+  double? _reverseFromValue;
+
+  /// 反向开始时按进场映射算出的位移（屏宽分数）与透明度，
+  /// 保证反转瞬间连续、不跳变。
+  double _reverseFromSlide = 0;
+  double _reverseFromFade = 1;
+
+  @override
+  Widget build(BuildContext context) {
+    // 路由刚被 push 时 HeroController 会把它短暂 offstage 一帧
+    // （让 hero 量最终位置），此时 proxy 动画恒为 1.0/completed——
+    // 不能据此判定“进场跑完”，否则进场动画会被跳过、且之后拖动
+    // 会错误地走淡入分支。
+    final isOffstage = ModalRoute.of(context)?.offstage ?? false;
+    final v = widget.animation.value.clamp(0.0, 1.0);
+    final status = widget.animation.status;
+    double slide; // 横向位移（屏宽分数），> 0 向右。
+    double fade; // 透明度。
+    if (status == AnimationStatus.reverse) {
+      // 反向：第一次进入反向时按进场映射抓起点（连续、不跳变）。
+      if (_reverseFromValue == null) {
+        _reverseFromValue = v;
+        final curved = _springCurve.transform(v);
+        _reverseFromSlide = 0.04 * (1 - curved);
+        _reverseFromFade = curved;
+      }
+      final from = _reverseFromValue!;
+      // 线性滑出：从反转起点滑到整页宽；透明度从起点升到 1。
+      final t = from > 0 ? ((from - v) / from).clamp(0.0, 1.0) : 1.0;
+      slide = _reverseFromSlide + (1 - _reverseFromSlide) * t;
+      fade = _reverseFromFade + (1 - _reverseFromFade) * t;
+    } else {
+      _reverseFromValue = null;
+      if (!_entryDone) {
+        // 进场：4% 滑入 + 淡入（旧行为）。
+        final curved = _springCurve.transform(v);
+        slide = 0.04 * (1 - curved);
+        fade = curved;
+        if (!isOffstage &&
+            (status == AnimationStatus.completed || v >= 1.0)) {
+          _entryDone = true;
+        }
+      } else {
+        // 进场跑完后的 forward：拖动 scrub / 弹簧归位与滑出，
+        // 位置由 _SwipeBackPage 的 _dx 提供，这里不叠加淡出或位移。
+        slide = 0;
+        fade = 1;
+      }
+    }
+    return SlideTransition(
+      key: const ValueKey('apple-route-slide'),
+      position: AlwaysStoppedAnimation(Offset(slide, 0)),
+      child: FadeTransition(
+        key: const ValueKey('apple-route-fade'),
+        opacity: AlwaysStoppedAnimation(fade),
+        child: widget.child,
       ),
     );
   }

@@ -399,4 +399,173 @@ void main() {
       expect(homeParallaxX(tester), closeTo(-60, 0.5));
     });
   });
+
+  group('ApplePageRoute 返回过渡（交叉淡化修法）', () {
+    // 首页 + 经 ApplePageRoute 打开的详情页（带返回按钮），测试屏宽默认 800。
+    Widget buildRouteApp() {
+      return MaterialApp(
+        home: SwipeBackUnderlay(
+          child: Scaffold(
+            body: Center(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Text('home-body'),
+                  Builder(
+                    builder: (context) => TextButton(
+                      onPressed: () {
+                        Navigator.of(context).push(
+                          ApplePageRoute(
+                            builder: (_) => Scaffold(
+                              body: Center(
+                                child: Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    const Text('detail-body'),
+                                    Builder(
+                                      builder: (context) => TextButton(
+                                        onPressed: () =>
+                                            Navigator.of(context).pop(),
+                                        child: const Text('pop'),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        );
+                      },
+                      child: const Text('go-detail'),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    Future<void> openDetail(WidgetTester tester) async {
+      await tester.pumpWidget(buildRouteApp());
+      await tester.tap(find.text('go-detail'));
+      await tester.pumpAndSettle();
+      expect(find.text('detail-body'), findsOneWidget);
+    }
+
+    /// 详情页路由过渡的 SlideTransition / FadeTransition（以 detail-body
+    /// 为祖先定位，避免与首页底层等其他过渡混淆）。
+    SlideTransition routeSlide(WidgetTester tester) =>
+        tester.widget<SlideTransition>(
+          find.ancestor(
+            of: find.text('detail-body'),
+            matching: find.byKey(const ValueKey('apple-route-slide')),
+          ),
+        );
+
+    FadeTransition routeFade(WidgetTester tester) =>
+        tester.widget<FadeTransition>(
+          find.ancestor(
+            of: find.text('detail-body'),
+            matching: find.byKey(const ValueKey('apple-route-fade')),
+          ),
+        );
+
+    double slideDx(WidgetTester tester) =>
+        routeSlide(tester).position.value.dx;
+    double fadeOpacity(WidgetTester tester) =>
+        routeFade(tester).opacity.value;
+
+    testWidgets('正向进场保留 4% 滑入 + 淡入', (tester) async {
+      await tester.pumpWidget(buildRouteApp());
+      await tester.tap(find.text('go-detail'));
+      // tap 的事件下一帧才处理：先 pump 一帧让路由建出来，再推进 50ms。
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      // 进场中途：还在淡入（< 1），还在滑入（> 0，不超过 0.04）。
+      expect(fadeOpacity(tester), greaterThan(0.1));
+      expect(fadeOpacity(tester), lessThan(1.0));
+      expect(slideDx(tester), greaterThan(0.0));
+      expect(slideDx(tester), lessThanOrEqualTo(0.04));
+      await tester.pumpAndSettle();
+      expect(fadeOpacity(tester), 1.0);
+      expect(slideDx(tester), 0.0);
+    });
+
+    testWidgets('点返回：反向过渡无淡出、整页向右滑出', (tester) async {
+      await openDetail(tester);
+      await tester.tap(find.text('pop'));
+      await tester.pump();
+      // 反向 100ms（控制器 0.75）：已滑出约 1/4 屏宽，透明度仍为 1。
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(fadeOpacity(tester), 1.0);
+      expect(slideDx(tester), closeTo(0.25, 0.1));
+      // 反向 200ms（控制器 0.5）：滑出约一半，透明度仍为 1。
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(fadeOpacity(tester), 1.0);
+      expect(slideDx(tester), closeTo(0.5, 0.1));
+      // 反向 300ms：滑出约 3/4，透明度仍为 1。
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(fadeOpacity(tester), 1.0);
+      expect(slideDx(tester), closeTo(0.75, 0.1));
+      await tester.pumpAndSettle();
+      expect(find.text('detail-body'), findsNothing);
+      expect(find.text('home-body'), findsOneWidget);
+    });
+
+    testWidgets('拖动跟手：拖动中不淡出、不叠加位移', (tester) async {
+      await openDetail(tester);
+      final before = tester.getTopLeft(find.text('detail-body'));
+      final center = tester.getCenter(find.text('detail-body'));
+      final gesture = await tester.startGesture(center);
+      await gesture.moveBy(const Offset(200, 0));
+      await tester.pump();
+      // 过渡层不叠加：透明度恒 1、位移 0；位置全由 _dx 提供（1:1 跟手）。
+      expect(fadeOpacity(tester), 1.0);
+      expect(slideDx(tester), 0.0);
+      expect(
+        tester.getTopLeft(find.text('detail-body')).dx,
+        closeTo(before.dx + 200, 2.0),
+      );
+      await gesture.up();
+      await tester.pumpAndSettle();
+      expect(find.text('detail-body'), findsOneWidget);
+    });
+
+    testWidgets('松手后弹簧滑出：页面继续往右且不淡出', (tester) async {
+      await openDetail(tester);
+      final center = tester.getCenter(find.text('detail-body'));
+      final gesture = await tester.startGesture(center);
+      await gesture.moveBy(const Offset(500, 0));
+      await tester.pump();
+      await gesture.up();
+      // 弹簧滑出中（16ms、100ms）：透明度仍为 1，过渡层位移仍为 0。
+      await tester.pump(const Duration(milliseconds: 16));
+      expect(fadeOpacity(tester), 1.0);
+      expect(slideDx(tester), 0.0);
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(fadeOpacity(tester), 1.0);
+      expect(slideDx(tester), 0.0);
+      await tester.pumpAndSettle();
+      expect(find.text('detail-body'), findsNothing);
+    });
+
+    testWidgets('进场中途点返回：位移与透明度不跳变', (tester) async {
+      await tester.pumpWidget(buildRouteApp());
+      await tester.tap(find.text('go-detail'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      final slideBefore = slideDx(tester);
+      final fadeBefore = fadeOpacity(tester);
+      expect(fadeBefore, lessThan(1.0));
+      await tester.tap(find.text('pop'));
+      // 反向刚开始（零时间推进）：位移与透明度与反转前一致，不跳变。
+      await tester.pump();
+      expect(slideDx(tester), closeTo(slideBefore, 0.02));
+      expect(fadeOpacity(tester), closeTo(fadeBefore, 0.05));
+      await tester.pumpAndSettle();
+      expect(find.text('detail-body'), findsNothing);
+    });
+  });
 }

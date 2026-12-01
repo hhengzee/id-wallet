@@ -191,6 +191,24 @@ const Set<String> _bankAbbreviations = {
   'CREDIT',
 };
 
+/// 持卡人姓名不可能是的卡面标签词：签名条（SIGNATURE / AUTHORIZED）、
+/// 有效期标签（VALID / THRU / MONTH / YEAR / EXPIRES / EXPIRY）、
+/// 会员标签（MEMBER / SINCE）。这些词永远不是拼音姓名的音节，
+/// 含其中任一整词的行一律不算持卡人——反面“AUTHONIZED SIGNATURE”
+/// 就是这么串改姓名的：0.50 置信度在合并时盖掉正面真名 0.30。
+const Set<String> _holderNameExcludedWords = {
+  'SIGNATURE',
+  'AUTHORIZED',
+  'VALID',
+  'THRU',
+  'MONTH',
+  'YEAR',
+  'MEMBER',
+  'SINCE',
+  'EXPIRES',
+  'EXPIRY',
+};
+
 /// 从卡号 BIN 识别发卡银行；对不上返回 null。
 String? bankNameFromBin(String cardNumber) {
   final digits = cleanNumber(cardNumber);
@@ -262,7 +280,21 @@ String? _lastStandalone3or4Digits(String text) {
 /// 先在标签同行找，找不到先看下一行、再看上一行（数字一般印在标签
 /// 下方；上一行常是卡号行，全是 4 位分组，不能先查）；找不到返回
 /// null（留空手填）。
-({String value, double confidence})? findSecurityCode(List<OcrLine> lines) {
+///
+/// 无标签兜底（[allowUnlabeled] 为真时才用）：有些卡反面没有 CVV
+/// 标签，只印一行单独的 3 位数字，或“4 位 + 3 位”两段数字
+/// （如“1234 567”）。这时按形状直接认：先找 4+3（更具体，优先），
+/// 再找单独 3 位。
+/// 兜底只认“整行去空白/连字符后正好是 3 位或 7 位纯数字”——电话
+/// （40066-95569、+86-10-66086569）与带字母的串
+/// （TKIZH14501/26）都不是这个形状，不会被误认。
+/// 兜底只应在没有卡号的那张照片上用（安全码在反面、卡号在正面）：
+/// 调用方在同张照片已认出卡号时传 allowUnlabeled: false，
+/// 这样正面照片即使有 3 位数字行也不会被当成安全码。
+({String value, double confidence})? findSecurityCode(
+  List<OcrLine> lines, {
+  bool allowUnlabeled = true,
+}) {
   for (var i = 0; i < lines.length; i++) {
     final text = normalizeLine(lines[i].text).toUpperCase();
     if (!text.contains('CVV') &&
@@ -277,6 +309,23 @@ String? _lastStandalone3or4Digits(String text) {
       final neighbor = normalizeLine(lines[j].text);
       final n = _lastStandalone3or4Digits(neighbor);
       if (n != null) return (value: n, confidence: lines[j].confidence);
+    }
+  }
+  if (!allowUnlabeled) return null;
+  // 兜底 1：4 位 + 3 位（空格/连字符分隔，或连写 7 位），取后 3 位。
+  for (final line in lines) {
+    final compact =
+        normalizeLine(line.text).replaceAll(RegExp(r'[\s\-]'), '');
+    if (RegExp(r'^\d{7}$').hasMatch(compact)) {
+      return (value: compact.substring(4), confidence: line.confidence);
+    }
+  }
+  // 兜底 2：单独 3 位数字一行。
+  for (final line in lines) {
+    final compact =
+        normalizeLine(line.text).replaceAll(RegExp(r'[\s\-]'), '');
+    if (RegExp(r'^\d{3}$').hasMatch(compact)) {
+      return (value: compact, confidence: line.confidence);
     }
   }
   return null;
@@ -364,6 +413,14 @@ class BankCardParser extends DocumentParser {
         if (upper.contains('BANK') || upper.contains('CARD')) {
           continue;
         }
+        // 卡面标签行不是持卡人：签名条、有效期、会员标签等全大写
+        // 带空格，同样会撞上拼音姓名的正则；含任一标签词整词即
+        // 跳过（真名是拼音音节，不会含这些词）。
+        if (upper
+            .split(RegExp(r'[^A-Z]+'))
+            .any(_holderNameExcludedWords.contains)) {
+          continue;
+        }
         if (RegExp(r'^[A-Z]+ [A-Z\s]{2,}$').hasMatch(text)) {
           holderHit = (value: text, confidence: line.confidence);
           break;
@@ -420,8 +477,11 @@ class BankCardParser extends DocumentParser {
       typeHit = (value: cardType, confidence: conf);
     }
 
-    // 安全码（第 2 条）：背面 CVV/CVC 下面的 3~4 位数字。
-    final securityHit = findSecurityCode(lines);
+    // 安全码（第 2 条）：背面 CVV/CVC 下面的 3~4 位数字；无标签时
+    // 按形状兜底（单独 3 位 / 4+3 取后 3 位），但只在同张照片没认
+    // 出卡号时才用兜底——卡号在正面，安全码在反面。
+    final securityHit =
+        findSecurityCode(lines, allowUnlabeled: cardHit == null);
 
     // 解析产出顺序与 schema 一致（第 8 条：持卡人姓名 → 卡类 →
     // 卡号 → 卡组织 → 发卡银行 → 有效期 → 安全码；开户行不做 OCR）。
