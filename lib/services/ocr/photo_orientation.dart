@@ -125,6 +125,25 @@ int decideRotation({
   // 获胜试认须够好、且分数明显高于当前（> 1.25 倍），避免噪声
   // 导致无谓旋转。0° 不再是试认方向（首认本身就是 0° 视图），
   // 旧的“0° 豁免 1.25×”随之取消。
+  //
+  // 180° 专向比较（2026-12-01 真机：民生银行信用卡正面倒置）：
+  // 180° 与 0° 是仅有的两个横向方向，几何分不出它们，只能比分数。
+  // Vision 读倒置文字只比正向差约一成（1.0.13 真机反面数据：
+  // 倒置试认 20.5 分 vs 正向 22.6 分，约 0.91×），通用 1.25×
+  // 的门槛对 180° 太高——倒置照片的首认分数一过线就直接返回 0，
+  // 照片永远不转。180° 试认够好（≥8 字、置信度 ≥0.6）且分数
+  // 明显胜出（> 当前 × 1.05，且多 ≥1.0 分）就转 180°：
+  // 正向照片的 180° 试认读的是倒置文字，分数只会更低，不会误翻；
+  // 噪声级的微弱胜出（<1.05× 或 <1.0 分）不转。
+  final upsideDown = trials[180];
+  if (upsideDown != null && isGoodEnoughOrientation(upsideDown)) {
+    final currentScore = orientationScore(current);
+    final flippedScore = orientationScore(upsideDown);
+    if (flippedScore > currentScore * 1.05 &&
+        flippedScore - currentScore >= 1.0) {
+      return 180;
+    }
+  }
   var bestAngle = nativeAngle;
   var bestScore = orientationScore(current);
   for (final entry in trials.entries) {

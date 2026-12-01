@@ -315,5 +315,141 @@ void main() {
         0,
       );
     });
+
+    test('180° 专向比较：倒置卡面 180° 只比首认好约 1.17×（不到 1.25×）→ 仍转 180°', () {
+      // 复现 2026-12-01 真机：民生银行信用卡正面倒置进裁剪页。
+      // 首认（原始像素视图，倒置文字）38 字 × 0.75 = 28.5 分，行横向；
+      // 180° 试认（转正）44 字 × 0.8 = 35.2 分，约 1.17×，不到 1.25×——
+      // 旧规则直接返回 0，照片永远不转。Vision 读倒置文字只比正向
+      // 差约一成（1.0.13 真机反面数据：倒置试认 20.5 分 vs 正向
+      // 22.6 分，约 0.91×），1.25× 的门槛对 180° 太高了。
+      // 180° 与 0° 是仅有的两个横向方向：180° 试认够好且明显胜出
+      // 就该转，不必等 1.25×。
+      OcrResult boxed(List<(String, double)> rows) => OcrResult.fromLines([
+            for (final (text, conf) in rows)
+              OcrLine(text: text, confidence: conf, width: 0.5, height: 0.08),
+          ]);
+      final current = boxed([
+        ('中国民生银行标准白金信用卡', 0.75),
+        ('CHINAMINSHENGBANK', 0.75),
+        ('PLATINUM', 0.75),
+      ]);
+      final upright180 = boxed([
+        ('中国民生银行标准白金信用卡', 0.8),
+        ('CHINAMINSHENGBANK', 0.8),
+        ('PLATINUM', 0.8),
+        ('山姆会员商店', 0.8),
+      ]);
+      expect(orientationScore(current), 28.5);
+      expect(orientationScore(upright180), 35.2);
+      expect(
+        decideRotation(
+          current: current,
+          trials: {
+            90: result([('张三', 0.4)]),
+            180: upright180,
+            270: result([('张三', 0.4)]),
+          },
+          nativeAngle: 0,
+        ),
+        180,
+      );
+    });
+
+    test('180° 专向比较：只好约 1.01×（噪声级）→ 不转', () {
+      // 180° 试认 38 字 × 0.76 = 28.88 分，仅比首认 28.5 分高 1.3%，
+      // 在噪声带里：不转，避免把正向照片误翻。
+      OcrResult boxed(List<(String, double)> rows) => OcrResult.fromLines([
+            for (final (text, conf) in rows)
+              OcrLine(text: text, confidence: conf, width: 0.5, height: 0.08),
+          ]);
+      final current = boxed([
+        ('中国民生银行标准白金信用卡', 0.75),
+        ('CHINAMINSHENGBANK', 0.75),
+        ('PLATINUM', 0.75),
+      ]);
+      final trial180 = boxed([
+        ('中国民生银行标准白金信用卡', 0.76),
+        ('CHINAMINSHENGBANK', 0.76),
+        ('PLATINUM', 0.76),
+      ]);
+      expect(
+        decideRotation(
+          current: current,
+          trials: {
+            90: result([('张三', 0.4)]),
+            180: trial180,
+            270: result([('张三', 0.4)]),
+          },
+          nativeAngle: 0,
+        ),
+        0,
+      );
+    });
+
+    test('180° 专向比较：分数更高但置信度 0.55 不达标 → 不转', () {
+      // 180° 试认 76 字 × 0.55 = 41.8 分，高于首认 28.5 分，
+      // 但平均置信度 0.55 没过 0.6：不采纳，避免噪声导致误翻。
+      OcrResult boxed(List<(String, double)> rows) => OcrResult.fromLines([
+            for (final (text, conf) in rows)
+              OcrLine(text: text, confidence: conf, width: 0.5, height: 0.08),
+          ]);
+      final current = boxed([
+        ('中国民生银行标准白金信用卡', 0.75),
+        ('CHINAMINSHENGBANK', 0.75),
+        ('PLATINUM', 0.75),
+      ]);
+      final trial180 = boxed([
+        ('中国民生银行标准白金信用卡山姆会员商店', 0.55),
+        ('中国民生银行标准白金信用卡山姆会员商店', 0.55),
+        ('中国民生银行标准白金信用卡山姆会员商店', 0.55),
+        ('中国民生银行标准白金信用卡山姆会员商店', 0.55),
+      ]);
+      expect(orientationScore(trial180), closeTo(41.8, 0.001));
+      expect(
+        decideRotation(
+          current: current,
+          trials: {
+            90: result([('张三', 0.4)]),
+            180: trial180,
+            270: result([('张三', 0.4)]),
+          },
+          nativeAngle: 0,
+        ),
+        0,
+      );
+    });
+
+    test('180° 专向比较：正向照片 180° 试认略低 → 不转', () {
+      // 正向照片：首认 44 字 × 0.8 = 35.2 分；180° 试认（倒置文字）
+      // 38 字 × 0.75 = 28.5 分，低于首认 → 不翻。
+      OcrResult boxed(List<(String, double)> rows) => OcrResult.fromLines([
+            for (final (text, conf) in rows)
+              OcrLine(text: text, confidence: conf, width: 0.5, height: 0.08),
+          ]);
+      final current = boxed([
+        ('中国民生银行标准白金信用卡', 0.8),
+        ('CHINAMINSHENGBANK', 0.8),
+        ('PLATINUM', 0.8),
+        ('山姆会员商店', 0.8),
+      ]);
+      final trial180 = boxed([
+        ('中国民生银行标准白金信用卡', 0.75),
+        ('CHINAMINSHENGBANK', 0.75),
+        ('PLATINUM', 0.75),
+      ]);
+      expect(
+        decideRotation(
+          current: current,
+          trials: {
+            90: result([('张三', 0.4)]),
+            180: trial180,
+            270: result([('张三', 0.4)]),
+          },
+          nativeAngle: 0,
+        ),
+        0,
+      );
+    });
   });
 }

@@ -674,6 +674,9 @@ class _DocumentEditScreenState extends State<DocumentEditScreen> {
     final ok = await PhotoAddFlow.pickWithProgress<bool>(
       context,
       progressLabel: '正在裁剪照片…',
+      // 裁剪是已知慢操作（整张原图编解码）：不等 600ms，立即显示等待框，
+      // 否则点确认后先冻住几秒、用户不知道点到了没有。
+      progressDelay: Duration.zero,
       failureTitle: '裁剪失败',
       pick: () async {
         if (result.quarterTurns != 0) {

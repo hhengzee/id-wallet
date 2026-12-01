@@ -180,6 +180,12 @@ class _PhotoCropScreenState extends State<PhotoCropScreen> {
   /// RotatedBox 与 image 包的 copyRotate 都是正角顺时针，方向一致。
   int _quarterTurns = 0;
 
+  /// 正在确认裁剪：点下确认按钮的瞬间置 true——确认按钮置灰不可再点、
+  /// 旋转与取消也禁用、图片区盖上等待转圈；裁剪页随即退出，
+  /// 转圈在退出动画里一直可见，随后由调用方的“正在裁剪照片…”
+  /// 等待框接力，直到裁剪 + 识别做完。
+  bool _confirming = false;
+
   /// 旋转后显示的图片尺寸：奇数圈时宽高互换。
   Size? get _displayedImageSize {
     final size = _imageSize;
@@ -504,6 +510,7 @@ class _PhotoCropScreenState extends State<PhotoCropScreen> {
   Size? _layoutSize;
 
   void _confirm() {
+    if (_confirming) return;
     final crop = _cropRect;
     final imageSize = _displayedImageSize;
     final layout = _layoutSize;
@@ -515,6 +522,9 @@ class _PhotoCropScreenState extends State<PhotoCropScreen> {
       imageRect: _effectiveImageRect(layout, imageSize),
       imageSize: imageSize,
     );
+    // 先置确认态再退出：下一帧按确认态重建，转圈在退出动画里可见、
+    // 按钮已置灰，点下瞬间就有反馈，不会以为没点到。
+    setState(() => _confirming = true);
     Navigator.of(context)
         .pop<({math.Rectangle<int> rect, int quarterTurns})>(
       (rect: pixels, quarterTurns: _quarterTurns),
@@ -599,16 +609,20 @@ class _PhotoCropScreenState extends State<PhotoCropScreen> {
           IconButton(
             tooltip: '旋转 90°',
             icon: const Icon(Icons.rotate_right),
-            onPressed: _imageSize == null ? null : _rotate,
+            onPressed:
+                (_imageSize == null || _confirming) ? null : _rotate,
           ),
           TextButton(
-            onPressed: () => Navigator.of(context).pop(),
+            onPressed:
+                _confirming ? null : () => Navigator.of(context).pop(),
             child: const Text('取消', style: TextStyle(color: Colors.white)),
           ),
           TextButton(
-            onPressed: _cropRect == null ? null : _confirm,
-            child: const Text('确认裁剪',
-                style: TextStyle(color: Colors.white)),
+            onPressed:
+                (_cropRect == null || _confirming) ? null : _confirm,
+            child: Text('确认裁剪',
+                style: TextStyle(
+                    color: _confirming ? Colors.white38 : Colors.white)),
           ),
         ],
       ),
@@ -692,6 +706,20 @@ class _PhotoCropScreenState extends State<PhotoCropScreen> {
                                       key: const ValueKey(
                                           'crop-handle-bottomRight')),
                                 ],
+                                // 确认态等待指示：点确认瞬间盖住图片区，
+                                // 在退出动画里一直可见。
+                                if (_confirming)
+                                  const Positioned.fill(
+                                    child: ColoredBox(
+                                      color: Colors.black45,
+                                      child: Center(
+                                        child: CircularProgressIndicator(
+                                          key: ValueKey(
+                                              'crop-confirming-indicator'),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
                               ],
                             ),
                           );

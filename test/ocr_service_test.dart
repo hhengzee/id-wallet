@@ -292,6 +292,69 @@ void main() {
     expect(fresh.text, contains('住址'));
   });
 
+  test('倒置银行卡正面：180° 只比首认好约 1.17×（不到 1.25×）→ 仍转 180°', () async {
+    // 复现 2026-12-01 真机：民生银行信用卡正面倒置进裁剪页。
+    // 首认（倒置文字）38 字 × 0.75 = 28.5 分，行横向；
+    // 180° 试认 44 字 × 0.8 = 35.2 分，约 1.17×，不到旧规则的 1.25×——
+    // 旧规则返回 0，裁剪页里卡一直是倒的。180° 与 0° 是仅有的两个
+    // 横向方向，180° 试认够好且明显胜出就该转。
+    mockChannel(
+      exif: 1,
+      recognize: () => [
+            line('中国民生银行标准白金信用卡', 0.75),
+            line('CHINAMINSHENGBANK', 0.75),
+            line('PLATINUM', 0.75),
+          ],
+      oriented: (degrees) => degrees == 180
+          ? [
+              line('中国民生银行标准白金信用卡', 0.8),
+              line('CHINAMINSHENGBANK', 0.8),
+              line('PLATINUM', 0.8),
+              line('山姆会员商店', 0.8),
+            ]
+          : poorGarbage(),
+      recognizeAfterRotate: () => [
+            line('中国民生银行标准白金信用卡', 0.8),
+            line('CHINAMINSHENGBANK', 0.8),
+            line('PLATINUM', 0.8),
+            line('山姆会员商店', 0.8),
+          ],
+    );
+    final rotated =
+        await OcrService.instance.autoOrient('/tmp/upside_down_card.jpg');
+    expect(rotated, 180);
+    expect(rotateCalledWith(180), isTrue);
+    final fresh =
+        await OcrService.instance.recognize('/tmp/upside_down_card.jpg');
+    expect(fresh.text, contains('山姆会员商店'));
+  });
+
+  test('正向银行卡正面：180° 试认略低于首认 → 不转，不误翻', () async {
+    // 正向照片：首认 44 字 × 0.8 = 35.2 分；180° 试认（倒置文字）
+    // 38 字 × 0.75 = 28.5 分，低于首认 → 不转；EXIF 已是 1，
+    // rotateImage 一次也不调。
+    mockChannel(
+      exif: 1,
+      recognize: () => [
+            line('中国民生银行标准白金信用卡', 0.8),
+            line('CHINAMINSHENGBANK', 0.8),
+            line('PLATINUM', 0.8),
+            line('山姆会员商店', 0.8),
+          ],
+      oriented: (degrees) => degrees == 180
+          ? [
+              line('中国民生银行标准白金信用卡', 0.75),
+              line('CHINAMINSHENGBANK', 0.75),
+              line('PLATINUM', 0.75),
+            ]
+          : poorGarbage(),
+    );
+    final rotated =
+        await OcrService.instance.autoOrient('/tmp/upright_card.jpg');
+    expect(rotated, 0);
+    expect(calls.any((c) => c.$1 == 'rotateImage'), isFalse);
+  });
+
   test('EXIF 修正失败时保留首认结果、不抛错，返回 0', () async {
     // 原始像素已正向（首认横向高分），EXIF=6 待修正；rotateImage(0)
     // 返回失败 → 保留首认结果。

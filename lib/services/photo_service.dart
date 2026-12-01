@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
@@ -499,25 +500,31 @@ class PhotoService {
   /// rect 超出图片范围时夹到图片内；解码失败时抛 [PhotoAddFailure]。
   /// [path] 先经 [resolvePhotoPath] 解析（第 8 条）：传入旧绝对路径
   /// 时也能找到当前沙盒下的文件。
+  ///
+  /// 解码/烘焙/裁剪/编码在后台 isolate 里做（[_cropImageBytes]）：
+  /// 12MP 原图在主 isolate 上同步做要 1–3 秒，界面整个冻住、连等待
+  /// 转圈都刷不出来；主线程只剩异步文件读写，转圈能正常转。
   Future<({int width, int height})> cropImageFile(
     String path,
     math.Rectangle<int> rect,
   ) async {
     final resolved = await resolvePhotoPath(path);
     final bytes = await File(resolved).readAsBytes();
-    final decoded = img.decodeImage(bytes);
-    if (decoded == null) {
+    final result = await Isolate.run(
+      () => _cropImageBytes(
+        bytes,
+        rect.left,
+        rect.top,
+        rect.width,
+        rect.height,
+      ),
+    );
+    if (result == null) {
       throw const PhotoAddFailure(
           PhotoAddFailureKind.unknown, '这张照片无法读取，请换一张照片试试。');
     }
-    final oriented = img.bakeOrientation(decoded);
-    final x = rect.left.clamp(0, oriented.width - 1).toInt();
-    final y = rect.top.clamp(0, oriented.height - 1).toInt();
-    final w = rect.width.clamp(1, oriented.width - x).toInt();
-    final h = rect.height.clamp(1, oriented.height - y).toInt();
-    final cropped = img.copyCrop(oriented, x: x, y: y, width: w, height: h);
-    await File(resolved).writeAsBytes(img.encodeJpg(cropped, quality: 90));
-    return (width: cropped.width, height: cropped.height);
+    await File(resolved).writeAsBytes(result.bytes);
+    return (width: result.width, height: result.height);
   }
 
   /// 把 [path] 处的图片顺时针旋转 90°×[quarterTurns] 后写回原文件，
@@ -527,25 +534,27 @@ class PhotoService {
   /// [quarterTurns] 为 0 时不做任何事、直接返回当前尺寸。
   /// 解码失败时抛 [PhotoAddFailure]。
   /// [path] 先经 [resolvePhotoPath] 解析（第 8 条）。
+  ///
+  /// 与 [cropImageFile] 一样，重活在后台 isolate 里做（[_rotateImageBytes]），
+  /// 不冻住主线程。
   Future<({int width, int height})> rotateImageFile(
     String path,
     int quarterTurns,
   ) async {
     final resolved = await resolvePhotoPath(path);
+    final turns = quarterTurns % 4;
     final bytes = await File(resolved).readAsBytes();
-    final decoded = img.decodeImage(bytes);
-    if (decoded == null) {
+    final result = await Isolate.run(() => _rotateImageBytes(bytes, turns));
+    if (result == null) {
       throw const PhotoAddFailure(
           PhotoAddFailureKind.unknown, '这张照片无法读取，请换一张照片试试。');
     }
-    final oriented = img.bakeOrientation(decoded);
-    final turns = quarterTurns % 4;
     if (turns == 0) {
-      return (width: oriented.width, height: oriented.height);
+      // 与原来一致：不转就不写回文件，只返回烘焙后的尺寸。
+      return (width: result.width, height: result.height);
     }
-    final rotated = img.copyRotate(oriented, angle: 90 * turns);
-    await File(resolved).writeAsBytes(img.encodeJpg(rotated, quality: 90));
-    return (width: rotated.width, height: rotated.height);
+    await File(resolved).writeAsBytes(result.bytes);
+    return (width: result.width, height: result.height);
   }
 
   /// 删除沙盒中的照片文件（忽略不存在的情况）。
@@ -580,4 +589,57 @@ class PhotoService {
       // 忽略。
     }
   }
+}
+
+/// 后台 isolate 里的图片裁剪（[PhotoService.cropImageFile] 用）：
+/// 解码 → 烘焙 EXIF 方向 → 按像素矩形裁剪 → JPEG 编码。
+/// 解码失败返回 null（调用方再抛 [PhotoAddFailure]；错误对象不跨
+/// isolate 传）。只接可跨 isolate 传的值（字节与整数）。
+({Uint8List bytes, int width, int height})? _cropImageBytes(
+  Uint8List bytes,
+  int left,
+  int top,
+  int width,
+  int height,
+) {
+  final decoded = img.decodeImage(bytes);
+  if (decoded == null) return null;
+  final oriented = img.bakeOrientation(decoded);
+  final x = left.clamp(0, oriented.width - 1);
+  final y = top.clamp(0, oriented.height - 1);
+  final w = width.clamp(1, oriented.width - x);
+  final h = height.clamp(1, oriented.height - y);
+  final cropped = img.copyCrop(oriented, x: x, y: y, width: w, height: h);
+  return (
+    bytes: img.encodeJpg(cropped, quality: 90),
+    width: cropped.width,
+    height: cropped.height,
+  );
+}
+
+/// 后台 isolate 里的图片旋转（[PhotoService.rotateImageFile] 用）：
+/// 解码 → 烘焙 EXIF 方向 → 顺时针旋转 90°×[quarterTurns] → JPEG 编码。
+/// [quarterTurns] 为 0 时不旋转、原字节不动，只返回烘焙后的尺寸
+/// （调用方也不写回文件）。解码失败返回 null。
+({Uint8List bytes, int width, int height})? _rotateImageBytes(
+  Uint8List bytes,
+  int quarterTurns,
+) {
+  final decoded = img.decodeImage(bytes);
+  if (decoded == null) return null;
+  final oriented = img.bakeOrientation(decoded);
+  final turns = quarterTurns % 4;
+  if (turns == 0) {
+    return (
+      bytes: bytes,
+      width: oriented.width,
+      height: oriented.height,
+    );
+  }
+  final rotated = img.copyRotate(oriented, angle: 90 * turns);
+  return (
+    bytes: img.encodeJpg(rotated, quality: 90),
+    width: rotated.width,
+    height: rotated.height,
+  );
 }
