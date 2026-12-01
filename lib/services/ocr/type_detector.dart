@@ -78,6 +78,45 @@ String? detectDocumentType(List<String> lines) {
     '浦发银行',
     '上海银行',
     '北京银行',
+    '浙商银行',
+    '渤海银行',
+    '南京银行',
+    // 城商行 / 农商行（与 bank_card_parser 的银行名表保持一致）：
+    // 只认“XX银行”全称，不认简称，缺一家就可能漏掉一整家银行的卡
+    // （嘉兴银行南湖卡就是这么漏掉的）。
+    '嘉兴银行',
+    '杭州银行',
+    '宁波银行',
+    '江苏银行',
+    '徽商银行',
+    '盛京银行',
+    '哈尔滨银行',
+    '成都银行',
+    '重庆银行',
+    '广州银行',
+    '长沙银行',
+    '西安银行',
+    '青岛银行',
+    '天津银行',
+    '厦门银行',
+    '苏州银行',
+    '郑州银行',
+    '大连银行',
+    '吉林银行',
+    '江西银行',
+    '贵州银行',
+    '甘肃银行',
+    '宁夏银行',
+    '青海银行',
+    '内蒙古银行',
+    '河北银行',
+    '福建海峡银行',
+    '上海农商银行',
+    '北京农商银行',
+    '成都农商银行',
+    '深圳农村商业银行',
+    '广州农村商业银行',
+    '重庆农村商业银行',
   ];
   final hasBankName = bankNames.any(compactJoined.contains);
 
@@ -101,26 +140,33 @@ String? detectDocumentType(List<String> lines) {
     }
   }
 
-  // 银行卡面信号：银联 / UnionPay / 借记卡 / 信用卡 / 储蓄卡 / 贷记卡
-  // 字样，或卡组织标志（VISA / 万事达 / JCB / 运通等）字样。
-  // 中文词用去空白文本匹配（“信用 卡”也要算）；注释里原先写的
-  // “借记卡 / 信用卡”字样代码里其实没查——银色浮雕卡常只读到
-  // 印字、读不到卡号时，这 10 分就是过不过 30 分门槛的关键。
-  final hasCardSignal = containsCompact('银联') ||
-      containsCompact('借记卡') ||
-      containsCompact('信用卡') ||
-      containsCompact('储蓄卡') ||
+  // 银行卡面信号拆成四组独立证据，各 10 分（原来四组合计只给
+  // 10 分，卡号读坏、银行名又不在表里时只有 20 分，过不了 30 分
+  // 门槛，嘉兴银行南湖卡就是这么漏掉的）：
+  // - 中文卡类词：借记卡 / 贷记卡 / 信用卡 / 储蓄卡；
+  // - 银联 / UnionPay；
+  // - 英文借记 / 贷记：DEBIT / CREDIT；
+  // - 卡组织：VISA / 万事达 / JCB / 运通 / Discover / 大来。
+  // 单组（如只有“信用卡 + VISA”= 20 分）仍过不了门槛；
+  // 三组齐全（如借记卡 + 银联 + DEBIT）即 30 分，可独立定类型。
+  // 中文词用去空白文本匹配（“信用 卡”也要算）。
+  final hasCardTypeWord = containsCompact('借记卡') ||
       containsCompact('贷记卡') ||
-      upperJoined.contains('UNIONPAY') ||
-      upperJoined.contains('DEBIT') ||
-      upperJoined.contains('CREDIT') ||
-      upperJoined.contains('VISA') ||
+      containsCompact('信用卡') ||
+      containsCompact('储蓄卡');
+  final hasUnionPay =
+      containsCompact('银联') || upperJoined.contains('UNIONPAY');
+  final hasDebitCreditEn =
+      upperJoined.contains('DEBIT') || upperJoined.contains('CREDIT');
+  final hasCardScheme = upperJoined.contains('VISA') ||
       upperJoined.contains('MASTERCARD') ||
+      containsCompact('万事达') ||
       upperJoined.contains('JCB') ||
       upperJoined.contains('AMEX') ||
       upperJoined.contains('AMERICAN EXPRESS') ||
       upperJoined.contains('DISCOVER') ||
-      upperJoined.contains('DINERS');
+      upperJoined.contains('DINERS') ||
+      containsCompact('大来');
 
   // MRZ 行（以 P<CHN 开头）。
   final hasMrz = normalized.any(
@@ -161,9 +207,12 @@ String? detectDocumentType(List<String> lines) {
   // 银行卡：Luhn 通过的卡号 50 分；Luhn 没过但有 16/18/19 位数字串
   // 时给 25 分（误读不等于不是卡）；银行名 20 分（去空白匹配，
   // “中国 银行”也算）；有效期 10 分（VALID 标签行与日期可分行）；
-  // 银联/借记/信用卡/卡组织标志字样 10 分。银行名 + 数字串即 45 分，
-  // 过 30 分门槛——卡号读错也不再 fallback 回身份证；只有印字、
-  // 没有卡号时，银行名 + 信用卡 + VISA 也有 40 分，同样过门槛。
+  // 卡面信号拆成四组、各 10 分（卡类词 / 银联 / DEBIT·CREDIT /
+  // 卡组织）：银行名 + 数字串即 45 分，过 30 分门槛——卡号读错
+  // 也不再 fallback 回身份证；只有印字、没有卡号时，银行名 +
+  // 信用卡 + VISA 也有 40 分，同样过门槛；银行名不在表里、卡号
+  // 又读坏时，借记卡 + 银联 + DEBIT + 有效期也有 40 分，靠强
+  // 信号兜底定成银行卡（嘉兴银行南湖卡的漏检就是这么修的）。
   var bankCard = 0;
   if (hasValidBankCard) {
     bankCard += 50;
@@ -172,7 +221,10 @@ String? detectDocumentType(List<String> lines) {
   }
   if (hasBankName) bankCard += 20;
   if (hasMonthYearExpiry) bankCard += 10;
-  if (hasCardSignal) bankCard += 10;
+  if (hasCardTypeWord) bankCard += 10;
+  if (hasUnionPay) bankCard += 10;
+  if (hasDebitCreditEn) bankCard += 10;
+  if (hasCardScheme) bankCard += 10;
   scores['bank_card'] = bankCard;
 
   // 社保卡。
