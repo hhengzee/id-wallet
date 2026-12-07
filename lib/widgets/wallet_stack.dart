@@ -1674,10 +1674,25 @@ class _WalletStackState extends State<WalletStack>
             // 中间连续、无翻转。
             // 展开/拖动收起手势进行中（expandedDocId 非空）仍走旧路：
             // 展开卡置顶、其余按 top 排。
+            // 2026-12-07：上滑收起手势进行中也冻结为槽位顺序——
+            // 拖动时 expandedDocId 非空、上面这条 collapsing 是 false，
+            // 旧路把展开卡强制置顶：收起全程它全高盖在卡堆上面，
+            // 把槽位下方两张卡整个盖住、再往下那张标题拦腰切
+            // （录屏 7d8d0155：f020 返回卡已到槽位仍全高 200、
+            // 下面两张卡不见、民生卡标题被切一半），松手一刻
+            // 才突然被盖住、可见高度一帧从 200 跳到 56。
+            // 槽位顺序下，下方卡一边上升一边盖住返回卡的下半，
+            // 可见高度从 200 连续收到 56，上方卡标题从返回卡
+            // 顶边后连续露出——就是“插进去”。与弹簧收起同一条
+            // 规则（v1.0.25 的冻结理由同样适用：槽位顺序固定、
+            // 无翻转）；下滑收起与展开时（_advanceTarget /
+            // _advanceCollapseOnly 为空）不受影响。
             final drawOrder = List<DocumentRecord>.of(_displayDocs);
             final collapsing =
                 widget.expandedDocId == null && _visuallyExpanded;
-            if (!collapsing) {
+            final advanceCollapsing =
+                _advanceTarget != null || _advanceCollapseOnly;
+            if (!collapsing && !advanceCollapsing) {
               drawOrder.sort(
                 (a, b) => _visualTop(a.id).compareTo(_visualTop(b.id)),
               );

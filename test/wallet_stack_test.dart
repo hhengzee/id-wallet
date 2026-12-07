@@ -767,6 +767,44 @@ void main() {
       expect(topOf(tester, '银行卡'), closeTo(75, 3));
     });
 
+    /// 内层 Stack 里卡片的绘制顺序（Transform key 的 children 顺序，
+    /// 先画的在下、后画的在上；面板 Transform 不计）。
+    List<String> paintOrder(WidgetTester tester) {
+      final stack = find.byWidgetPredicate(
+        (w) =>
+            w is Stack &&
+            w.clipBehavior == Clip.none &&
+            w.children.any(
+              (c) => c is Transform && c.key == const ValueKey('a'),
+            ),
+      );
+      final children = tester.widget<Stack>(stack.first).children;
+      return [
+        for (final c in children)
+          if (c is Transform &&
+              c.key is ValueKey<String> &&
+              (c.key as ValueKey<String>).value != 'expanded-panel')
+            (c.key as ValueKey<String>).value,
+      ];
+    }
+
+    /// 某张卡的可见高度：被后画的卡盖住的部分不算。
+    double visibleHeightOf(
+      WidgetTester tester,
+      String id,
+      List<String> order,
+    ) {
+      final top = cardTopOf(tester, id);
+      var bottom = top + 200;
+      final idx = order.indexOf(id);
+      if (idx < 0) return bottom - top;
+      for (var i = idx + 1; i < order.length; i++) {
+        final t = cardTopOf(tester, order[i]);
+        if (t > top && t < bottom) bottom = t;
+      }
+      return bottom - top;
+    }
+
     testWidgets('收起插卡 bug：展开非首卡后上滑再回落，展开卡不下冲（2026-12-07）', (tester) async {
       // 2026-12-07 录屏：展开建行卡后从下方卡堆上滑收起，手指中途回落，
       // 展开卡下冲约一整张卡高、盖住下方卡片。根因是 _onVerticalDragUpdate
@@ -811,6 +849,60 @@ void main() {
       expect(cardTopOf(tester, 'b'), closeTo(0, 1));
       expect(cardTopOf(tester, 'a'), closeTo(564, 1));
       expect(cardTopOf(tester, 'c'), closeTo(612, 1));
+    });
+
+    testWidgets('收起插卡 bug：上滑收起全程返回卡不盖在卡堆之上（2026-12-07）', (tester) async {
+      // 2026-12-07 录屏 7d8d0155：展开一张银行卡后上滑收起，
+      // 返回卡全程全高盖在卡堆上面——到槽位时仍全高 200、
+      // 把槽位下方两张卡整个盖住、再往下那张标题拦腰切，
+      // 松手一刻可见高度才一帧从 200 跳到 56，看着是“盖上去”
+      // 不是“插进去”。根因是拖动收起时 expandedDocId 非空、
+      // 绘制顺序走旧路把展开卡强制置顶；弹簧收起（v1.0.25）
+      // 早已冻结为槽位顺序、拖动收起却没跟上。
+      // 修法：上滑收起手势进行中（_advanceTarget /
+      // _advanceCollapseOnly）也冻结为槽位顺序，与弹簧收起
+      // 同一条规则。槽位顺序下，下方卡一边上升一边盖住返回卡
+      // 的下半、可见高度从 200 连续收到 56，松手时顺序已是
+      // 槽位顺序、没有一帧跳变。
+      await tester.binding.setSurfaceSize(const Size(800, 800));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await pumpStack(tester, peekHeight: 56);
+      await tester.tap(find.text('银行卡').first);
+      await tester.pumpAndSettle();
+      expect(find.text('复制信息'), findsOneWidget);
+      // 展开态：银行卡在顶（0），身份证 564、护照 612 在下方折叠区。
+      expect(cardTopOf(tester, 'b'), closeTo(0, 1));
+      // 从折叠卡上起手上滑：3 步后 e 约 0.45，6 步后 e 到 0、
+      // 手指仍按着。收起中途与收起到底、手指未松时，
+      // 绘制顺序就已是槽位顺序（旧 bug 是 [a, c, b]、b 置顶）。
+      final gesture = await tester.startGesture(const Offset(200, 650));
+      for (var i = 0; i < 3; i++) {
+        await gesture.moveBy(const Offset(0, -25));
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      expect(paintOrder(tester), ['a', 'b', 'c']);
+      for (var i = 0; i < 3; i++) {
+        await gesture.moveBy(const Offset(0, -25));
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      // 手指未松、e 已到 0：b 已落到槽位 56，下方卡 c（槽位 112）
+      // 已盖住 b 的下半——b 可见高度就是一个 peek（旧 bug 是 200，
+      // c 整张被盖在 b 下面）；c 的标题在 b 底边之下、露着。
+      expect(cardTopOf(tester, 'b'), closeTo(56, 1));
+      expect(cardTopOf(tester, 'c'), closeTo(112, 1));
+      expect(paintOrder(tester), ['a', 'b', 'c']);
+      expect(visibleHeightOf(tester, 'b', paintOrder(tester)), closeTo(56, 2));
+      // 松手：顺序与可见高度都不再变（旧 bug 在松手一刻
+      // 可见高度从 200 跳到 56）。
+      await gesture.up();
+      await tester.pump(const Duration(milliseconds: 16));
+      expect(paintOrder(tester), ['a', 'b', 'c']);
+      expect(visibleHeightOf(tester, 'b', paintOrder(tester)), closeTo(56, 2));
+      await tester.pumpAndSettle();
+      expect(find.text('复制信息'), findsNothing);
+      expect(cardTopOf(tester, 'a'), closeTo(0, 1));
+      expect(cardTopOf(tester, 'b'), closeTo(56, 1));
+      expect(cardTopOf(tester, 'c'), closeTo(112, 1));
     });
 
     testWidgets('第 6 条：最后一张卡上滑也折叠回全览、停在原地', (tester) async {
