@@ -325,6 +325,15 @@ class _WalletStackState extends State<WalletStack>
   /// 上滑也要折叠回全览，只是没有下一张可下移、停在原地不再滚动。
   bool _advanceCollapseOnly = false;
 
+  /// 上滑收起已起步的闩锁（2026-12-07 收起插卡 bug）：本次拖动一旦
+  /// 进过上滑分支，整次拖动都走上滑分支，不再按累计位移 _dragDy
+  /// 的符号切回下滑分支——手指中途回落、_dragDy 变正时切分支，
+  /// 会把 e 瞬间重置回 1 再把展开卡往下推 _dragDy（上限 200，
+  /// 只加在展开卡上），卡片下冲约一整张卡高、盖住下方卡片
+  /// （录屏 4.57s 峰值）。闩住后回落只让进度 p 减小、e 平滑回升，
+  /// _downController 保持 0；纯下滑拖动（从未上滑）不受影响。
+  bool _advanceLatched = false;
+
   /// 上滑前进开始时的轮播偏移（松手取消时弹回这里）。
   double _advanceStartOffset = 0;
 
@@ -860,6 +869,7 @@ class _WalletStackState extends State<WalletStack>
       }
       _advanceStartOffset = _offsetController.value;
       _advanceStartExpand = _expandController.value;
+      _advanceLatched = false;
       return;
     }
     _carouselDragging = true;
@@ -872,12 +882,16 @@ class _WalletStackState extends State<WalletStack>
     if (_reorderDocId != null) return;
     _dragDy += details.delta.dy;
     if (_expanded) {
-      if (_dragDy <= 0 && (_advanceTarget != null || _advanceCollapseOnly)) {
+      if ((_dragDy <= 0 || _advanceLatched) &&
+          (_advanceTarget != null || _advanceCollapseOnly)) {
         // 第 6 条：上滑前进——拖动实时驱动进度（跟手）：展开进度
         // 从起点向 0 走、轮播偏移从起点向目标走，两者都按手指位置
         // 直接给控制器赋值，AnimatedBuilder 每帧重建，60fps 不跳变。
         // 最后一张卡只折叠不前进（第 6 条 v1.0.19）：只驱动展开进度，
         // 轮播偏移不动、收起后停在全览原地。
+        // 2026-12-07：起步后闩住（见 _advanceLatched），回落也不切
+        // 回下滑分支，进度 p 按 _dragDy 钳在 [0,1] 平滑回落。
+        _advanceLatched = true;
         final p = _advanceProgress;
         _expandController.value = _advanceStartExpand * (1 - p);
         if (_advanceTarget != null) {
@@ -910,6 +924,7 @@ class _WalletStackState extends State<WalletStack>
 
   void _onVerticalDragEnd(DragEndDetails details) {
     if (_reorderDocId != null) return;
+    _advanceLatched = false;
     if (_expanded) {
       final target = _advanceTarget;
       // 第 6 条：上滑前进的松手判定——本次上滑过（_dragDy < 0），且
@@ -1060,6 +1075,7 @@ class _WalletStackState extends State<WalletStack>
 
   void _onVerticalDragCancel() {
     _carouselDragging = false;
+    _advanceLatched = false;
     if (_expanded) {
       // 第 6 条：上滑前进被打断时弹回展开态（最后一张卡只折叠时
       // 也一样：轮播偏移没动过，只弹回展开进度）。

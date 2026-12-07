@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:math' show max;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart';
@@ -764,6 +765,52 @@ void main() {
       // 不前进：身份证仍在顶部，银行卡仍在它下方一格。
       expect(topOf(tester, '身份证'), closeTo(19, 3));
       expect(topOf(tester, '银行卡'), closeTo(75, 3));
+    });
+
+    testWidgets('收起插卡 bug：展开非首卡后上滑再回落，展开卡不下冲（2026-12-07）', (tester) async {
+      // 2026-12-07 录屏：展开建行卡后从下方卡堆上滑收起，手指中途回落，
+      // 展开卡下冲约一整张卡高、盖住下方卡片。根因是 _onVerticalDragUpdate
+      // 按累计位移 _dragDy 的符号切分支：上滑把 e 压下去后回落变正，
+      // 切进下滑分支会把 e 瞬间重置回 1 再把展开卡往下推 _dragDy
+      // （上限 200，只加在展开卡上）。修法：上滑分支起步后闩住整次
+      // 拖动（_advanceLatched），回落只让进度回落、e 平滑回升，
+      // _downController 保持 0。
+      // 真机高度：视口设 800 高，infoHeight 340 不被夹住，
+      // 折叠区从 552 起，折叠卡 a=564、c=612（与录屏同构）。
+      await tester.binding.setSurfaceSize(const Size(800, 800));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await pumpStack(tester, peekHeight: 56);
+      await tester.tap(find.text('银行卡').first);
+      await tester.pumpAndSettle();
+      expect(find.text('复制信息'), findsOneWidget);
+      // 展开态：银行卡在顶（0），身份证 564、护照 612 在下方折叠区。
+      expect(cardTopOf(tester, 'b'), closeTo(0, 1));
+      expect(cardTopOf(tester, 'a'), closeTo(564, 1));
+      expect(cardTopOf(tester, 'c'), closeTo(612, 1));
+      // 从折叠卡上起手：先上滑 150px（收起向槽位），再下滑 350px
+      // （净 +200，手指回落到底）。全程量展开卡顶边：它最多到槽位
+      // 56，绝不能冲到槽位之下（旧 bug 会冲到 200）。
+      var maxB = 0.0;
+      final gesture = await tester.startGesture(const Offset(200, 650));
+      for (var i = 0; i < 6; i++) {
+        await gesture.moveBy(const Offset(0, -25));
+        await tester.pump(const Duration(milliseconds: 16));
+        maxB = max(maxB, cardTopOf(tester, 'b'));
+      }
+      for (var i = 0; i < 14; i++) {
+        await gesture.moveBy(const Offset(0, 25));
+        await tester.pump(const Duration(milliseconds: 16));
+        maxB = max(maxB, cardTopOf(tester, 'b'));
+      }
+      await gesture.up();
+      await tester.pumpAndSettle();
+      expect(maxB, lessThanOrEqualTo(58));
+      // 手指回落到底、慢速松手：卡片回到展开态（用户改主意了），
+      // 不收起、顺序不变。
+      expect(find.text('复制信息'), findsOneWidget);
+      expect(cardTopOf(tester, 'b'), closeTo(0, 1));
+      expect(cardTopOf(tester, 'a'), closeTo(564, 1));
+      expect(cardTopOf(tester, 'c'), closeTo(612, 1));
     });
 
     testWidgets('第 6 条：最后一张卡上滑也折叠回全览、停在原地', (tester) async {
