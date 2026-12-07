@@ -490,6 +490,40 @@ void main() {
       expect(deleted?.id, 'a');
     });
 
+    testWidgets('左滑操作区：隐藏按钮右侧、删除按钮左侧带卡片弧线', (tester) async {
+      await pumpStack(tester);
+      await tester.timedDrag(
+        find.text('身份证').first,
+        const Offset(-220, 0),
+        const Duration(milliseconds: 300),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('隐藏'), findsOneWidget);
+      expect(find.text('删除'), findsOneWidget);
+      // 隐藏按钮右侧（与删除相邻边）圆角 = 卡片圆角；删除按钮
+      // 左侧（与隐藏相邻边）圆角 = 卡片圆角——接缝处才看得出
+      // 弧线（只给隐藏右侧会被同色底色盖住）。取离文字最近的
+      // ClipRRect 祖先（按钮自身那层，不是整片操作区的兜底层）。
+      BorderRadius clipOf(String label) {
+        final clip = tester.widget<ClipRRect>(
+          find
+              .ancestor(
+                of: find.text(label),
+                matching: find.byType(ClipRRect),
+              )
+              .first,
+        );
+        return clip.borderRadius.resolve(TextDirection.ltr);
+      }
+
+      final hide = clipOf('隐藏');
+      expect(hide.topRight, Radius.circular(kWalletCardRadius));
+      expect(hide.bottomRight, Radius.circular(kWalletCardRadius));
+      final del = clipOf('删除');
+      expect(del.topLeft, Radius.circular(kWalletCardRadius));
+      expect(del.bottomLeft, Radius.circular(kWalletCardRadius));
+    });
+
     testWidgets('左滑超过阈值：点隐藏回调 onHide，操作区收起', (tester) async {
       DocumentRecord? hidden;
       await pumpStack(tester, onHide: (d) => hidden = d);
@@ -710,7 +744,7 @@ void main() {
       expect(find.text('复制信息'), findsOneWidget);
     });
 
-    testWidgets('第 5 条：展开态上滑 100px 松手折叠并前进到下一张', (tester) async {
+    testWidgets('第 5 条：展开态上滑 100px 松手只折叠、不前进（回到卡堆）', (tester) async {
       await pumpStack(tester, peekHeight: 56);
       await tester.tap(find.text('身份证').first);
       await tester.pumpAndSettle();
@@ -718,7 +752,8 @@ void main() {
       expect(topOf(tester, '身份证'), lessThan(topOf(tester, '银行卡')));
       // 从下方折叠区起手上滑 100px：前约 20px 被手势阈值吃掉，
       // 累计约 80px，进度 = (80/56) × 0.5 ≈ 0.71 ≥ 0.5，
-      // 松手折叠并前进一格（下一张银行卡到顶部）。
+      // 松手只折叠、不前进（2026-12-02 修法）：卡堆停在原位，
+      // 回到卡堆视图，顶部仍是身份证。
       await tester.timedDragFrom(
         const Offset(200, 550),
         const Offset(0, -100),
@@ -726,9 +761,9 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.text('复制信息'), findsNothing);
-      // 前进一格：银行卡到顶部，身份证被顶到顶部之上。
-      expect(topOf(tester, '银行卡'), closeTo(19, 3));
-      expect(topOf(tester, '身份证'), lessThan(0));
+      // 不前进：身份证仍在顶部，银行卡仍在它下方一格。
+      expect(topOf(tester, '身份证'), closeTo(19, 3));
+      expect(topOf(tester, '银行卡'), closeTo(75, 3));
     });
 
     testWidgets('第 6 条：最后一张卡上滑也折叠回全览、停在原地', (tester) async {
@@ -925,6 +960,64 @@ void main() {
       expect(shadowAlpha(), 0);
     });
 
+    testWidgets('返回不晃：点查看详情时横滑残留瞬间归零，pop 时卡片不横移', (tester) async {
+      await pumpStack(tester, peekHeight: 56);
+      await tester.tap(find.text('身份证').first);
+      await tester.pumpAndSettle();
+      expect(find.text('复制信息'), findsOneWidget);
+      final cardFinder = find.byWidgetPredicate(
+        (w) => w is WalletCard && w.doc.id == 'a',
+      );
+      // 量卡片中心 x：横滑位移（Transform）会动中心，按压缩放
+      // （PressScale 绕中心缩放）不影响中心——左缘会被按压
+      // 回弹干扰，不能用来量横滑。
+      final atRestCx = tester.getCenter(cardFinder).dx;
+      // 在展开卡上右滑 120px（橡皮筋，位移为正）：卡片被顶向右。
+      // 分步拖 + pump（既有左滑测试同款写法）：单步大跳在测试里
+      // 赢不了手势竞技场、卡片根本不动。
+      final center = tester.getCenter(find.text('身份证').first);
+      final gesture = await tester.startGesture(center);
+      for (var i = 0; i < 6; i++) {
+        await gesture.moveBy(const Offset(20, 0));
+        await tester.pump(const Duration(milliseconds: 16));
+      }
+      expect(
+        tester.getCenter(cardFinder).dx,
+        greaterThan(atRestCx + 10),
+        reason: '右滑后卡片应被顶向右',
+      );
+      await gesture.up();
+      // 点查看详情：残留瞬间归零（不等弹簧跑完），否则残留会带进
+      // 详情页、返回时在视差回位上叠加一段横向回弹，卡片晃一下。
+      await tester.tap(find.text('查看详情'));
+      await tester.pump();
+      expect(tester.getCenter(cardFinder).dx, closeTo(atRestCx, 1));
+      // 推一个详情页、立刻返回：pop 全程卡片横向不动。
+      // 时间线故意收紧（推入只跑 50ms 就返回）：不修时回弹弹簧
+      // 还没跑完，卡片会在 pop 里向左滑回原位、晃一下。
+      final homeCtx = tester.element(find.text('身份证').first);
+      Navigator.of(homeCtx).push(
+        ApplePageRoute(
+          builder: (_) => const Scaffold(
+            body: Center(child: Text('detail-body')),
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 50));
+      Navigator.of(homeCtx).pop();
+      await tester.pump();
+      for (var i = 0; i < 25; i++) {
+        await tester.pump(const Duration(milliseconds: 16));
+        expect(
+          tester.getCenter(cardFinder).dx,
+          closeTo(atRestCx, 2),
+          reason: 'pop 第 $i 帧卡片横移',
+        );
+      }
+      await tester.pumpAndSettle();
+      expect(find.text('detail-body'), findsNothing);
+    });
+
     group('v1.0.20 面板不透光 / 插入 / 回弹', () {
       /// 展开面板的 ClipRect（面板内容的上级裁剪框）。
       Finder panelClip(WidgetTester tester) =>
@@ -1085,12 +1178,12 @@ void main() {
         expect(topOf(tester, '银行卡'), closeTo(74, 2));
       });
 
-      testWidgets('第 6 条：上滑前进松手后面板加速缩小', (tester) async {
+      testWidgets('第 6 条：上滑只折叠松手后面板加速缩小', (tester) async {
         await pumpStack(tester, peekHeight: 56);
         await tester.tap(find.text('身份证').first);
         await tester.pumpAndSettle();
         // 从下方折叠区快上滑 100px（约 50ms，速度约 2000px/s）：
-        // 阈值吃掉约 20px 后进度约 0.71，松手完成折叠前进。
+        // 阈值吃掉约 20px 后进度约 0.71，松手完成只折叠（不前进）。
         await tester.timedDragFrom(
           const Offset(200, 550),
           const Offset(0, -100),
@@ -1102,7 +1195,8 @@ void main() {
         expect(tester.getSize(panelClip(tester)).height, lessThan(110));
         await tester.pumpAndSettle();
         expect(find.text('复制信息'), findsNothing);
-        expect(topOf(tester, '银行卡'), closeTo(19, 3));
+        expect(topOf(tester, '身份证'), closeTo(19, 3));
+        expect(topOf(tester, '银行卡'), closeTo(75, 3));
       });
     });
 
@@ -1172,38 +1266,41 @@ void main() {
         expect(minX(clampedEdge), greaterThan(-0.20));
       });
 
-      testWidgets('第 2 条：上滑前进快甩不冲过头——下一张卡顶不越过 10', (tester) async {
+      testWidgets('第 2 条：上滑只折叠快甩不冲过头——下方卡顶不越过落位', (tester) async {
         await pumpStack(tester, peekHeight: 56);
         await tester.tap(find.text('身份证').first);
         await tester.pumpAndSettle();
-        // 从下方折叠区快上滑 100px（约 50ms，速度约 2000px/s）。
+        // 从下方折叠区快上滑 100px（约 50ms，速度约 2000px/s）：
+        // 只折叠不前进，下方银行卡随面板收起升回落位（标题 75）。
         await tester.timedDragFrom(
           const Offset(200, 550),
           const Offset(0, -100),
           const Duration(milliseconds: 50),
         );
-        // 落位弹簧跑 30 帧：银行卡顶到 18 附近，超调不得让它冲出屏顶。
+        // 落位弹簧跑 30 帧：银行卡升回 75 附近，超调不得让它冲过
+        // 落位太多（旧前进逻辑里不限幅时下一张卡会冲到屏顶之上）。
         double minTop = double.infinity;
         for (var i = 0; i < 30; i++) {
           await tester.pump(const Duration(milliseconds: 16));
           final t = topOf(tester, '银行卡');
           if (t < minTop) minTop = t;
         }
-        // 限幅后最低约 17；不限幅时弹簧冲到 1.36 张、卡顶约 -2。
-        expect(minTop, greaterThan(10));
+        // 限幅后最低约 73；落位 75，允约 9px 超调（与旧版同阈）。
+        expect(minTop, greaterThan(66));
         await tester.pumpAndSettle();
-        expect(topOf(tester, '银行卡'), closeTo(19, 3));
+        expect(topOf(tester, '身份证'), closeTo(19, 3));
+        expect(topOf(tester, '银行卡'), closeTo(75, 3));
       });
 
-      testWidgets('第 2 条：上滑前进后紧接快速下拉，落位一次到位', (tester) async {
+      testWidgets('第 2 条：轮播到下一张后紧接快速下拉，落位一次到位', (tester) async {
         await pumpStack(tester, peekHeight: 56, topOffset: 72);
-        await tester.tap(find.text('身份证').first);
-        await tester.pumpAndSettle();
-        // 上滑前进到下一张（银行卡到顶）。
+        // 轮播上滑到下一张（银行卡到顶；展开态上滑不再前进，
+        // 到下一张改走轮播上滑）。60px/500ms：投影约 0.96 张，
+        // 吸附到 1（70px/300ms 会冲到 1.66 张、取整到 2）。
         await tester.timedDragFrom(
-          const Offset(200, 550),
-          const Offset(0, -100),
-          const Duration(milliseconds: 50),
+          const Offset(200, 400),
+          const Offset(0, -60),
+          const Duration(milliseconds: 500),
         );
         await tester.pumpAndSettle();
         expect(topOf(tester, '银行卡'), closeTo(90, 3));
@@ -1736,12 +1833,12 @@ void main() {
         expect(cardTopOf(tester, 'c'), closeTo(112, 1));
       });
 
-      testWidgets('上滑前进松手后：收起弹簧里绘制顺序不翻转', (tester) async {
+      testWidgets('上滑只折叠松手后：收起弹簧里绘制顺序不翻转', (tester) async {
         await pumpStack(tester, peekHeight: 56);
         await tester.tap(cardTitle('b', '银行卡').first);
         await tester.pumpAndSettle();
-        // 从下方折叠区快上滑 100px（约 50ms）：松手完成折叠前进，
-        // 护照升到顶部——探针里这路在 f5、f7 各翻转一次。
+        // 从下方折叠区快上滑 100px（约 50ms）：松手完成只折叠
+        // （不前进、收起回原位）——探针里这路在 f5、f7 各翻转一次。
         await tester.timedDragFrom(
           const Offset(200, 550),
           const Offset(0, -100),
@@ -1758,7 +1855,8 @@ void main() {
         }
         await tester.pumpAndSettle();
         expect(find.text('复制信息'), findsNothing);
-        expect(topOf(tester, '护照'), closeTo(18, 3));
+        expect(topOf(tester, '身份证'), closeTo(19, 3));
+        expect(topOf(tester, '银行卡'), closeTo(75, 3));
       });
     });
 

@@ -844,19 +844,14 @@ class _WalletStackState extends State<WalletStack>
     if (_expanded) {
       _downController.value = 0;
       _dragDy = 0;
-      // 第 6 条：记下本次拖动是否从下方折叠区开始，以及前进目标
-      // （展开卡的下一张到顶部；已是最后一张则只折叠不前进，
-      // 第 6 条 v1.0.19：上滑也要回全览，只是停在原地不再滚动）。
+      // 第 6 条：记下本次拖动是否从下方折叠区开始。
+      // 2026-12-02 修法：从下方折叠区起手的上滑一律只折叠、不前进——
+      // 收起后卡堆停在原位，回到卡堆视图（用户原话：“上滑下方卡片
+      // 改成回到卡堆，不要再多一个滑动的效果了”）。旧行为是前进到
+      // 下一张（_advanceTarget = index + 1），收起之外多了一段卡堆
+      // 滑动；最后一张本来就是只折叠，现在推广到所有卡。
       _upSwipeFromCollapsed = details.localPosition.dy >= _collapsedAreaTop;
-      final index = _displayDocs.indexWhere(
-        (d) => d.id == widget.expandedDocId,
-      );
-      if (_upSwipeFromCollapsed &&
-          index >= 0 &&
-          index < _displayDocs.length - 1) {
-        _advanceTarget = (index + 1).toDouble();
-        _advanceCollapseOnly = false;
-      } else if (_upSwipeFromCollapsed && index == _displayDocs.length - 1) {
+      if (_upSwipeFromCollapsed) {
         _advanceTarget = null;
         _advanceCollapseOnly = true;
       } else {
@@ -1146,6 +1141,21 @@ class _WalletStackState extends State<WalletStack>
         });
   }
 
+  /// 横滑位移瞬间归零（2026-12-02 返回晃动）：详情页推入时调用——
+  /// 此时详情页正盖上来，卡片一帧归位看不见；若用弹簧回 0，
+  /// 推入 400ms 里大残留未必归零，返回时仍晃。必须先 stop
+  /// （停掉在跑的弹簧，否则下一帧模拟值会把归零顶回去），
+  /// 再置 0、清 id，并递增 _swipeCloseGeneration 让挂起的
+  /// 收起回调不再清状态。值变化会通知 AnimatedBuilder 重建，
+  /// 卡片位置随之归零，不用另调 setState。
+  void _resetSwipeInstant() {
+    _swipeController.stop();
+    _swipeController.value = 0;
+    _swipeCloseGeneration++;
+    _swipeDocId = null;
+    _swipeActionsOpen = false;
+  }
+
   void _onHorizontalDragStart(DragStartDetails details, DocumentRecord doc) {
     // 第 3 条 v1.0.19：展开态也不禁左滑——点开卡片后左滑隐藏/删除
     // 必须仍有效（v1.0.18 第 5 条的禁用已删掉）。横向与纵向手势
@@ -1234,6 +1244,14 @@ class _WalletStackState extends State<WalletStack>
       _closeSwipeActions();
       return;
     }
+    // 横滑残留清零（2026-12-02 返回晃动）：右滑橡皮筋（或左滑未过
+    // 阈值）松手后弹簧还没跑完就点开卡片，残留位移会带进展开态、
+    // 再带进详情页；点返回时它在视差回位上叠加一段横向回弹，卡片
+    // 看起来晃一下。点卡展开时先弹簧回 0，展开动画 + 详情页推入
+    // 的时间里它已归零，返回时不再多动。
+    if (_swipeDocId != null) {
+      _closeSwipeActions();
+    }
     widget.onTapCard(doc);
   }
 
@@ -1273,6 +1291,10 @@ class _WalletStackState extends State<WalletStack>
 
   /// 左滑操作区里的一个按钮（80px 宽、整卡高）：图标 + 文字，
   /// 点按区域就是整块，不用精确点文字。
+  /// [borderRadius]：按钮自身的圆角——隐藏按钮右侧、删除按钮左侧
+  /// 与卡片同圆角（2026-12-02：隐藏按钮右侧也应该有卡片弧线；
+  /// 两按钮相邻边的圆角一起给，接缝处才看得出弧线：只给隐藏
+  /// 按钮右侧圆角会被同色底色盖住、看不出变化）。
   Widget _swipeActionButton(
     BuildContext context, {
     required IconData icon,
@@ -1280,31 +1302,35 @@ class _WalletStackState extends State<WalletStack>
     required VoidCallback onTap,
     Color? background,
     Color? foreground,
+    BorderRadius borderRadius = BorderRadius.zero,
   }) {
     final theme = Theme.of(context);
     final bg = background ?? theme.colorScheme.surfaceContainerHigh;
     final fg = foreground ?? theme.colorScheme.onSurface;
-    return Material(
-      color: bg,
-      child: InkWell(
-        onTap: onTap,
-        child: SizedBox(
-          width: kSwipeActionsWidth / 2,
-          height: double.infinity,
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Icon(icon, color: fg),
-              const SizedBox(height: 4),
-              Text(
-                label,
-                style: TextStyle(
-                  color: fg,
-                  fontSize: 14,
-                  fontWeight: FontWeight.w600,
+    return ClipRRect(
+      borderRadius: borderRadius,
+      child: Material(
+        color: bg,
+        child: InkWell(
+          onTap: onTap,
+          child: SizedBox(
+            width: kSwipeActionsWidth / 2,
+            height: double.infinity,
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Icon(icon, color: fg),
+                const SizedBox(height: 4),
+                Text(
+                  label,
+                  style: TextStyle(
+                    color: fg,
+                    fontSize: 14,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ),
@@ -1727,7 +1753,15 @@ class _WalletStackState extends State<WalletStack>
               typeName: widget.typeName(expandedDoc.typeId),
               photosLoader: widget.photosLoader,
               onPhotosChanged: widget.onPhotosChanged,
-              onOpenDetail: () => widget.onOpenDetail(expandedDoc),
+              onOpenDetail: () {
+                // 横滑残留清零（2026-12-02 返回晃动）：展开卡上右滑
+                // 残留若还没归零，详情页推入瞬间归零（见
+                // _resetSwipeInstant：此时正被盖住、看不见；弹簧
+                // 回 0 太慢，返回时仍晃）。与 _onCardTap 的弹簧
+                // 清零互补：拖动发生在展开之后时，这里才拦得住。
+                _resetSwipeInstant();
+                widget.onOpenDetail(expandedDoc);
+              },
               onCollapse: widget.onCollapse,
             ),
     );
@@ -1824,6 +1858,10 @@ class _WalletStackState extends State<WalletStack>
                       icon: Icons.visibility_off_outlined,
                       label: '隐藏',
                       onTap: () => _onHideTap(doc),
+                      borderRadius: BorderRadius.only(
+                        topRight: Radius.circular(kWalletCardRadius),
+                        bottomRight: Radius.circular(kWalletCardRadius),
+                      ),
                     ),
                     _swipeActionButton(
                       context,
@@ -1832,6 +1870,10 @@ class _WalletStackState extends State<WalletStack>
                       background: Theme.of(context).colorScheme.error,
                       foreground: Colors.white,
                       onTap: () => _onDeleteTap(doc),
+                      borderRadius: BorderRadius.only(
+                        topLeft: Radius.circular(kWalletCardRadius),
+                        bottomLeft: Radius.circular(kWalletCardRadius),
+                      ),
                     ),
                   ],
                 ),
