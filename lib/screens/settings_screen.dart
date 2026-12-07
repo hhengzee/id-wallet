@@ -1,10 +1,15 @@
+import 'dart:io';
+
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
 import '../models/document.dart';
+import '../services/backup_service.dart';
 import '../services/card_color_theme_service.dart';
 import '../services/document_repository.dart';
 import '../services/lock_service.dart';
+import '../services/photo_share.dart';
 import '../utils/card_colors.dart';
 import '../widgets/apple_design.dart';
 import '../widgets/glass.dart';
@@ -44,6 +49,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
   /// 读不到（如测试环境未 mock 通道）为 null，不显示。
   String? _versionLabel;
 
+  /// App 版本号原文（如 1.0.38）：导出备份时写进 manifest。
+  String? _appVersion;
+
   @override
   void initState() {
     super.initState();
@@ -64,11 +72,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
     // --build-name=1.0.$BUILD_NUMBER，version 与构建号自动跟上。
     // 读失败不阻塞设置页加载，只是不显示版本号。
     String? versionLabel;
+    String? appVersion;
     try {
       final info = await PackageInfo.fromPlatform();
       versionLabel = '版本号 v${info.version}（构建 ${info.buildNumber}）';
+      appVersion = info.version;
     } catch (_) {
       versionLabel = null;
+      appVersion = null;
     }
     if (!mounted) return;
     setState(() {
@@ -81,6 +92,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _hiddenCount = hidden.length;
       _deletedCount = deleted.length;
       _versionLabel = versionLabel;
+      _appVersion = appVersion;
       _loading = false;
     });
   }
@@ -219,6 +231,149 @@ class _SettingsScreenState extends State<SettingsScreen> {
           .showSnackBar(SnackBar(content: Text(e.message)));
     }
     _load();
+  }
+
+  /// 导出备份：打包数据库 + 照片 + 原 PDF，走系统分享菜单
+  /// （隔空投送到新手机，或存到“文件”里）；分享结束后删临时 zip。
+  Future<void> _exportBackup() async {
+    final appVersion = _appVersion;
+    if (appVersion == null) {
+      _showBackupError('导出备份失败', '读不到应用版本号，请重试。');
+      return;
+    }
+    File? zip;
+    try {
+      zip = await _runWithProgress(
+        label: '正在导出备份…',
+        task: () => BackupService.instance.exportBackup(
+          appVersion: appVersion,
+        ),
+      );
+    } on BackupError catch (e) {
+      if (!mounted) return;
+      _showBackupError('导出备份失败', e.message);
+      return;
+    }
+    if (zip == null || !mounted) return;
+    try {
+      await PhotoShare.shareBackupFile(context, zip.path);
+    } finally {
+      // 分享结束（无论用户是否真的发出）都删临时文件，不留在手机里。
+      try {
+        await zip.delete();
+      } catch (_) {}
+    }
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('备份已分享，临时文件已删除')),
+    );
+  }
+
+  /// 导入备份：挑收到的 zip → 校验 → 本机有数据时弹覆盖确认 →
+  /// 导入并重新排期到期提醒 → 成功后删收到的 zip。
+  Future<void> _importBackup() async {
+    final picked = await FilePicker.pickFile(
+      type: FileType.custom,
+      allowedExtensions: ['zip'],
+    );
+    if (picked == null || picked.path == null) return;
+    final zipFile = File(picked.path!);
+    BackupManifest manifest;
+    try {
+      manifest = await BackupService.instance.inspectBackup(zipFile);
+    } on BackupError catch (e) {
+      if (!mounted) return;
+      _showBackupError('无法导入这个备份', e.message);
+      return;
+    }
+    final existingCount =
+        await BackupService.instance.countExistingDocuments();
+    if (existingCount > 0 && mounted) {
+      final confirm = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('导入会覆盖现有数据'),
+          content: Text(
+            '本机已有 $existingCount 张证件，导入后会被备份里的 '
+            '${manifest.counts.documents} 张证件替换。导入前会自动备份一份本机现有数据。确定导入吗？',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              style: FilledButton.styleFrom(
+                backgroundColor: Theme.of(context).colorScheme.error,
+              ),
+              onPressed: () => Navigator.of(context).pop(true),
+              child: const Text('导入并覆盖'),
+            ),
+          ],
+        ),
+      );
+      if (confirm != true) return;
+    }
+    BackupImportResult result;
+    try {
+      result = await _runWithProgress(
+        label: '正在导入备份…',
+        task: () => BackupService.instance.importBackup(zipFile),
+      );
+    } on BackupError catch (e) {
+      if (!mounted) return;
+      _showBackupError('导入备份失败', e.message);
+      return;
+    }
+    // 导入后按新库里的有效期重新排期到期提醒（开关状态不变）。
+    await _repo.rescheduleAllReminders();
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('已导入 ${result.documents} 张证件')),
+    );
+    _load();
+  }
+
+  /// 带等待框跑一个耗时任务：立即显示转圈（不像选图那样等 600ms，
+  /// 导出/导入本来就要几秒）；结束时关框，失败把错误抛给调用方。
+  Future<T> _runWithProgress<T>({
+    required String label,
+    required Future<T> Function() task,
+  }) async {
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (context) => AlertDialog(
+        content: Row(
+          children: [
+            const CircularProgressIndicator(),
+            const SizedBox(width: 16),
+            Expanded(child: Text(label)),
+          ],
+        ),
+      ),
+    );
+    try {
+      return await task();
+    } finally {
+      if (mounted) Navigator.of(context).pop();
+    }
+  }
+
+  Future<void> _showBackupError(String title, String message) async {
+    await showDialog<void>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(title),
+        content: Text(message),
+        actions: [
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('知道了'),
+          ),
+        ],
+      ),
+    );
   }
 
   Future<void> _deleteAllData() async {
@@ -416,6 +571,24 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     onTap: () => _openCardManagement(
                       const RecentlyDeletedScreen(),
                     ),
+                  ),
+                ]),
+                const SizedBox(height: 24),
+                _sectionTitle(context, '数据迁移'),
+                _card(context, [
+                  ListTile(
+                    leading: const Icon(Icons.ios_share_outlined),
+                    title: const Text('导出备份'),
+                    subtitle: const Text('把全部证件、照片和原 PDF 打包，通过隔空投送发到新手机'),
+                    trailing: const Icon(Icons.chevron_right),
+                    onTap: _exportBackup,
+                  ),
+                  ListTile(
+                    leading: const Icon(Icons.download_outlined),
+                    title: const Text('导入备份'),
+                    subtitle: const Text('从收到的备份文件恢复，会覆盖本机现有数据'),
+                    trailing: const Icon(Icons.chevron_right),
+                    onTap: _importBackup,
                   ),
                 ]),
                 const SizedBox(height: 24),

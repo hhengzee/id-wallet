@@ -54,6 +54,8 @@ dependencies:
   pdfx: ^2.11.0
   file_picker: ^13.4.1
   package_info_plus: ^10.2.2
+  # 备份导出/导入：数据库 + 照片 + 原 PDF 打包成 zip。
+  archive: ^4.0.7
 dev_dependencies:
   flutter_test:
     sdk: flutter

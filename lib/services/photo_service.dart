@@ -209,6 +209,12 @@ class PhotoService {
   Future<bool> photoFileExists(String storedPath) async =>
       await (await resolvePhotoFile(storedPath)).exists();
 
+  /// 证件照片目录（备份导出/导入用；测试可用 photosDirOverride 覆盖）。
+  Future<Directory> get photosDirectory async => _photoDir;
+
+  /// 原 PDF 文件目录（备份导出/导入用；测试可用 sourcePdfDirOverride 覆盖）。
+  Future<Directory> get sourcePdfDirectory async => _sourcePdfDir;
+
   Future<Directory> get _photoDir async {
     if (photosDirOverride != null) return photosDirOverride!;
     final appDir = await getApplicationDocumentsDirectory();

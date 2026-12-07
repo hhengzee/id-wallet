@@ -32,6 +32,24 @@ class PhotoShare {
     );
   }
 
+  /// 调起系统分享菜单分享一个备份 zip 文件（导出备份用）：
+  /// 用户从分享菜单选隔空投送发到新手机，或存到“文件”里。
+  static Future<void> shareBackupFile(
+    BuildContext originContext,
+    String zipPath,
+  ) async {
+    Rect? origin;
+    final box = originContext.findRenderObject();
+    if (box is RenderBox && box.hasSize) {
+      origin = box.localToGlobal(Offset.zero) & box.size;
+    }
+    await Share.shareXFiles(
+      [XFile(zipPath)],
+      subject: '证件夹夹备份',
+      sharePositionOrigin: origin,
+    );
+  }
+
   /// 保存一张原图到系统相册。返回 true 表示已保存；
   /// 用户拒绝权限时返回 false（由调用方提示去系统设置开启）。
   static Future<bool> saveToAlbum(String path) async {

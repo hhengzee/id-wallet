@@ -154,7 +154,12 @@ void main() {
     // 见再点（卡片颜色一节变三行后，只滚到“成员管理”时“已隐藏”
     // 还在可视区下方，点不到；scrollUntilVisible 按 200px 步进
     // 可能只露出上沿、中心仍在折叠线下，改用 ensureVisible）。
+    // ensureVisible 只保证行与可视区相交，会把行顶到上沿、正好
+    // 被顶部悬浮玻璃条盖住点不到（加“数据迁移”一组后复现）；
+    // 再往下拖 150px 把行挪到条下方再点。
     await tester.ensureVisible(find.text('已隐藏'));
+    await tester.pumpAndSettle();
+    await tester.drag(find.byType(Scrollable).first, const Offset(0, 150));
     await tester.pumpAndSettle();
     await tester.tap(find.text('已隐藏'));
     await pumpUntilFound(tester, find.text('取消隐藏'));
