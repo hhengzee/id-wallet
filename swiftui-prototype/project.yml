@@ -17,7 +17,7 @@ targets:
         CFBundleDisplayName: 证件夹夹
         CFBundleName: IdWalletPrototype
         CFBundleShortVersionString: "1.0.0"
-        CFBundleVersion: "104"
+        CFBundleVersion: "105"
         LSRequiresIPhoneOS: true
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
@@ -35,7 +35,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.home.idWallet.prototype
         PRODUCT_NAME: IdWalletPrototype
         MARKETING_VERSION: "1.0.0"
-        CURRENT_PROJECT_VERSION: "104"
+        CURRENT_PROJECT_VERSION: "105"
         TARGETED_DEVICE_FAMILY: "1"
         SWIFT_VERSION: "5.0"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon

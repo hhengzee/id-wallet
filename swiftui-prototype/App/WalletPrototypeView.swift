@@ -1516,6 +1516,10 @@ struct CardTouchLayer: UIViewRepresentable {
         private var touchClaimed = false
         private var panActive = false
         private var longPressActive = false
+        /// 长按开始时手指在窗口中的位置；UILongPressGestureRecognizer 没有
+        /// translation(in:)（那是 UIPanGestureRecognizer 的），排序拖动位移
+        /// 用 location(in: nil) 相对此起始点计算，卡片自身 offset 不污染。
+        private var longPressStartLocation: CGPoint?
 
         func attach(to view: UIView) {
             let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap))
@@ -1605,17 +1609,21 @@ struct CardTouchLayer: UIViewRepresentable {
         }
 
         @objc private func handleLongPress(_ recognizer: UILongPressGestureRecognizer) {
-            let translation = recognizer.translation(in: nil)
-            let size = CGSize(width: translation.x, height: translation.y)
             switch recognizer.state {
             case .began:
                 touchClaimed = true
                 longPressActive = true
+                longPressStartLocation = recognizer.location(in: nil)
                 onLongPressBegan()
             case .changed:
-                onLongPressChanged(size)
+                guard let start = longPressStartLocation else { return }
+                let location = recognizer.location(in: nil)
+                onLongPressChanged(CGSize(
+                    width: location.x - start.x,
+                    height: location.y - start.y))
             case .ended:
                 longPressActive = false
+                longPressStartLocation = nil
                 onLongPressEnded()
                 touchClaimed = false
             case .cancelled, .failed:
@@ -1624,6 +1632,7 @@ struct CardTouchLayer: UIViewRepresentable {
                     longPressActive = false
                     onLongPressEnded()
                 }
+                longPressStartLocation = nil
                 touchClaimed = false
             default:
                 break
