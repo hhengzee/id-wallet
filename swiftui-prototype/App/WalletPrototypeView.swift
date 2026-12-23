@@ -95,7 +95,14 @@ struct WalletPrototypeView: View {
     /// 不缓存会反复解码；换卡/全屏查看返回后清空重读（照片可能被旋转改写）。
     @State private var photoImageCache: [String: UIImage] = [:]
 
-    private let actionWidth: CGFloat = 80
+    /// 左滑只露两个 62pt 玻璃圆按钮：72 = 圆直径 + 两侧各 5pt 呼吸，
+    /// 卡片不滑出大半张。
+    private let actionWidth: CGFloat = 72
+    /// 左滑时下方卡堆下移让位的距离：按钮列底边在卡内 169pt
+    /// （两圆 62+间距 14 居中于 200 高卡面），下一张卡顶边原在
+    /// peek 56 处，下移 124 后顶边到 180，按钮全露且不被盖住，
+    /// 当前卡底边仍被下一张自然压住 20pt，保持堆叠感。
+    private let swipeStackShift: CGFloat = 124
     private let stackTop: CGFloat = 84
     private let bottomReserved: CGFloat = 88
 
@@ -459,7 +466,27 @@ struct WalletPrototypeView: View {
                 - CardMetrics.expandedEdgeHeight * 3
             return bottomStackTop + CGFloat(otherIndex) * CardMetrics.expandedEdgeHeight
         }
-        return stackTopInset + CGFloat(index) * peek + stackScrollOffset
+        var y = stackTopInset + CGFloat(index) * peek + stackScrollOffset
+        // 左滑让位：当前卡保持自然层级不抬升，其下方卡堆整体下移，
+        // 下移量随左滑进度（跟手/吸附同源于 swipeOffsets，动画同步），
+        // 关闭左滑时进度归零、下方卡移回原位。
+        if let reveal = swipeReveal, index > reveal.index {
+            y += reveal.progress * swipeStackShift
+        }
+        return y
+    }
+
+    /// 正在左滑露按钮的卡（下标 + 0...1 进度）；无左滑时为 nil。
+    /// 展开态不左滑（expand 已清 offsets），右滑退出搜索的正偏移不算。
+    private var swipeReveal: (index: Int, progress: CGFloat)? {
+        guard expandedID == nil else { return nil }
+        for (index, doc) in visibleDocs.enumerated() {
+            let offset = swipeOffsets[doc.id] ?? 0
+            if offset < -0.5 {
+                return (index, min(1, -offset / actionWidth))
+            }
+        }
+        return nil
     }
 
     private func cardOpacity(doc: DocumentRecord) -> Double {
@@ -471,8 +498,8 @@ struct WalletPrototypeView: View {
 
     private func cardZIndex(doc: DocumentRecord, index: Int) -> Double {
         if draggingID == doc.id { return 150 }
-        // 左滑中/已展开操作按钮的卡抬到邻卡之上，否则隐藏/删除按钮下半截被下一张卡盖住点不到。
-        if openSwipeID == doc.id || (swipeOffsets[doc.id] ?? 0) < -1 { return 140 }
+        // 左滑不抬层级：保持自然堆叠（下标越大越靠上），按钮靠下方
+        // 卡堆下移让位露出（见 cardY 的 swipeReveal），不盖住邻卡。
         if expandedID == doc.id { return 100 }
         if let expandedID {
             let others = visibleDocs.filter { $0.id != expandedID }
@@ -726,7 +753,7 @@ struct WalletPrototypeView: View {
             let current = swipeOffsets[doc.id] ?? 0
             let predictedOffset = current + (predicted.width - translation.width)
             withAnimation(spring) {
-                if current < -40 || predictedOffset < -70 {
+                if current < -actionWidth / 2 || predictedOffset < -(actionWidth - 10) {
                     openSwipeID = doc.id
                     swipeOffsets[doc.id] = -actionWidth
                 } else {
