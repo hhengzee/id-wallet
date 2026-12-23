@@ -1091,13 +1091,13 @@ private func ocrDetectType(lines: [OCRLine]) -> String? {
     let hasBankName = ocrBankShortNames.contains { compact.contains($0.0) }
     var hasMonthYearExpiry = false
     for (index, line) in lines.enumerated()
-    where line.contains("有效") || line.uppercased().contains("VALID") {
-        let window = line + " " + (index + 1 < lines.count ? lines[index + 1] : "")
+    where line.text.contains("有效") || line.text.uppercased().contains("VALID") {
+        let window = line.text + " " + (index + 1 < lines.count ? lines[index + 1].text : "")
         if !ocrRegexGroups("\\b(0[1-9]|1[0-2])[/\\-](\\d{2})\\b", in: window).isEmpty {
             hasMonthYearExpiry = true
         }
     }
-    let hasMrz = lines.contains { $0.trimmingCharacters(in: .whitespaces).hasPrefix("P<CHN") }
+    let hasMrz = lines.contains { $0.text.trimmingCharacters(in: .whitespaces).hasPrefix("P<CHN") }
 
     var scores: [String: Int] = [:]
     var idScore = 0
