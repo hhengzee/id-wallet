@@ -2031,29 +2031,20 @@ private struct OCRPassResult: Sendable {
 }
 
 enum OCRService {
-    static func recognize(image: UIImage, hintTypeId: String?) async -> OCRResult {
+    /// autoOrient=false 时不做四方向选向、不用 180° 重认转图：
+    /// 手动裁剪/旋转后的方向即最终方向，识别只读字、不再转图
+    /// （否则用户手动转正后会被自动调正再转回去）。
+    static func recognize(image: UIImage, hintTypeId: String?,
+                          autoOrient: Bool = true) async -> OCRResult {
         // EXIF 先烘焙进像素：此后 imageOrientation 恒为 .up，方向判定只看像素里的文字朝向。
         // normalizedImage/ocrBakeOrientation 用 image.size（已含 orientation 的宽高交换）
         // 作 renderer 尺寸、draw(in:) 按 orientation 绘制，本身不会把正图多转 90°；
         // 竖拍横向证件显示侧转的根因是旧选向阈值过高没把文字转正（见下方选向规则）。
         let base = ocrBakeOrientation(image)
-        let trialBase = ocrDownscaled(base, maxLongEdge: 1600)
-
-        let trials = await withTaskGroup(of: OCROrientationTrial.self) { group in
-            for angle in [0, 90, 180, 270] {
-                group.addTask {
-                    let rotated = angle == 0
-                        ? trialBase : ocrRotateClockwise(trialBase, degrees: angle)
-                    let lines = await ocrRecognizeLines(
-                        rotated, usesLanguageCorrection: true,
-                        minimumTextHeight: 0.02)
-                    return ocrOrientationTrial(angle: angle, lines: lines)
-                }
-            }
-            var collected: [OCROrientationTrial] = []
-            for await trial in group { collected.append(trial) }
-            return collected.sorted { $0.angle < $1.angle }
-        }
+        let trials = autoOrient
+            ? await orientationTrials(base: base)
+            : [ocrOrientationTrial(angle: 0, lines: [],
+                                   imageSize: base.size)]
 
         // 选向：最佳方向只需以小边距胜过 0° 即旋转。旧规则要求 0° 有字时最佳分
         // ≥ 0°分×1.15+2，横拍证件在 0° 也能认出不少字（字符分不低），导致不转正。
@@ -2061,9 +2052,12 @@ enum OCRService {
         // 正图的其他方向分远低于 0°，小边距不会误转；边距只防稀疏文本的噪声翻转。
         let zero = trials.first { $0.angle == 0 } ?? trials[0]
         var best = zero
-        let margin = max(4.0, abs(zero.score) * 0.02)
+        let margin = max(2.0, abs(zero.score) * 0.01)
         for trial in trials where trial.angle != 0 {
-            if trial.score > best.score, trial.score > zero.score + margin {
+            let keywordWin = trial.keywordHits > zero.keywordHits
+                && trial.score > zero.score
+            if trial.score > best.score,
+               trial.score > zero.score + margin || keywordWin {
                 best = trial
             }
         }
@@ -2148,7 +2142,7 @@ enum OCRService {
         var upsideDownRetryAdopted = false
         let retryKey: String? = typeId == "id_card" ? "id_number"
             : (typeId == "bank_card" ? "card_number" : nil)
-        if let retryKey = retryKey,
+        if autoOrient, let retryKey = retryKey,
            let keyValue = merged.fields[retryKey],
            Validators.issue(typeId: typeId ?? "", key: retryKey,
                             value: keyValue) != nil {
@@ -2221,9 +2215,13 @@ enum OCRService {
                 "[无纠正 \(String(format: "%.2f", $0.confidence))] \($0.text)"
             }
         }
-        debugLines.append(
-            "方向：旋转 \(best.angle)° 后识别（各方向得分 \(scoreText)）"
-                + (upsideDownRetryAdopted ? "，后经 180° 重认采用" : ""))
+        if autoOrient {
+            debugLines.append(
+                "方向：旋转 \(best.angle)° 后识别（各方向得分 \(scoreText)）"
+                    + (upsideDownRetryAdopted ? "，后经 180° 重认采用" : ""))
+        } else {
+            debugLines.append("方向：手动裁剪方向，未自动转正")
+        }
 
         return OCRResult(
             typeId: typeId,
@@ -2233,13 +2231,57 @@ enum OCRService {
             debugText: debugLines.joined(separator: "\n"),
             correctedImage: corrected)
     }
+
+    /// 四方向试认（长边 1600 缩小图并行），供选向与进裁剪前调正共用。
+    private static func orientationTrials(
+        base: UIImage) async -> [OCROrientationTrial] {
+        let trialBase = ocrDownscaled(base, maxLongEdge: 1600)
+        return await withTaskGroup(of: OCROrientationTrial.self) { group in
+            for angle in [0, 90, 180, 270] {
+                group.addTask {
+                    let rotated = angle == 0
+                        ? trialBase : ocrRotateClockwise(trialBase, degrees: angle)
+                    let lines = await ocrRecognizeLines(
+                        rotated, usesLanguageCorrection: true,
+                        minimumTextHeight: 0.012)
+                    return ocrOrientationTrial(angle: angle, lines: lines,
+                                               imageSize: rotated.size)
+                }
+            }
+            var collected: [OCROrientationTrial] = []
+            for await trial in group { collected.append(trial) }
+            return collected.sorted { $0.angle < $1.angle }
+        }
+    }
+
+    /// 按文字方向把照片调正（拍照/选图后、进裁剪前调用）：
+    /// 横拍/竖拍/倒置都转到文字正向，裁剪页里看到的就是正图；
+    /// 判不出方向时原样返回（EXIF 已烘焙）。
+    static func autoOrientedImage(_ image: UIImage) async -> UIImage {
+        let base = ocrBakeOrientation(image)
+        let trials = await orientationTrials(base: base)
+        let zero = trials.first { $0.angle == 0 } ?? trials[0]
+        var best = zero
+        let margin = max(2.0, abs(zero.score) * 0.01)
+        for trial in trials where trial.angle != 0 {
+            let keywordWin = trial.keywordHits > zero.keywordHits
+                && trial.score > zero.score
+            if trial.score > best.score,
+               trial.score > zero.score + margin || keywordWin {
+                best = trial
+            }
+        }
+        guard best.angle != 0 else { return base }
+        return ocrRotateClockwise(base, degrees: best.angle)
+    }
 }
 
 /// 方向打分：字符×置信度 + 关键词命中 + 号码校验通过 + 行几何（宽高比）。
 /// 几何项是横拍转正的关键：正向行 width≫height，log2(宽高比) 为正；
 /// 侧转行 height≫width，该项为负且按字符数累加，与正向拉开大分差。
 /// 180° 倒置几何与正向相同，靠关键词/校验/置信度区分（倒置认字少、词命中低）。
-private func ocrOrientationTrial(angle: Int, lines: [OCRLine]) -> OCROrientationTrial {
+private func ocrOrientationTrial(angle: Int, lines: [OCRLine],
+                                 imageSize: CGSize) -> OCROrientationTrial {
     let charCounts = lines.map { $0.text.filter { !$0.isWhitespace }.count }
     let charCount = charCounts.reduce(0, +)
     let avgConfidence = lines.isEmpty ? 0
@@ -2266,7 +2308,10 @@ private func ocrOrientationTrial(angle: Int, lines: [OCRLine]) -> OCROrientation
     for (index, line) in lines.enumerated() {
         let chars = charCounts[index]
         guard chars > 0, line.height > 0.0001, line.width > 0.0001 else { continue }
-        let aspect = line.width / line.height
+        // 包围盒为归一化坐标：乘图片尺寸还原物理宽高比，
+        // 否则横图正向行被压低、竖图侧转行被抬高，选向失真。
+        let aspect = (line.width * Double(imageSize.width))
+            / (line.height * Double(imageSize.height))
         geometryScore += Double(chars) * min(3.0, max(-2.5, log2(aspect)))
         if aspect > 1.3 {
             horizontalChars += chars

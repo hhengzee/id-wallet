@@ -194,8 +194,8 @@ enum BackupService {
             if FileManager.default.fileExists(atPath: store.dbURL.path) {
                 do {
                     data = try Data(contentsOf: store.dbURL)
-                } catch {
-                    error = error
+                } catch let caught {
+                    error = caught
                 }
             }
             store.reopen()

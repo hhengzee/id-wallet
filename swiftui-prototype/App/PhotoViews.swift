@@ -386,12 +386,11 @@ struct PhotoViewer: View {
         isRecognizing = true
         let hint = ocrHintTypeId
         Task {
-            let result = await OCRService.recognize(image: image, hintTypeId: hint)
+            // 手动裁剪/旋转方向即最终方向：识别只读字，不自动转正、
+            // 不用 correctedImage 覆写（否则转正后又被转回去）。
+            let result = await OCRService.recognize(
+                image: image, hintTypeId: hint, autoOrient: false)
             await MainActor.run {
-                if let corrected = result.correctedImage {
-                    photoOverwrite(corrected, url: store.photoURL(photo.path))
-                    refreshToken += 1
-                }
                 isRecognizing = false
                 onCropRecognized?(photo, result)
                 onChanged()
@@ -447,6 +446,17 @@ private struct PhotoZoomableImage: View {
     @State private var offset: CGSize = .zero
     @State private var lastOffset: CGSize = .zero
 
+    /// 等比适配：整图完整落在 bounds 内（aspect fit）。
+    private static func fittedSize(imageSize: CGSize,
+                                   in bounds: CGSize) -> CGSize {
+        guard imageSize.width > 0, imageSize.height > 0,
+              bounds.width > 0, bounds.height > 0 else { return bounds }
+        let ratio = min(bounds.width / imageSize.width,
+                        bounds.height / imageSize.height)
+        return CGSize(width: imageSize.width * ratio,
+                      height: imageSize.height * ratio)
+    }
+
     private func resetZoom(animated: Bool = true) {
         if animated {
             withAnimation { scale = 1; offset = .zero }
@@ -470,9 +480,13 @@ private struct PhotoZoomableImage: View {
         GeometryReader { geo in
             Group {
                 if let image {
+                    // 初始整图适配屏幕：按屏幕尺寸等比算出显示尺寸显式定框，
+                    // 不让 resizable 在无界提案下按原图点尺寸显示（超级大）。
+                    let fit = Self.fittedSize(imageSize: image.size,
+                                              in: geo.size)
                     Image(uiImage: image)
                         .resizable()
-                        .scaledToFit()
+                        .frame(width: fit.width, height: fit.height)
                         .scaleEffect(scale)
                         .offset(offset)
                         .gesture(

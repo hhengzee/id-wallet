@@ -26,6 +26,7 @@ private struct PendingPhoto: Identifiable {
     var imageDirty: Bool         // 已入库照片被裁剪/转正过：保存时就地覆写原文件
     var existingPath: String? = nil     // 已入库照片文件名（就地覆写用，不跳序）
     var existingCreatedAt: Date? = nil  // 已入库照片原创建时间（保序用）
+    var orientationLocked: Bool = false // 手动裁剪/旋转过：方向即最终，识别不再自动转
 }
 
 struct DocumentEditView: View {
@@ -1226,6 +1227,7 @@ struct DocumentEditView: View {
                            recognizeAfter: Bool = true) {
         guard let idx = photos.firstIndex(where: { $0.id == photoId }) else { return }
         photos[idx].image = normalizedImage(image)
+        photos[idx].orientationLocked = true
         if photos[idx].existingId != nil {
             photos[idx].imageDirty = true
         }
@@ -1247,10 +1249,21 @@ struct DocumentEditView: View {
     /// 新照片先暂存，再逐张进裁剪：确认用裁后图、取消跳过用原图，
     /// 全部裁完后逐张识别按置信度合并。
     private func startUploadCropQueue(_ images: [UIImage]) {
-        let added = appendPhotos(images, pdfPageLabels: false)
-        uploadCropQueue = added.map { $0.id }
-        uploadCropDoneIds = []
-        advanceUploadCropQueue()
+        // 先按文字方向自动调正再进裁剪：横拍/竖拍/倒置在裁剪页里
+        // 看到的就是正图，不用用户手动旋转；之后手动裁剪方向锁定，
+        // 识别阶段不再自动转（见 recognize 的 orientationLocked）。
+        beginBusy("正在识别照片方向…")
+        Task {
+            var oriented: [UIImage] = []
+            for image in images {
+                oriented.append(await OCRService.autoOrientedImage(image))
+            }
+            endBusy()
+            let added = appendPhotos(oriented, pdfPageLabels: false)
+            uploadCropQueue = added.map { $0.id }
+            uploadCropDoneIds = []
+            advanceUploadCropQueue()
+        }
     }
 
     private func advanceUploadCropQueue() {
@@ -1678,11 +1691,15 @@ struct DocumentEditView: View {
     private func recognize(image: UIImage, photoId: String,
                            manageBusy: Bool = true) async {
         if manageBusy { beginBusy("正在识别证件信息…") }
-        let result = await OCRService.recognize(image: image, hintTypeId: typeId ?? "")
+        // 手动裁剪/旋转过的照片方向锁定：识别只读字，不自动转图。
+        let locked = photos.first(where: { $0.id == photoId })?
+            .orientationLocked ?? false
+        let result = await OCRService.recognize(
+            image: image, hintTypeId: typeId ?? "", autoOrient: !locked)
         if manageBusy { endBusy() }
 
-        // 转正后的图片替换暂存图，保存时存盘
-        if let corrected = result.correctedImage,
+        // 转正后的图片替换暂存图，保存时存盘（锁定方向时不替换）
+        if !locked, let corrected = result.correctedImage,
            let idx = photos.firstIndex(where: { $0.id == photoId }) {
             photos[idx].image = corrected
             if photos[idx].existingId != nil {
@@ -2366,11 +2383,14 @@ private struct StagedZoomableImage: View {
     @State private var lastOffset: CGSize = .zero
 
     var body: some View {
+        GeometryReader { geo in
         Group {
             if let image {
+                // 初始整图适配屏幕：显式等比定框，不按原图点尺寸显示。
+                let fit = Self.fittedSize(imageSize: image.size, in: geo.size)
                 Image(uiImage: image)
                     .resizable()
-                    .scaledToFit()
+                    .frame(width: fit.width, height: fit.height)
                     .scaleEffect(scale)
                     .offset(offset)
                     .gesture(
@@ -2417,7 +2437,19 @@ private struct StagedZoomableImage: View {
                 .foregroundStyle(.white.opacity(0.7))
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .frame(width: geo.size.width, height: geo.size.height)
+        }
+    }
+
+    /// 等比适配：整图完整落在 bounds 内（aspect fit）。
+    private static func fittedSize(imageSize: CGSize,
+                                   in bounds: CGSize) -> CGSize {
+        guard imageSize.width > 0, imageSize.height > 0,
+              bounds.width > 0, bounds.height > 0 else { return bounds }
+        let ratio = min(bounds.width / imageSize.width,
+                        bounds.height / imageSize.height)
+        return CGSize(width: imageSize.width * ratio,
+                      height: imageSize.height * ratio)
     }
 }
 

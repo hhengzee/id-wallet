@@ -95,7 +95,7 @@ struct WalletPrototypeView: View {
     /// 不缓存会反复解码；换卡/全屏查看返回后清空重读（照片可能被旋转改写）。
     @State private var photoImageCache: [String: UIImage] = [:]
 
-    private let actionWidth: CGFloat = 148
+    private let actionWidth: CGFloat = 80
     private let stackTop: CGFloat = 84
     private let bottomReserved: CGFloat = 88
 
@@ -223,6 +223,18 @@ struct WalletPrototypeView: View {
                 // 背景平时不吃触摸；仅「搜索未输入」时接收空白处点按退出搜索，
                 // 卡片在它之上、点卡走 handleTap，互不遮挡。
                 background
+
+                // 空白区域触摸层：纵向拖动带动卡堆轮播/橡皮筋，点按关左滑/退搜索。
+                // 在卡片与顶底栏之下，空白处触摸落到这里，按钮与卡片不受影响。
+                BlankTouchLayer(
+                    onTap: { handleBlankTap() },
+                    onPanChanged: { translation, velocity in
+                        handleBlankPanChanged(translation: translation, velocity: velocity)
+                    },
+                    onPanEnded: { translation, velocity in
+                        handleBlankPanEnded(translation: translation, velocity: velocity)
+                    }
+                )
 
                 if let databaseError = store.databaseError {
                     // 库打开失败：明示错误，不呈「钱包还是空的」误导用户。
@@ -520,7 +532,8 @@ struct WalletPrototypeView: View {
                     onLongPressChanged: { translation in
                         handleLongPressChanged(doc: doc, translation: translation, peek: peek)
                     },
-                    onLongPressEnded: { handleLongPressEnded(doc: doc) }
+                    onLongPressEnded: { handleLongPressEnded(doc: doc) },
+                    onLongPressCancelled: { handleLongPressCancelled(doc: doc) }
                 )
             }
             .zIndex(1)
@@ -533,36 +546,63 @@ struct WalletPrototypeView: View {
         .allowsHitTesting(cardOpacity(doc: doc) > 0)
     }
 
+    /// 左滑操作：卡片右侧上下两个玻璃圆圈（上删除、下隐藏），
+    /// 玻璃效果与顶栏一致（ultraThinMaterial + 白色渐变描边 + 顶部高光）。
     private func swipeActions(doc: DocumentRecord) -> some View {
-        HStack(spacing: 0) {
-            Button {
+        VStack(spacing: 14) {
+            swipeCircleButton(title: "删除", symbol: "trash",
+                              tint: Color(hex: 0xDC2626)) {
+                // 删除先确认框，确认后才软删除（见 confirmDelete）。
+                pendingDeleteDoc = doc
+            }
+            swipeCircleButton(title: "隐藏", symbol: "eye.slash",
+                              tint: .primary) {
                 store.setHidden(id: doc.id, hidden: true)
                 closeSwipe()
                 showToast("已隐藏，可在设置－已隐藏中恢复")
-            } label: {
-                VStack(spacing: 6) {
-                    Image(systemName: "eye.slash")
-                    Text("隐藏").font(.system(size: 13, weight: .medium))
-                }
-                .foregroundStyle(.white)
-                .frame(width: actionWidth / 2, height: CardMetrics.height)
-                .background(Color(hex: 0x6B7280))
-            }
-            Button {
-                // 删除先确认框，确认后才软删除（见 confirmDelete）；隐藏直接执行。
-                pendingDeleteDoc = doc
-            } label: {
-                VStack(spacing: 6) {
-                    Image(systemName: "trash")
-                    Text("删除").font(.system(size: 13, weight: .medium))
-                }
-                .foregroundStyle(.white)
-                .frame(width: actionWidth / 2, height: CardMetrics.height)
-                .background(Color(hex: 0xDC2626))
             }
         }
         .frame(width: actionWidth, height: CardMetrics.height)
-        .clipShape(RoundedRectangle(cornerRadius: CardMetrics.cornerRadius, style: .continuous))
+    }
+
+    private func swipeCircleButton(title: String, symbol: String,
+                                   tint: Color,
+                                   action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 2) {
+                Image(systemName: symbol)
+                    .font(.system(size: 19, weight: .medium))
+                Text(title)
+                    .font(.system(size: 11, weight: .medium))
+            }
+            .foregroundStyle(tint)
+            .frame(width: 62, height: 62)
+            .background(.ultraThinMaterial, in: Circle())
+            .overlay {
+                Circle()
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [Color.white.opacity(0.85),
+                                     Color.white.opacity(0.25)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing),
+                        lineWidth: 1)
+            }
+            .overlay(alignment: .top) {
+                Circle()
+                    .fill(LinearGradient(
+                        colors: [Color.white.opacity(0.35),
+                                 Color.white.opacity(0)],
+                        startPoint: .top, endPoint: .bottom))
+                    .frame(height: 24)
+                    .padding(.horizontal, 12)
+                    .allowsHitTesting(false)
+            }
+            .shadow(color: .black.opacity(0.12), radius: 8, y: 3)
+            .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
     }
 
     /// 只在真拖动（方向已锁定）/真排序时调用；失败的长按与未达阈值的拖动绝不调用。
@@ -603,11 +643,18 @@ struct WalletPrototypeView: View {
         guard expandedID == nil || expandedID == doc.id else { return }
 
         if lockedDragID == nil {
+            // 方向锁定不能在 pan 刚 began（位移 1~2pt）就定：初始抖动
+            // 常带纵向分量，单卡时误锁纵向轮播，左滑全程被吞（build105
+            // 真机左滑没效果）。等位移过 12pt 且一轴明显占优（>1.15 倍）
+            // 或任一轴过 28pt 再锁定，锁定前不移动卡片。
+            let ax = abs(translation.width)
+            let ay = abs(translation.height)
+            guard max(ax, ay) >= 12 else { return }
             if expandedID == doc.id {
                 lockedAxis = .horizontal
             } else {
-                lockedAxis = abs(translation.width) > abs(translation.height)
-                    ? .horizontal : .vertical
+                guard max(ax, ay) >= 28 || max(ax, ay) > min(ax, ay) * 1.15 else { return }
+                lockedAxis = ax > ay ? .horizontal : .vertical
             }
             lockedDragID = doc.id
             if lockedAxis == .vertical {
@@ -679,7 +726,7 @@ struct WalletPrototypeView: View {
             let current = swipeOffsets[doc.id] ?? 0
             let predictedOffset = current + (predicted.width - translation.width)
             withAnimation(spring) {
-                if current < -70 || predictedOffset < -115 {
+                if current < -40 || predictedOffset < -70 {
                     openSwipeID = doc.id
                     swipeOffsets[doc.id] = -actionWidth
                 } else {
@@ -726,6 +773,54 @@ struct WalletPrototypeView: View {
         store.reorder(ids: store.documents.map(\.id))
         suppressTap(for: doc, seconds: 0.3)
         haptic(.light)
+    }
+
+    /// 长按已被横向 pan 抢占取消（慢速左滑先触发长按、后横移）：
+    /// 清排序态，让左滑接管，不写顺序、不抑制点按过久。
+    private func handleLongPressCancelled(doc: DocumentRecord) {
+        guard draggingID == doc.id else { return }
+        draggingID = nil
+        reorderTranslation = 0
+    }
+
+    // MARK: - 空白区域手势
+
+    private func handleBlankTap() {
+        if openSwipeID != nil {
+            closeSwipe()
+            return
+        }
+        if searchExitArmed { exitSearch() }
+    }
+
+    private func handleBlankPanChanged(translation: CGSize, velocity: CGSize) {
+        guard draggingID == nil else { return }
+        if expandedID != nil {
+            // 展开态空白上滑收起，下滑/横滑不处理（面板内滚动优先）。
+            if translation.height < -70 { collapse() }
+            return
+        }
+        if lockedDragID == nil {
+            guard abs(translation.height) >= 12,
+                  abs(translation.height) > abs(translation.width) else { return }
+            lockedDragID = "__blank__"
+            lockedAxis = .vertical
+            carouselDragStartPosition = -stackScrollOffset / CardMetrics.peekHeight
+            if openSwipeID != nil { closeSwipe(animated: false) }
+        }
+        guard lockedDragID == "__blank__" else { return }
+        applyCarouselDrag(translationY: translation.height)
+    }
+
+    private func handleBlankPanEnded(translation: CGSize, velocity: CGSize) {
+        guard lockedDragID == "__blank__" else { return }
+        lockedDragID = nil
+        lockedAxis = nil
+        let start = carouselDragStartPosition
+        carouselDragStartPosition = nil
+        snapCarousel(translationY: translation.height,
+                     velocityY: velocity.height,
+                     dragStartPosition: start)
     }
 
     /// 轮播跟手（对齐 Flutter _onVerticalDragUpdate）：上滑 dy 为负 →
@@ -936,7 +1031,7 @@ struct WalletPrototypeView: View {
             if searchExitArmed { exitSearch() }
         }
         // 平时不吃触摸（卡片手势直达）；只有搜索未输入时接空白点按。
-        .allowsHitTesting(searchExitArmed)
+        .allowsHitTesting(false)
     }
 
     /// 顶栏：左成员胶囊（人物图标 + 成员名，未筛选「证件夹夹」）；
@@ -1250,10 +1345,45 @@ struct WalletPrototypeView: View {
                 VStack(alignment: .leading, spacing: 0) {
                     if !photos.isEmpty {
                         photoStrip(doc: doc, photos: photos, panelWidth: size.width - 32)
-                        Divider()
+                    } else {
+                        Button {
+                            editingDoc = doc
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "photo.badge.plus")
+                                Text("暂无照片，点这里添加并识别")
+                                    .font(.system(size: 14))
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .foregroundStyle(.secondary)
+                            .padding(.vertical, 14)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
                     }
+                    Divider()
                     ForEach(rows) { row in
                         panelRowView(row)
+                        Divider()
+                    }
+                    if let ocrText = doc.ocrText,
+                       !ocrText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        DisclosureGroup {
+                            Text(ocrText)
+                                .font(.system(size: 13))
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.vertical, 8)
+                        } label: {
+                            Text("识别原文")
+                                .font(.system(size: 14))
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.vertical, 10)
                         Divider()
                     }
                 }
@@ -1275,6 +1405,14 @@ struct WalletPrototypeView: View {
                 .background(Color(hex: 0xEEF1F6))
                 .foregroundStyle(.primary)
                 .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+
+                Button("修改") { editingDoc = doc }
+                    .font(.system(size: 15, weight: .semibold))
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 50)
+                    .background(Color(hex: 0xEEF1F6))
+                    .foregroundStyle(.primary)
+                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
 
                 Button("查看详情") { detailDocID = doc.id }
                     .font(.system(size: 15, weight: .semibold))
@@ -1304,7 +1442,10 @@ struct WalletPrototypeView: View {
     private func photoStrip(doc: DocumentRecord, photos: [DocPhoto], panelWidth: CGFloat) -> some View {
         let contentWidth = panelWidth - 36
         let cellWidth = (contentWidth - 10) / 2
+        // 照片等比再缩小一点：显示尺寸 0.88 倍，格子占位不变、居中留白。
+        let photoWidth = cellWidth * 0.88
         let cellHeight = min(132, cellWidth * 0.78)
+        let photoHeight = cellHeight * 0.88
         let pageCount = (photos.count + 1) / 2
         // 照片被删到当前页不存在时夹回最后一页，避免 TabView 空白。
         let pageBinding = Binding(
@@ -1328,7 +1469,8 @@ struct WalletPrototypeView: View {
                         ForEach(Array(pagePhotos.enumerated()), id: \.element.id) { offset, photo in
                             photoCell(doc: doc, photo: photo,
                                       index: page * 2 + offset,
-                                      width: cellWidth, height: cellHeight)
+                                      width: photoWidth, height: photoHeight)
+                                .frame(width: cellWidth, height: cellHeight)
                         }
                         if pagePhotos.count == 1 {
                             Spacer(minLength: 0)
@@ -1528,10 +1670,23 @@ struct WalletPrototypeView: View {
         let primaryKey = Schemas.isBuiltin(doc.typeId)
             ? Schemas.primaryNameKey(for: doc.typeId) : nil
         if let primaryKey,
-           let name = doc.fields[primaryKey], !name.isEmpty,
            let def = schema.first(where: { $0.key == primaryKey }) {
-            rows.append(PanelRow(id: primaryKey, label: def.label, value: name, copyValue: name,
+            let name = doc.fields[primaryKey] ?? ""
+            rows.append(PanelRow(id: primaryKey, label: def.label,
+                                 value: name.isEmpty ? "未填写" : name,
+                                 copyValue: name,
                                  issue: panelIssue(doc: doc, key: primaryKey, value: name)))
+        }
+        // 所属成员与到期状态恒显示，展开即看全，不必进详情。
+        let memberName = store.members.first { $0.id == effectiveMemberID(doc) }?.name ?? "我"
+        rows.append(PanelRow(id: "core_member", label: "所属成员",
+                             value: memberName, copyValue: memberName))
+        if let days = doc.daysUntilExpiry {
+            let expiryText = days < 0 ? "已过期 \(-days) 天"
+                : (days == 0 ? "今天到期" : "还有 \(days) 天到期")
+            rows.append(PanelRow(id: "core_expiry_status", label: "到期状态",
+                                 value: expiryText, copyValue: expiryText,
+                                 issue: days <= 30 ? expiryText : nil))
         }
         let numberKey = Schemas.numberKey(for: doc.typeId) ?? "number"
         let hasNumber = !doc.number
@@ -1567,15 +1722,16 @@ struct WalletPrototypeView: View {
         for def in schema {
             if covered.contains(def.key) { continue }
             if def.key == primaryKey { continue }
-            guard let value = doc.fields[def.key], !value.isEmpty else { continue }
+            let value = doc.fields[def.key] ?? ""
             if def.key == "number", value == doc.number { continue }
             let isSecurityCode = def.key == "security_code"
-            let shown = isSecurityCode && !showSecurityCode
-                ? String(repeating: "•", count: value.count)
-                : displayFieldValue(kind: def.kind, value: value)
+            let shown = value.isEmpty ? "未填写"
+                : (isSecurityCode && !showSecurityCode
+                    ? String(repeating: "•", count: value.count)
+                    : displayFieldValue(kind: def.kind, value: value))
             rows.append(PanelRow(id: def.key, label: def.label, value: shown,
-                                 copyValue: isSecurityCode ? value : shown,
-                                 eye: isSecurityCode ? .securityCode : .none,
+                                 copyValue: value.isEmpty ? "" : (isSecurityCode ? value : shown),
+                                 eye: isSecurityCode && !value.isEmpty ? .securityCode : .none,
                                  issue: panelIssue(doc: doc, key: def.key, value: value)))
         }
         let knownKeys = Set(schema.map(\.key))
@@ -1585,8 +1741,16 @@ struct WalletPrototypeView: View {
                                  copyValue: value,
                                  issue: panelIssue(doc: doc, key: key, value: value)))
         }
-        if !doc.notes.isEmpty {
-            rows.append(PanelRow(id: "notes", label: "备注", value: doc.notes, copyValue: doc.notes))
+        rows.append(PanelRow(id: "notes", label: "备注",
+                             value: doc.notes.isEmpty ? "未填写" : doc.notes,
+                             copyValue: doc.notes))
+        let photoCount = store.photos(for: doc.id).count
+        rows.append(PanelRow(id: "core_photos", label: "证件照片",
+                             value: photoCount > 0 ? "\(photoCount) 张" : "暂无",
+                             copyValue: ""))
+        if let pdfPath = doc.sourcePdfPath, !pdfPath.isEmpty {
+            rows.append(PanelRow(id: "core_pdf", label: "原 PDF",
+                                 value: "已保存，点查看详情打开", copyValue: ""))
         }
         return rows
     }
@@ -1631,7 +1795,7 @@ struct WalletPrototypeView: View {
     /// （恢复入口在设置-最近删除，确认框里已说明）。
     private func deletedToast(_ doc: DocumentRecord) -> some View {
         _ = doc
-        Button {
+        return Button {
             withAnimation(spring) { removedDoc = nil }
         } label: {
             HStack(spacing: 10) {
@@ -1691,6 +1855,7 @@ struct CardTouchLayer: UIViewRepresentable {
     var onLongPressBegan: () -> Void
     var onLongPressChanged: (CGSize) -> Void
     var onLongPressEnded: () -> Void
+    var onLongPressCancelled: () -> Void = {}
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -1715,6 +1880,7 @@ struct CardTouchLayer: UIViewRepresentable {
         private var onLongPressBegan: () -> Void = {}
         private var onLongPressChanged: (CGSize) -> Void = { _ in }
         private var onLongPressEnded: () -> Void = {}
+        private var onLongPressCancelled: () -> Void = {}
 
         private weak var tapRecognizer: UITapGestureRecognizer?
         private weak var panRecognizer: UIPanGestureRecognizer?
@@ -1746,7 +1912,7 @@ struct CardTouchLayer: UIViewRepresentable {
                 target: self, action: #selector(handleLongPress(_:)))
             longPress.delegate = self
             longPress.minimumPressDuration = 0.35
-            longPress.allowableMovement = 12
+            longPress.allowableMovement = 8
             view.addGestureRecognizer(longPress)
             longPressRecognizer = longPress
         }
@@ -1758,6 +1924,7 @@ struct CardTouchLayer: UIViewRepresentable {
             onLongPressBegan = layer.onLongPressBegan
             onLongPressChanged = layer.onLongPressChanged
             onLongPressEnded = layer.onLongPressEnded
+            onLongPressCancelled = layer.onLongPressCancelled
             panRecognizer?.isEnabled = layer.panEnabled
             longPressRecognizer?.isEnabled = layer.longPressEnabled
         }
@@ -1766,8 +1933,23 @@ struct CardTouchLayer: UIViewRepresentable {
 
         func gestureRecognizerShouldBegin(_ recognizer: UIGestureRecognizer) -> Bool {
             if recognizer === panRecognizer {
-                // 长按已接管（排序中）时 pan 不开始，拖动只走排序。
-                return !longPressActive
+                if longPressActive {
+                    // 慢速左滑：手指先静止触发长按、再横移。横向明显占优时
+                    // 取消长按排序、让 pan 接管左滑，否则单卡左滑全程被吞。
+                    let t = panRecognizer?.translation(in: nil) ?? .zero
+                    if abs(t.x) > 8, abs(t.x) > abs(t.y) {
+                        longPressActive = false
+                        longPressStartLocation = nil
+                        if let lp = longPressRecognizer {
+                            lp.isEnabled = false
+                            lp.isEnabled = true
+                        }
+                        onLongPressCancelled()
+                        return true
+                    }
+                    return false
+                }
+                return true
             }
             if recognizer === longPressRecognizer {
                 // pan 已接管（左滑/滚动中）时长按不开始。
@@ -1842,6 +2024,94 @@ struct CardTouchLayer: UIViewRepresentable {
                 }
                 longPressStartLocation = nil
                 touchClaimed = false
+            default:
+                break
+            }
+        }
+    }
+}
+
+
+/// 首页空白区域触摸层：只认纵向 pan（带动卡堆轮播）与点按。
+/// 铺满全屏但位于卡片/面板/顶底栏之下，空白处触摸才落到这里；
+/// 横向拖动不开始（shouldBegin 方向判定），不抢卡片左滑与按钮。
+struct BlankTouchLayer: UIViewRepresentable {
+    var onTap: () -> Void
+    var onPanChanged: (CGSize, CGSize) -> Void
+    var onPanEnded: (CGSize, CGSize) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.backgroundColor = .clear
+        view.isUserInteractionEnabled = true
+        context.coordinator.attach(to: view)
+        context.coordinator.update(from: self)
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        context.coordinator.update(from: self)
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        private var onTap: () -> Void = {}
+        private var onPanChanged: (CGSize, CGSize) -> Void = { _, _ in }
+        private var onPanEnded: (CGSize, CGSize) -> Void = { _, _ in }
+        private weak var panRecognizer: UIPanGestureRecognizer?
+        private var panActive = false
+
+        func attach(to view: UIView) {
+            let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap))
+            tap.delegate = self
+            tap.cancelsTouchesInView = false
+            view.addGestureRecognizer(tap)
+            let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
+            pan.delegate = self
+            pan.maximumNumberOfTouches = 1
+            view.addGestureRecognizer(pan)
+            panRecognizer = pan
+        }
+
+        func update(from layer: BlankTouchLayer) {
+            onTap = layer.onTap
+            onPanChanged = layer.onPanChanged
+            onPanEnded = layer.onPanEnded
+        }
+
+        func gestureRecognizerShouldBegin(_ recognizer: UIGestureRecognizer) -> Bool {
+            if recognizer === panRecognizer {
+                let v = panRecognizer?.velocity(in: nil) ?? .zero
+                let t = panRecognizer?.translation(in: nil) ?? .zero
+                // 纵向占优才开始；横向空白拖动不处理。
+                return abs(v.y) >= abs(v.x) || abs(t.y) > abs(t.x)
+            }
+            return !panActive
+        }
+
+        @objc private func handleTap() {
+            guard !panActive else { return }
+            onTap()
+        }
+
+        @objc private func handlePan(_ recognizer: UIPanGestureRecognizer) {
+            let t = recognizer.translation(in: nil)
+            let v = recognizer.velocity(in: nil)
+            let size = CGSize(width: t.x, height: t.y)
+            let vel = CGSize(width: v.x, height: v.y)
+            switch recognizer.state {
+            case .began:
+                panActive = true
+                onPanChanged(size, vel)
+            case .changed:
+                onPanChanged(size, vel)
+            case .ended:
+                panActive = false
+                onPanEnded(size, vel)
+            case .cancelled, .failed:
+                panActive = false
+                onPanEnded(size, .zero)
             default:
                 break
             }
