@@ -80,6 +80,9 @@ struct DocumentEditView: View {
     @State private var showPhotoPicker = false
     @State private var pickerItems: [PhotosPickerItem] = []
     @State private var showPDFImporter = false
+    /// 添加弹层收起后再呈现的下一层（拍照/相册/PDF），由 sheet onDismiss 触发，
+    /// 不靠固定延时猜动画时长（build107 PDF 点了没反应即呈现被吞）。
+    @State private var pendingAddAction: (() -> Void)?
     @State private var showNewTypeAlert = false
     @State private var newTypeName = ""
     @State private var previewTargetId: String?
@@ -363,7 +366,11 @@ struct DocumentEditView: View {
                     }
                 }
             }
-            .sheet(isPresented: $showAddPhotoSheet) { addPhotoSheet }
+            .sheet(isPresented: $showAddPhotoSheet, onDismiss: {
+                let action = pendingAddAction
+                pendingAddAction = nil
+                action?()
+            }) { addPhotoSheet }
             .photosPicker(isPresented: $showPhotoPicker,
                           selection: $pickerItems, matching: .images)
             // 点缩略图进全屏查看器：分享/保存/裁剪/改标注/删除只动暂存
@@ -410,7 +417,7 @@ struct DocumentEditView: View {
             .sheet(isPresented: $showRawText) { rawTextSheet }
             .fileImporter(
                 isPresented: $showPDFImporter,
-                allowedContentTypes: [.pdf],
+                allowedContentTypes: [.pdf, .data],
                 allowsMultipleSelection: false
             ) { result in
                 handlePDFImport(result)
@@ -527,7 +534,7 @@ struct DocumentEditView: View {
                     .foregroundStyle(.secondary)
             } else {
                 LazyVGrid(
-                    columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())],
+                    columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)],
                     spacing: 10
                 ) {
                     ForEach(photos) { photo in
@@ -617,8 +624,8 @@ struct DocumentEditView: View {
     }
 
     private func presentAfterAddSheetDismiss(_ action: @escaping () -> Void) {
+        pendingAddAction = action
         showAddPhotoSheet = false
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { action() }
     }
 
     /// 拍照入口前置检查：无相机 / 权限被拒给专门引导，不静默降级相册。
@@ -660,22 +667,25 @@ struct DocumentEditView: View {
     /// 左下重新识别（对该张再跑 OCR 合并，手动改过的字段不被覆盖）；
     /// 底部黑条为标注。
     private func photoCell(_ photo: PendingPhoto) -> some View {
-        Group {
-            if let image = photo.image {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFill()
-            } else {
-                ZStack {
-                    Color.secondary.opacity(0.15)
-                    Image(systemName: "photo")
-                        .foregroundStyle(.secondary)
+        // 格子先定宽高再叠图：scaledToFill 的图按原比例溢出，
+        // 不定框会横向撑出格子压住邻图（build107 两张重叠）。
+        Color.clear
+            .frame(maxWidth: .infinity)
+            .frame(height: 96)
+            .overlay {
+                if let image = photo.image {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFill()
+                } else {
+                    ZStack {
+                        Color.secondary.opacity(0.15)
+                        Image(systemName: "photo")
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
-        }
-        .frame(height: 96)
-        .frame(maxWidth: .infinity)
-        .clipped()
+            .clipped()
         .contentShape(Rectangle())
         .onTapGesture {
             if !isBusy && !isCropQueueActive {

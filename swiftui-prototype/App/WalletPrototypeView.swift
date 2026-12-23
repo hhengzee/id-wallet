@@ -47,6 +47,8 @@ struct WalletPrototypeView: View {
     @State private var openSwipeID: String?
     @State private var swipeOffsets: [String: CGFloat] = [:]
     @State private var expandedDragOffset: CGSize = .zero
+    /// 展开态本次拖动是否已锁定为左滑露操作（与上滑/右滑收起互斥）。
+    @State private var expandedSwipeActive = false
     @State private var draggingID: String?
     @State private var dragStartIndex: Int = 0
     @State private var reorderTranslation: CGFloat = 0
@@ -106,8 +108,10 @@ struct WalletPrototypeView: View {
     private let stackTop: CGFloat = 84
     private let bottomReserved: CGFloat = 88
 
+    /// 全局弹簧：感知型 spring（iOS 17+），展开/收起/左滑吸附共用，
+    /// 轻微回弹不生硬；跟手拖动不走动画、只在松手吸附时用。
     private var spring: Animation {
-        .spring(response: 0.42, dampingFraction: 0.86)
+        .spring(duration: 0.48, bounce: 0.12)
     }
 
     /// 首页基数：未隐藏、未删除（到期横幅全库张数以此为口径）。
@@ -512,7 +516,10 @@ struct WalletPrototypeView: View {
     }
 
     private func cardOffset(doc: DocumentRecord, index: Int, peek: CGFloat) -> CGSize {
-        if expandedID == doc.id { return expandedDragOffset }
+        if expandedID == doc.id {
+            return CGSize(width: expandedDragOffset.width + (swipeOffsets[doc.id] ?? 0),
+                          height: expandedDragOffset.height)
+        }
         if draggingID == doc.id {
             let slotShift = CGFloat(index - dragStartIndex) * peek
             return CGSize(width: 0, height: reorderTranslation - slotShift)
@@ -532,8 +539,7 @@ struct WalletPrototypeView: View {
             // 操作按钮恒在卡片后方（zIndex 0），卡片左移才露出；未左移时被不透明卡面完全盖住。
             swipeActions(doc: doc)
                 .zIndex(0)
-                .opacity(expandedID == nil ? 1 : 0)
-                .allowsHitTesting(openSwipeID == doc.id && expandedID == nil)
+                .allowsHitTesting(openSwipeID == doc.id)
 
             // 卡面 + UIKit 触摸层为一体（zIndex 1），offset 一起移动：
             // 左滑打开后触摸层随卡左移，露出的操作按钮区域不被触摸层覆盖、可点。
@@ -569,6 +575,7 @@ struct WalletPrototypeView: View {
         .frame(width: size.width - CardMetrics.horizontalInset * 2, height: CardMetrics.height)
         .position(x: size.width / 2, y: y + CardMetrics.height / 2)
         .opacity(cardOpacity(doc: doc))
+        .animation(spring, value: expandedID)
         .zIndex(cardZIndex(doc: doc, index: index))
         .allowsHitTesting(cardOpacity(doc: doc) > 0)
     }
@@ -697,9 +704,22 @@ struct WalletPrototypeView: View {
         suppressTap(for: doc, seconds: 0.4)
 
         if expandedID == doc.id {
-            let x = min(130, max(0, translation.width) * 0.72)
-            let y = max(-95, min(0, translation.height) * 0.55)
-            expandedDragOffset = CGSize(width: x, height: y)
+            // 展开态左滑露删除/隐藏，与上滑/右滑收起互斥：
+            // 横向左移占优即锁定左滑模式，本次拖动不再收起。
+            if !expandedSwipeActive, openSwipeID != doc.id,
+               translation.width < -12,
+               abs(translation.width) > abs(translation.height) {
+                expandedSwipeActive = true
+                expandedDragOffset = .zero
+            }
+            if expandedSwipeActive || openSwipeID == doc.id {
+                let base: CGFloat = openSwipeID == doc.id ? -actionWidth : 0
+                swipeOffsets[doc.id] = min(0, max(-actionWidth, base + translation.width))
+            } else {
+                let x = min(130, max(0, translation.width) * 0.72)
+                let y = max(-95, min(0, translation.height) * 0.55)
+                expandedDragOffset = CGSize(width: x, height: y)
+            }
         } else if axis == .horizontal {
             if openSwipeID != nil, openSwipeID != doc.id {
                 closeSwipe(animated: false)
@@ -731,7 +751,21 @@ struct WalletPrototypeView: View {
             height: translation.height + velocity.height * 0.22
         )
 
-        if expandedID == doc.id {
+        if expandedID == doc.id, expandedSwipeActive || openSwipeID == doc.id {
+            // 展开态左滑松手吸附开/关，不收起面板。
+            expandedSwipeActive = false
+            let current = swipeOffsets[doc.id] ?? 0
+            let predictedOffset = current + (predicted.width - translation.width)
+            withAnimation(spring) {
+                if current < -actionWidth / 2 || predictedOffset < -(actionWidth - 10) {
+                    openSwipeID = doc.id
+                    swipeOffsets[doc.id] = -actionWidth
+                } else {
+                    if openSwipeID == doc.id { openSwipeID = nil }
+                    swipeOffsets[doc.id] = 0
+                }
+            }
+        } else if expandedID == doc.id {
             let shouldCollapse =
                 translation.height < -55
                 || predicted.height < -95
@@ -945,6 +979,7 @@ struct WalletPrototypeView: View {
             openSwipeID = nil
             swipeOffsets = [:]
             expandedDragOffset = .zero
+            expandedSwipeActive = false
             draggingID = nil
             reorderTranslation = 0
             lockedDragID = nil
@@ -1341,8 +1376,11 @@ struct WalletPrototypeView: View {
 
     private func infoPanel(doc: DocumentRecord, size: CGSize) -> some View {
         let panelTop = stackTop + CardMetrics.height + 12
+        // 只为实际露边的卡预留高度（最多 3 张）：卡少时面板拉高
+        // 用满下方空白，不再留大片空区（build107 预览区太小）。
+        let edgeCount = min(3, max(0, visibleDocs.count - 1))
         let bottomStackTop = size.height - bottomReserved
-            - CardMetrics.expandedEdgeHeight * 3
+            - CardMetrics.expandedEdgeHeight * CGFloat(edgeCount)
         let panelHeight = max(160, bottomStackTop - 12 - panelTop)
         let parallax = CGSize(
             width: expandedDragOffset.width * 0.35,
@@ -1396,23 +1434,6 @@ struct WalletPrototypeView: View {
                         panelRowView(row)
                         Divider()
                     }
-                    if let ocrText = doc.ocrText,
-                       !ocrText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        DisclosureGroup {
-                            Text(ocrText)
-                                .font(.system(size: 13))
-                                .foregroundStyle(.secondary)
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.vertical, 8)
-                        } label: {
-                            Text("识别原文")
-                                .font(.system(size: 14))
-                                .foregroundStyle(.secondary)
-                        }
-                        .padding(.vertical, 10)
-                        Divider()
-                    }
                 }
                 .padding(.horizontal, 18)
                 .padding(.top, 8)
@@ -1461,7 +1482,7 @@ struct WalletPrototypeView: View {
         .position(x: size.width / 2, y: panelTop + panelHeight / 2)
         .offset(parallax)
         .opacity(1 - min(0.35, abs(expandedDragOffset.width) / 320))
-        .transition(.opacity.combined(with: .move(edge: .bottom)))
+        .transition(.opacity.combined(with: .move(edge: .bottom)).combined(with: .scale(scale: 0.97, anchor: .top)))
     }
 
     /// 照片横滑条带：每页两张并排、等比缩放不裁切；只有 1 张时居中；
@@ -1704,10 +1725,7 @@ struct WalletPrototypeView: View {
                                  copyValue: name,
                                  issue: panelIssue(doc: doc, key: primaryKey, value: name)))
         }
-        // 所属成员与到期状态恒显示，展开即看全，不必进详情。
-        let memberName = store.members.first { $0.id == effectiveMemberID(doc) }?.name ?? "我"
-        rows.append(PanelRow(id: "core_member", label: "所属成员",
-                             value: memberName, copyValue: memberName))
+        // 所属成员不在展开面板展示（用户 2026-12-23），详情页可见。
         if let days = doc.daysUntilExpiry {
             let expiryText = days < 0 ? "已过期 \(-days) 天"
                 : (days == 0 ? "今天到期" : "还有 \(days) 天到期")
@@ -1750,6 +1768,7 @@ struct WalletPrototypeView: View {
             if covered.contains(def.key) { continue }
             if def.key == primaryKey { continue }
             let value = doc.fields[def.key] ?? ""
+            if value.isEmpty { continue }
             if def.key == "number", value == doc.number { continue }
             let isSecurityCode = def.key == "security_code"
             let shown = value.isEmpty ? "未填写"
@@ -1768,9 +1787,10 @@ struct WalletPrototypeView: View {
                                  copyValue: value,
                                  issue: panelIssue(doc: doc, key: key, value: value)))
         }
-        rows.append(PanelRow(id: "notes", label: "备注",
-                             value: doc.notes.isEmpty ? "未填写" : doc.notes,
-                             copyValue: doc.notes))
+        if !doc.notes.isEmpty {
+            rows.append(PanelRow(id: "notes", label: "备注",
+                                 value: doc.notes, copyValue: doc.notes))
+        }
         let photoCount = store.photos(for: doc.id).count
         rows.append(PanelRow(id: "core_photos", label: "证件照片",
                              value: photoCount > 0 ? "\(photoCount) 张" : "暂无",
