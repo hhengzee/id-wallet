@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
 	<key>CFBundleDisplayName</key>
-	<string>证件夹夹原型</string>
+	<string>证件夹夹</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -15,9 +15,17 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.1.0</string>
+	<string>1.0.0</string>
 	<key>CFBundleVersion</key>
-	<string>1</string>
+	<string>100</string>
+	<key>NSCameraUsageDescription</key>
+	<string>拍摄证件照片用于本地识别与保存，不会上传。</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>选择证件照片用于本地识别与保存，不会上传。</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>将证件照片保存到相册。</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>使用面容 ID 解锁证件夹夹。</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>UIApplicationSceneManifest</key>

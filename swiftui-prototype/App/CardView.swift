@@ -11,29 +11,35 @@ enum CardMetrics {
     static let horizontalInset: CGFloat = 16
 }
 
-struct DemoCardView: View {
-    let card: DemoCard
+/// 证件卡面：实验室配色（浅灰上部 + 细色带 + 下部大色块），无阴影。
+struct DocumentCardView: View {
+    let document: DocumentRecord
+    let typeName: String
+    var memberName: String? = nil
     var isDragging: Bool = false
+
+    private var palette: CardPalette {
+        Palettes.palette(for: document.typeId)
+    }
 
     var body: some View {
         ZStack {
             RoundedRectangle(cornerRadius: CardMetrics.cornerRadius, style: .continuous)
-                .fill(card.palette.top)
+                .fill(palette.top)
 
             VStack(spacing: 0) {
                 Spacer(minLength: 0)
                 Rectangle()
-                    .fill(card.palette.stripe)
+                    .fill(palette.stripe)
                     .frame(height: CardMetrics.stripeHeight)
                 LinearGradient(
-                    colors: [card.palette.accent, card.palette.bottom],
+                    colors: [palette.bottom, palette.bottom.opacity(0.82)],
                     startPoint: .top,
                     endPoint: .bottom
                 )
                 .frame(height: CardMetrics.bottomBlockHeight)
             }
 
-            // 左上柔光 + 斜向微光，贴近 Flutter 版轻质感；无阴影。
             RadialGradient(
                 colors: [Color.white.opacity(0.10), Color.white.opacity(0)],
                 center: UnitPoint(x: 0.15, y: 0.05),
@@ -46,42 +52,42 @@ struct DemoCardView: View {
                 endPoint: .bottomTrailing
             )
 
-            Image(systemName: card.symbolName)
+            Image(systemName: Schemas.symbolName(for: document.typeId))
                 .font(.system(size: 112, weight: .regular))
-                .foregroundStyle(card.palette.bottomForeground.opacity(0.07))
+                .foregroundStyle(palette.bottomForeground.opacity(0.07))
                 .offset(x: 118, y: 62)
 
             VStack(alignment: .leading, spacing: 0) {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text(card.title)
+                    Text(document.label.isEmpty ? typeName : document.label)
                         .font(.system(size: 20, weight: .semibold))
-                        .foregroundStyle(card.palette.foreground)
+                        .foregroundStyle(palette.foreground)
                         .lineLimit(1)
-                    Text(card.subtitle)
+                    Text(cardSubtitle(for: document, memberName: memberName))
                         .font(.system(size: 13))
-                        .foregroundStyle(card.palette.foreground.opacity(0.72))
+                        .foregroundStyle(palette.foreground.opacity(0.72))
                         .lineLimit(1)
                     Spacer(minLength: 8)
                     HStack(spacing: 4) {
-                        Image(systemName: card.symbolName)
+                        Image(systemName: Schemas.symbolName(for: document.typeId))
                             .font(.system(size: 12, weight: .medium))
-                        Text(card.typeName)
+                        Text(typeName)
                             .font(.system(size: 12, weight: .medium))
                     }
-                    .foregroundStyle(card.palette.foreground.opacity(0.78))
+                    .foregroundStyle(palette.foreground.opacity(0.78))
                 }
 
                 Spacer(minLength: 0)
 
                 HStack(alignment: .lastTextBaseline) {
-                    Text(card.numberText)
+                    Text(document.number.isEmpty ? "—" : maskNumber(document.number))
                         .font(.system(size: 15, weight: .medium, design: .monospaced))
-                        .foregroundStyle(card.palette.bottomForeground.opacity(0.92))
+                        .foregroundStyle(palette.bottomForeground.opacity(0.92))
                         .lineLimit(1)
                     Spacer(minLength: 12)
-                    Text(card.expiryText)
+                    Text(expiryText(for: document))
                         .font(.system(size: 12))
-                        .foregroundStyle(card.palette.bottomForeground.opacity(0.85))
+                        .foregroundStyle(palette.bottomForeground.opacity(0.85))
                 }
             }
             .padding(.horizontal, 20)
@@ -93,12 +99,50 @@ struct DemoCardView: View {
         .overlay {
             RoundedRectangle(cornerRadius: CardMetrics.cornerRadius, style: .continuous)
                 .strokeBorder(
-                    card.palette.foreground.opacity(isDragging ? 0.45 : 0.20),
+                    palette.foreground.opacity(isDragging ? 0.45 : 0.20),
                     lineWidth: isDragging ? 1.5 : 1
                 )
         }
         .scaleEffect(isDragging ? 1.02 : 1)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(card.typeName)，\(card.title)")
+        .accessibilityLabel("\(typeName)，\(document.label)")
+    }
+}
+
+/// 系统 material + 高光描边模拟液态玻璃，不依赖 iOS 26 专属 API。
+struct GlassCapsule: ViewModifier {
+    func body(content: Content) -> some View {
+        content
+            .background(.ultraThinMaterial, in: Capsule())
+            .overlay {
+                Capsule()
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [Color.white.opacity(0.85), Color.white.opacity(0.25)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
+                        lineWidth: 1
+                    )
+            }
+            .overlay(alignment: .top) {
+                Capsule()
+                    .fill(
+                        LinearGradient(
+                            colors: [Color.white.opacity(0.35), Color.white.opacity(0)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                    .frame(height: 18)
+                    .padding(.horizontal, 10)
+                    .allowsHitTesting(false)
+            }
+    }
+}
+
+extension View {
+    func glassCapsule() -> some View {
+        modifier(GlassCapsule())
     }
 }

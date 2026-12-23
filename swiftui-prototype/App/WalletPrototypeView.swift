@@ -1,29 +1,34 @@
 import SwiftUI
 import UIKit
 
-/// SwiftUI 原型主界面。
-///
-/// 状态机（互斥，避免手势残留）：
-/// - 卡堆态：expandedID == nil，可左滑露操作、可长按排序、可点按展开。
-/// - 展开态：expandedID != nil，左滑/排序全部禁用；上滑或右滑收起。
-/// - 左滑态：openSwipeID != nil 时点任意卡只关闭左滑，不展开。
-/// - 排序态：draggingID != nil 时左滑与点按全部抑制，松手后清状态并抑制紧随的 tap。
-/// 展开/收起/删除/重置都会清掉左滑与拖动态。
+/// 首页卡堆。手势修复要点（真机反馈：只能点一张、展开没法返回）：
+/// - 点按、横滑、长按排序全部用 simultaneousGesture 并行识别，
+///   不再让长按 sequenced 手势以 .gesture 优先级吞掉点按。
+/// - 展开态禁用长按排序（GestureMask.none），点已展开卡可靠收起。
+/// - 拖动/长按进行中持续抑制紧随的 tap，避免误触展开/收起。
+/// - 展开态顶部栏显示明确「返回」按钮。
 struct WalletPrototypeView: View {
-    @State private var cards: [DemoCard] = DemoData.makeCards()
-    @State private var expandedID: UUID?
-    @State private var openSwipeID: UUID?
-    @State private var swipeOffsets: [UUID: CGFloat] = [:]
-    @State private var expandedDragOffset: CGSize = .zero
+    @ObservedObject var store: Store
+    @ObservedObject var lock: LockManager
 
-    @State private var draggingID: UUID?
+    @State private var expandedID: String?
+    @State private var openSwipeID: String?
+    @State private var swipeOffsets: [String: CGFloat] = [:]
+    @State private var expandedDragOffset: CGSize = .zero
+    @State private var draggingID: String?
     @State private var dragStartIndex: Int = 0
     @State private var reorderTranslation: CGFloat = 0
-
     @State private var suppressTapUntil: Date = .distantPast
-    @State private var removed: RemovedCard?
+    @State private var removedDoc: DocumentRecord?
     @State private var showSettings = false
-    @State private var placeholder: PlaceholderAlert?
+    @State private var showAdd = false
+    @State private var editingDoc: DocumentRecord?
+    @State private var detailDocID: String?
+    @State private var memberFilterID: String?
+    @State private var searchText: String = ""
+    @State private var showSearch = false
+    @State private var toast: String?
+    @State private var showNumber = false
 
     private let actionWidth: CGFloat = 148
     private let stackTop: CGFloat = 84
@@ -33,83 +38,134 @@ struct WalletPrototypeView: View {
         .spring(response: 0.42, dampingFraction: 0.86)
     }
 
+    private var visibleDocs: [DocumentRecord] {
+        var docs = store.documents.filter { !$0.hidden && $0.deletedAt == nil }
+        if let memberFilterID {
+            let primaryID = store.members.first(where: { $0.isPrimary })?.id
+            docs = docs.filter { ($0.memberId ?? primaryID) == memberFilterID }
+        }
+        let q = searchText.trimmingCharacters(in: .whitespaces)
+        if !q.isEmpty {
+            docs = docs.filter { $0.label.contains(q) || $0.number.contains(q) }
+        }
+        return docs
+    }
+
+    private var expandedDoc: DocumentRecord? {
+        guard let expandedID else { return nil }
+        return visibleDocs.first { $0.id == expandedID }
+    }
+
+    private var expiringDocs: [DocumentRecord] {
+        store.documents.filter { !$0.hidden && $0.deletedAt == nil && $0.isExpiringSoon }
+    }
+
     var body: some View {
         GeometryReader { geo in
             let peek = peekHeight(for: geo.size.height)
             ZStack {
                 background
 
-                if cards.isEmpty {
+                if visibleDocs.isEmpty {
                     emptyState
                 } else {
-                    ForEach(Array(cards.enumerated()), id: \.element.id) { index, card in
-                        cardLayer(card: card, index: index, peek: peek, size: geo.size)
+                    ForEach(Array(visibleDocs.enumerated()), id: \.element.id) { index, doc in
+                        cardLayer(doc: doc, index: index, peek: peek, size: geo.size)
                     }
-
-                    if let expanded = expandedCard {
-                        infoPanel(card: expanded, size: geo.size)
+                    if let expanded = expandedDoc {
+                        infoPanel(doc: expanded, size: geo.size)
                             .zIndex(90)
                     }
                 }
 
-                topBar
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                    .zIndex(200)
+                VStack(spacing: 8) {
+                    topBar
+                    if showSearch {
+                        searchBar
+                    } else if expandedID == nil, !expiringDocs.isEmpty {
+                        expiryBanner
+                    }
+                    Spacer()
+                }
+                .zIndex(200)
 
                 bottomBar
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
                     .zIndex(200)
 
-                if let removed {
-                    undoToast(removed)
+                if let removedDoc {
+                    undoToast(removedDoc)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
                         .padding(.bottom, 84)
                         .zIndex(210)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
+                if let toast {
+                    Text(toast)
+                        .font(.system(size: 14, weight: .medium))
+                        .padding(.horizontal, 18)
+                        .frame(height: 44)
+                        .glassCapsule()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                        .padding(.bottom, 140)
+                        .zIndex(220)
+                        .transition(.opacity)
+                }
             }
             .animation(spring, value: expandedID)
-            .animation(spring, value: cards.map(\.id))
+            .animation(spring, value: visibleDocs.map(\.id))
         }
         .preferredColorScheme(.light)
         .sheet(isPresented: $showSettings) {
-            settingsSheet
+            SettingsView(store: store, lock: lock)
         }
-        .alert(item: $placeholder) { item in
-            Alert(
-                title: Text(item.title),
-                message: Text(item.message),
-                dismissButton: .default(Text("知道了"))
-            )
+        .sheet(isPresented: $showAdd) {
+            DocumentEditView(document: nil, store: store)
         }
-        .task(id: removed?.id) {
-            guard removed != nil else { return }
+        .sheet(item: $editingDoc) { doc in
+            DocumentEditView(document: doc, store: store)
+        }
+        .sheet(item: Binding(
+            get: { detailDocID.map { IdentifiedID(id: $0) } },
+            set: { detailDocID = $0?.id }
+        )) { item in
+            NavigationStack {
+                DocumentDetailView(documentId: item.id, store: store)
+            }
+        }
+        .task(id: removedDoc?.id) {
+            guard removedDoc != nil else { return }
             try? await Task.sleep(nanoseconds: 4_500_000_000)
-            withAnimation(spring) { removed = nil }
+            withAnimation(spring) { removedDoc = nil }
+        }
+        .task(id: toast) {
+            guard toast != nil else { return }
+            try? await Task.sleep(nanoseconds: 1_800_000_000)
+            withAnimation { toast = nil }
+        }
+        .onChange(of: store.documents) { _ in
+            if let expandedID, !visibleDocs.contains(where: { $0.id == expandedID }) {
+                self.expandedID = nil
+                expandedDragOffset = .zero
+            }
         }
     }
 
     // MARK: - Layout
 
-    private var expandedCard: DemoCard? {
-        guard let expandedID else { return nil }
-        return cards.first { $0.id == expandedID }
-    }
-
     private func peekHeight(for height: CGFloat) -> CGFloat {
-        guard cards.count > 1 else { return CardMetrics.peekHeight }
+        let count = visibleDocs.count
+        guard count > 1 else { return CardMetrics.peekHeight }
         let available = height - stackTop - bottomReserved - CardMetrics.height
-        let fitted = available / CGFloat(cards.count - 1)
-        return min(CardMetrics.peekHeight, max(40, fitted))
+        let fitted = available / CGFloat(count - 1)
+        return min(CardMetrics.peekHeight, max(34, fitted))
     }
 
-    private func cardY(card: DemoCard, index: Int, peek: CGFloat, size: CGSize) -> CGFloat {
+    private func cardY(doc: DocumentRecord, index: Int, peek: CGFloat, size: CGSize) -> CGFloat {
         if let expandedID {
-            if card.id == expandedID {
-                return stackTop
-            }
-            let others = cards.filter { $0.id != expandedID }
-            guard let otherIndex = others.firstIndex(where: { $0.id == card.id }),
+            if doc.id == expandedID { return stackTop }
+            let others = visibleDocs.filter { $0.id != expandedID }
+            guard let otherIndex = others.firstIndex(where: { $0.id == doc.id }),
                   otherIndex < 3 else {
                 return size.height + CardMetrics.height
             }
@@ -120,66 +176,75 @@ struct WalletPrototypeView: View {
         return stackTop + CGFloat(index) * peek
     }
 
-    private func cardOpacity(card: DemoCard) -> Double {
-        guard let expandedID, card.id != expandedID else { return 1 }
-        let others = cards.filter { $0.id != expandedID }
-        guard let otherIndex = others.firstIndex(where: { $0.id == card.id }) else { return 0 }
+    private func cardOpacity(doc: DocumentRecord) -> Double {
+        guard let expandedID, doc.id != expandedID else { return 1 }
+        let others = visibleDocs.filter { $0.id != expandedID }
+        guard let otherIndex = others.firstIndex(where: { $0.id == doc.id }) else { return 0 }
         return otherIndex < 3 ? 1 : 0
     }
 
-    private func cardZIndex(card: DemoCard, index: Int) -> Double {
-        if draggingID == card.id { return 150 }
-        if expandedID == card.id { return 100 }
+    private func cardZIndex(doc: DocumentRecord, index: Int) -> Double {
+        if draggingID == doc.id { return 150 }
+        if expandedID == doc.id { return 100 }
         if let expandedID {
-            let others = cards.filter { $0.id != expandedID }
-            if let otherIndex = others.firstIndex(where: { $0.id == card.id }) {
+            let others = visibleDocs.filter { $0.id != expandedID }
+            if let otherIndex = others.firstIndex(where: { $0.id == doc.id }) {
                 return 10 + Double(otherIndex)
             }
             return 0
         }
-        // 收起动画一开始 expandedID 已置空，返回卡立刻回到卡堆绘制顺序，
-        // 下方邻居会从底边盖住它，形成“插回卡堆”而不是全高盖住后跳变。
         return Double(index)
     }
 
-    private func cardOffset(card: DemoCard, index: Int, peek: CGFloat) -> CGSize {
-        if expandedID == card.id {
-            return expandedDragOffset
-        }
-        if draggingID == card.id {
+    private func cardOffset(doc: DocumentRecord, index: Int, peek: CGFloat) -> CGSize {
+        if expandedID == doc.id { return expandedDragOffset }
+        if draggingID == doc.id {
             let slotShift = CGFloat(index - dragStartIndex) * peek
             return CGSize(width: 0, height: reorderTranslation - slotShift)
         }
-        return CGSize(width: swipeOffsets[card.id] ?? 0, height: 0)
+        return CGSize(width: swipeOffsets[doc.id] ?? 0, height: 0)
     }
 
     // MARK: - Card layer + gestures
 
-    private func cardLayer(card: DemoCard, index: Int, peek: CGFloat, size: CGSize) -> some View {
-        let y = cardY(card: card, index: index, peek: peek, size: size)
+    private func cardLayer(doc: DocumentRecord, index: Int, peek: CGFloat, size: CGSize) -> some View {
+        let y = cardY(doc: doc, index: index, peek: peek, size: size)
+        let reorderEnabled = expandedID == nil && openSwipeID == nil && searchText.isEmpty
         return ZStack(alignment: .trailing) {
-            swipeActions(card: card)
+            swipeActions(doc: doc)
                 .opacity(expandedID == nil ? 1 : 0)
-                .allowsHitTesting(openSwipeID == card.id && expandedID == nil)
+                .allowsHitTesting(openSwipeID == doc.id && expandedID == nil)
 
-            DemoCardView(card: card, isDragging: draggingID == card.id)
-                .contentShape(RoundedRectangle(cornerRadius: CardMetrics.cornerRadius, style: .continuous))
-                .gesture(reorderGesture(card: card, index: index, peek: peek))
-                .simultaneousGesture(dragGesture(card: card))
-                .onTapGesture { handleTap(card: card) }
-                .offset(cardOffset(card: card, index: index, peek: peek))
+            DocumentCardView(
+                document: doc,
+                typeName: Schemas.typeName(doc.typeId, types: store.types),
+                memberName: store.members.first(where: { $0.id == doc.memberId })?.name,
+                isDragging: draggingID == doc.id
+            )
+            .contentShape(RoundedRectangle(cornerRadius: CardMetrics.cornerRadius, style: .continuous))
+            .simultaneousGesture(
+                TapGesture().onEnded { handleTap(doc: doc) }
+            )
+            .simultaneousGesture(dragGesture(doc: doc))
+            .simultaneousGesture(
+                reorderGesture(doc: doc, index: index, peek: peek),
+                including: reorderEnabled ? .all : .none
+            )
+            .offset(cardOffset(doc: doc, index: index, peek: peek))
         }
         .frame(width: size.width - CardMetrics.horizontalInset * 2, height: CardMetrics.height)
         .position(x: size.width / 2, y: y + CardMetrics.height / 2)
-        .opacity(cardOpacity(card: card))
-        .zIndex(cardZIndex(card: card, index: index))
-        .allowsHitTesting(cardOpacity(card: card) > 0)
+        .opacity(cardOpacity(doc: doc))
+        .zIndex(cardZIndex(doc: doc, index: index))
+        .allowsHitTesting(cardOpacity(doc: doc) > 0)
     }
 
-    private func swipeActions(card: DemoCard) -> some View {
+    private func swipeActions(doc: DocumentRecord) -> some View {
         HStack(spacing: 0) {
             Button {
-                remove(card: card, actionName: "隐藏")
+                store.setHidden(id: doc.id, hidden: true)
+                closeSwipe()
+                showToast("已隐藏，可在设置-已隐藏中恢复")
             } label: {
                 VStack(spacing: 6) {
                     Image(systemName: "eye.slash")
@@ -190,7 +255,10 @@ struct WalletPrototypeView: View {
                 .background(Color(hex: 0x6B7280))
             }
             Button {
-                remove(card: card, actionName: "删除")
+                store.softDelete(id: doc.id)
+                closeSwipe()
+                withAnimation(spring) { removedDoc = doc }
+                ReminderService.cancel(documentId: doc.id)
             } label: {
                 VStack(spacing: 6) {
                     Image(systemName: "trash")
@@ -203,49 +271,45 @@ struct WalletPrototypeView: View {
         }
         .frame(width: actionWidth, height: CardMetrics.height)
         .clipShape(RoundedRectangle(cornerRadius: CardMetrics.cornerRadius, style: .continuous))
-        .accessibilityElement(children: .contain)
     }
 
-    private func handleTap(card: DemoCard) {
+    private func handleTap(doc: DocumentRecord) {
         guard Date() >= suppressTapUntil, draggingID == nil else { return }
         if openSwipeID != nil {
             closeSwipe()
             return
         }
-        if expandedID == card.id {
+        if expandedID == doc.id {
             collapse()
         } else {
-            expand(card: card)
+            expand(doc: doc)
         }
     }
 
-    /// 卡堆态横向左滑 + 展开态上滑/右滑收起，共用一个拖动手势按状态分发。
-    private func dragGesture(card: DemoCard) -> some Gesture {
+    private func dragGesture(doc: DocumentRecord) -> some Gesture {
         DragGesture(minimumDistance: 10)
             .onChanged { value in
                 guard draggingID == nil else { return }
-                if expandedID == card.id {
+                suppressTapUntil = Date().addingTimeInterval(0.4)
+                if expandedID == doc.id {
                     let x = min(130, max(0, value.translation.width) * 0.72)
                     let y = max(-95, min(0, value.translation.height) * 0.55)
                     expandedDragOffset = CGSize(width: x, height: y)
                 } else if expandedID == nil {
                     let tx = value.translation.width
                     let ty = value.translation.height
-                    // 纵向为主的拖动不抢：留给长按排序/页面意图，避免误露操作。
-                    guard abs(tx) > abs(ty) * 0.8 || openSwipeID == card.id else { return }
-                    if openSwipeID != nil, openSwipeID != card.id {
+                    guard abs(tx) > abs(ty) * 0.8 || openSwipeID == doc.id else { return }
+                    if openSwipeID != nil, openSwipeID != doc.id {
                         closeSwipe(animated: false)
                     }
-                    let base: CGFloat = openSwipeID == card.id ? -actionWidth : 0
-                    swipeOffsets[card.id] = min(0, max(-actionWidth, base + tx))
+                    let base: CGFloat = openSwipeID == doc.id ? -actionWidth : 0
+                    swipeOffsets[doc.id] = min(0, max(-actionWidth, base + tx))
                 }
             }
             .onEnded { value in
                 guard draggingID == nil else { return }
-                if abs(value.translation.width) > 10 || abs(value.translation.height) > 10 {
-                    suppressTapUntil = Date().addingTimeInterval(0.25)
-                }
-                if expandedID == card.id {
+                suppressTapUntil = Date().addingTimeInterval(0.3)
+                if expandedID == doc.id {
                     let shouldCollapse =
                         value.translation.height < -55
                         || value.predictedEndTranslation.height < -95
@@ -257,81 +321,99 @@ struct WalletPrototypeView: View {
                         withAnimation(spring) { expandedDragOffset = .zero }
                     }
                 } else if expandedID == nil {
-                    let current = swipeOffsets[card.id] ?? 0
+                    let current = swipeOffsets[doc.id] ?? 0
                     let predicted = current
                         + (value.predictedEndTranslation.width - value.translation.width)
                     withAnimation(spring) {
                         if current < -70 || predicted < -115 {
-                            openSwipeID = card.id
-                            swipeOffsets[card.id] = -actionWidth
+                            openSwipeID = doc.id
+                            swipeOffsets[doc.id] = -actionWidth
                         } else {
-                            if openSwipeID == card.id { openSwipeID = nil }
-                            swipeOffsets[card.id] = 0
+                            if openSwipeID == doc.id { openSwipeID = nil }
+                            swipeOffsets[doc.id] = 0
                         }
                     }
                 }
             }
     }
 
-    /// 长按后拖动排序。长按未成功前移动超过 12pt 会失败，不会误触排序；
-    /// 长按成功即进入 draggingID，左滑与 tap 随即被抑制。
-    private func reorderGesture(card: DemoCard, index: Int, peek: CGFloat) -> some Gesture {
+    private func reorderGesture(doc: DocumentRecord, index: Int, peek: CGFloat) -> some Gesture {
         LongPressGesture(minimumDuration: 0.35, maximumDistance: 12)
             .sequenced(before: DragGesture(minimumDistance: 0))
             .onChanged { value in
                 switch value {
                 case .first(true):
-                    // 长按成功后松手不算点按：展开态长按不能误触收起，
-                    // 左滑打开时长按也不能误触关闭。
-                    suppressTapUntil = Date().addingTimeInterval(0.6)
+                    suppressTapUntil = Date().addingTimeInterval(10)
                     guard expandedID == nil, openSwipeID == nil, draggingID == nil else { return }
-                    draggingID = card.id
+                    draggingID = doc.id
                     dragStartIndex = index
                     reorderTranslation = 0
                     haptic(.medium)
                 case .second(true, let drag):
-                    guard draggingID == card.id, let drag else { return }
+                    guard draggingID == doc.id, let drag else { return }
+                    suppressTapUntil = Date().addingTimeInterval(10)
                     let minTranslation = -CGFloat(dragStartIndex) * peek
-                    let maxTranslation = CGFloat(cards.count - 1 - dragStartIndex) * peek
+                    let maxTranslation = CGFloat(visibleDocs.count - 1 - dragStartIndex) * peek
                     reorderTranslation = min(maxTranslation, max(minTranslation, drag.translation.height))
-                    updateReorder(card: card, peek: peek)
+                    updateReorder(doc: doc, peek: peek)
                 default:
                     break
                 }
             }
             .onEnded { _ in
-                guard draggingID == card.id else { return }
-                withAnimation(spring) {
-                    draggingID = nil
-                    reorderTranslation = 0
+                let wasDragging = draggingID == doc.id
+                if wasDragging {
+                    withAnimation(spring) {
+                        draggingID = nil
+                        reorderTranslation = 0
+                    }
+                    store.reorder(ids: visibleDocs.map(\.id))
+                    haptic(.light)
                 }
                 suppressTapUntil = Date().addingTimeInterval(0.3)
-                haptic(.light)
             }
     }
 
-    private func updateReorder(card: DemoCard, peek: CGFloat) {
-        guard let current = cards.firstIndex(where: { $0.id == card.id }) else { return }
+    private func updateReorder(doc: DocumentRecord, peek: CGFloat) {
+        // 排序只调整内存顺序预览，松手时 reorder(ids:) 落库；
+        // 这里直接改 store.documents 的相对顺序以便卡片让位。
+        let visible = visibleDocs
+        guard let currentVisible = visible.firstIndex(where: { $0.id == doc.id }) else { return }
         let rawTarget = CGFloat(dragStartIndex) + reorderTranslation / peek
-        let target = min(cards.count - 1, max(0, Int(rawTarget.rounded())))
-        guard target != current else { return }
-        withAnimation(spring) {
-            let moved = cards.remove(at: current)
-            cards.insert(moved, at: target)
+        let targetVisible = min(visible.count - 1, max(0, Int(rawTarget.rounded())))
+        guard targetVisible != currentVisible else { return }
+        var docs = store.documents
+        guard let from = docs.firstIndex(where: { $0.id == doc.id }) else { return }
+        let moved = docs.remove(at: from)
+        let anchorID = visible[targetVisible].id
+        if targetVisible > currentVisible {
+            if let anchor = docs.firstIndex(where: { $0.id == anchorID }) {
+                docs.insert(moved, at: anchor + 1)
+            } else {
+                docs.append(moved)
+            }
+        } else {
+            if let anchor = docs.firstIndex(where: { $0.id == anchorID }) {
+                docs.insert(moved, at: anchor)
+            } else {
+                docs.insert(moved, at: 0)
+            }
         }
+        withAnimation(spring) { store.documents = docs }
         haptic(.light)
     }
 
     // MARK: - State transitions
 
-    private func expand(card: DemoCard) {
+    private func expand(doc: DocumentRecord) {
         withAnimation(spring) {
-            expandedID = card.id
+            expandedID = doc.id
             openSwipeID = nil
             swipeOffsets = [:]
             expandedDragOffset = .zero
             draggingID = nil
             reorderTranslation = 0
+            showNumber = false
         }
         haptic(.light)
     }
@@ -360,42 +442,8 @@ struct WalletPrototypeView: View {
         }
     }
 
-    private func remove(card: DemoCard, actionName: String) {
-        guard let index = cards.firstIndex(where: { $0.id == card.id }) else { return }
-        withAnimation(spring) {
-            removed = RemovedCard(card: card, index: index, actionName: actionName)
-            cards.remove(at: index)
-            if expandedID == card.id { expandedID = nil }
-            openSwipeID = nil
-            swipeOffsets = [:]
-            draggingID = nil
-            reorderTranslation = 0
-            expandedDragOffset = .zero
-        }
-        haptic(.medium)
-    }
-
-    private func undoRemove() {
-        guard let removed else { return }
-        withAnimation(spring) {
-            cards.insert(removed.card, at: min(removed.index, cards.count))
-            self.removed = nil
-        }
-        haptic(.light)
-    }
-
-    private func resetDemo() {
-        withAnimation(spring) {
-            cards = DemoData.makeCards()
-            expandedID = nil
-            openSwipeID = nil
-            swipeOffsets = [:]
-            expandedDragOffset = .zero
-            draggingID = nil
-            reorderTranslation = 0
-            removed = nil
-        }
-        haptic(.medium)
+    private func showToast(_ text: String) {
+        withAnimation { toast = text }
     }
 
     // MARK: - Chrome
@@ -411,47 +459,119 @@ struct WalletPrototypeView: View {
 
     private var topBar: some View {
         HStack(spacing: 10) {
-            Text("证件夹夹原型")
-                .font(.system(size: 16, weight: .semibold))
-                .padding(.horizontal, 16)
-                .frame(height: 56)
-                .glassCapsule()
+            if expandedID != nil {
+                Button {
+                    collapse()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 14, weight: .semibold))
+                        Text("返回")
+                            .font(.system(size: 15, weight: .semibold))
+                    }
+                    .padding(.horizontal, 16)
+                    .frame(height: 56)
+                    .glassCapsule()
+                }
+                .foregroundStyle(.primary)
+            } else {
+                Text("证件夹夹")
+                    .font(.system(size: 16, weight: .semibold))
+                    .padding(.horizontal, 16)
+                    .frame(height: 56)
+                    .glassCapsule()
+            }
 
             Spacer(minLength: 8)
 
-            Button("全部") {
-                if expandedID != nil {
-                    collapse()
-                } else {
-                    closeSwipe()
+            Menu {
+                Button("全部") { memberFilterID = nil; collapse() }
+                ForEach(store.members) { member in
+                    Button(member.name) { memberFilterID = member.id; collapse() }
                 }
+            } label: {
+                Text(memberFilterID.flatMap { id in store.members.first(where: { $0.id == id })?.name } ?? "全部")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .padding(.horizontal, 16)
+                    .frame(height: 56)
+                    .glassCapsule()
             }
-            .font(.system(size: 15, weight: .medium))
-            .foregroundStyle(.primary)
-            .padding(.horizontal, 16)
-            .frame(height: 56)
-            .glassCapsule()
 
-            Button("设置") {
-                showSettings = true
-            }
-            .font(.system(size: 15, weight: .medium))
-            .foregroundStyle(.primary)
-            .padding(.horizontal, 16)
-            .frame(height: 56)
-            .glassCapsule()
+            Button("设置") { showSettings = true }
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(.primary)
+                .padding(.horizontal, 16)
+                .frame(height: 56)
+                .glassCapsule()
         }
         .padding(.horizontal, 16)
         .padding(.top, 8)
     }
 
+    private var searchBar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .foregroundStyle(.secondary)
+            TextField("搜索名称或号码", text: $searchText)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            if !searchText.isEmpty {
+                Button {
+                    searchText = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Button("取消") {
+                searchText = ""
+                showSearch = false
+            }
+            .font(.system(size: 15))
+        }
+        .padding(.horizontal, 16)
+        .frame(height: 48)
+        .glassCapsule()
+        .padding(.horizontal, 16)
+    }
+
+    private var expiryBanner: some View {
+        let first = expiringDocs.sorted { ($0.daysUntilExpiry ?? 999) < ($1.daysUntilExpiry ?? 999) }.first
+        return Group {
+            if let first {
+                Button {
+                    expand(doc: first)
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.circle.fill")
+                            .foregroundStyle(.orange)
+                        Text(expiryBannerText(first))
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 14)
+                    .frame(height: 40)
+                    .glassCapsule()
+                }
+                .padding(.horizontal, 16)
+            }
+        }
+    }
+
+    private func expiryBannerText(_ doc: DocumentRecord) -> String {
+        let days = doc.daysUntilExpiry ?? 0
+        if days < 0 { return "\(doc.label)已过期 \(-days) 天，请及时办理" }
+        if days == 0 { return "\(doc.label)今天到期，请及时办理" }
+        return "\(doc.label)还有 \(days) 天到期，请及时办理"
+    }
+
     private var bottomBar: some View {
         HStack {
             Button {
-                placeholder = PlaceholderAlert(
-                    title: "搜索（原型占位）",
-                    message: "原型只对比卡堆手感，搜索功能未实现。正式版的搜索逻辑在 Flutter 版里。"
-                )
+                withAnimation(spring) { showSearch.toggle() }
+                if !showSearch { searchText = "" }
             } label: {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 20, weight: .medium))
@@ -464,10 +584,7 @@ struct WalletPrototypeView: View {
             Spacer()
 
             Button {
-                placeholder = PlaceholderAlert(
-                    title: "添加（原型占位）",
-                    message: "原型只用虚构示例数据，不添加真实证件。点「设置」可以重置演示。"
-                )
+                showAdd = true
             } label: {
                 Image(systemName: "plus")
                     .font(.system(size: 22, weight: .medium))
@@ -475,18 +592,19 @@ struct WalletPrototypeView: View {
                     .glassCapsule()
             }
             .foregroundStyle(.primary)
-            .accessibilityLabel("添加")
+            .accessibilityLabel("添加证件")
         }
         .padding(.horizontal, 16)
         .padding(.bottom, 16)
     }
 
-    private func infoPanel(card: DemoCard, size: CGSize) -> some View {
+    // MARK: - Expanded panel
+
+    private func infoPanel(doc: DocumentRecord, size: CGSize) -> some View {
         let panelTop = stackTop + CardMetrics.height + 12
         let bottomStackTop = size.height - bottomReserved
             - CardMetrics.expandedEdgeHeight * 3
-        let panelHeight = max(120, bottomStackTop - 12 - panelTop)
-        // 右滑收起时信息面板以较小幅度跟随，形成视差。
+        let panelHeight = max(160, bottomStackTop - 12 - panelTop)
         let parallax = CGSize(
             width: expandedDragOffset.width * 0.35,
             height: expandedDragOffset.height * 0.25
@@ -494,33 +612,68 @@ struct WalletPrototypeView: View {
         return VStack(spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
-                    ForEach(card.fields) { field in
+                    ForEach(panelRows(doc: doc), id: \.label) { row in
                         HStack(alignment: .firstTextBaseline, spacing: 16) {
-                            Text(field.label)
+                            Text(row.label)
                                 .font(.system(size: 14))
                                 .foregroundStyle(.secondary)
                                 .frame(width: 96, alignment: .leading)
-                            Text(field.value)
+                            Text(row.value)
                                 .font(.system(size: 15))
-                                .foregroundStyle(.primary)
+                                .foregroundStyle(row.isIssue ? Color.orange : Color.primary)
                             Spacer(minLength: 0)
+                            if row.isNumber {
+                                Button {
+                                    showNumber.toggle()
+                                } label: {
+                                    Image(systemName: showNumber ? "eye.slash" : "eye")
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
                         }
                         .padding(.vertical, 10)
+                        if let issue = row.issue {
+                            Text(issue)
+                                .font(.system(size: 12))
+                                .foregroundStyle(.orange)
+                                .padding(.leading, 112)
+                                .padding(.bottom, 6)
+                        }
                         Divider()
+                    }
+                    if panelRows(doc: doc).isEmpty {
+                        Text("还没有填写信息，点「修改」补充。")
+                            .font(.system(size: 14))
+                            .foregroundStyle(.secondary)
+                            .padding(.vertical, 16)
                     }
                 }
                 .padding(.horizontal, 18)
                 .padding(.top, 8)
             }
 
-            Button {
-                placeholder = PlaceholderAlert(
-                    title: "修改（原型占位）",
-                    message: "原型不编辑数据。正式版点「修改」进入编辑页，可手动改字段。"
-                )
-            } label: {
-                Text("修改")
-                    .font(.system(size: 16, weight: .semibold))
+            HStack(spacing: 10) {
+                Button("复制信息") {
+                    UIPasteboard.general.string = copyKeyInfoText(for: doc)
+                    showToast("已复制重要信息")
+                }
+                .font(.system(size: 15, weight: .semibold))
+                .frame(maxWidth: .infinity)
+                .frame(height: 50)
+                .background(Color(hex: 0xEEF1F6))
+                .foregroundStyle(.primary)
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+
+                Button("详情") { detailDocID = doc.id }
+                    .font(.system(size: 15, weight: .semibold))
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 50)
+                    .background(Color(hex: 0xEEF1F6))
+                    .foregroundStyle(.primary)
+                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+
+                Button("修改") { editingDoc = doc }
+                    .font(.system(size: 15, weight: .semibold))
                     .frame(maxWidth: .infinity)
                     .frame(height: 50)
                     .background(Color(hex: 0x141419))
@@ -542,31 +695,89 @@ struct WalletPrototypeView: View {
         .transition(.opacity.combined(with: .move(edge: .bottom)))
     }
 
+    private struct PanelRow {
+        let label: String
+        let value: String
+        var isNumber: Bool = false
+        var issue: String? = nil
+        var isIssue: Bool { issue != nil }
+    }
+
+    private func panelRows(doc: DocumentRecord) -> [PanelRow] {
+        var rows: [PanelRow] = []
+        let schema = Schemas.fields(for: doc.typeId)
+        let covered = Schemas.coreCoveredKeys(for: doc.typeId)
+        if let nameKey = Schemas.primaryNameKey(for: doc.typeId),
+           let name = doc.fields[nameKey], !name.isEmpty,
+           let def = schema.first(where: { $0.key == nameKey }) {
+            rows.append(PanelRow(label: def.label, value: name,
+                                 issue: Validators.issue(typeId: doc.typeId, key: nameKey, value: name)))
+        }
+        if !doc.number.isEmpty {
+            let numberKey = Schemas.numberKey(for: doc.typeId) ?? "number"
+            rows.append(PanelRow(
+                label: "证件号码",
+                value: showNumber ? doc.number : maskNumber(doc.number),
+                isNumber: true,
+                issue: Validators.issue(typeId: doc.typeId, key: numberKey, value: doc.number)
+            ))
+        }
+        if let periodKey = Schemas.periodKey(for: doc.typeId),
+           let period = doc.fields[periodKey], !period.isEmpty,
+           let def = schema.first(where: { $0.key == periodKey }) {
+            rows.append(PanelRow(label: def.label, value: formatDateText(period),
+                                 issue: Validators.issue(typeId: doc.typeId, key: periodKey, value: period)))
+        } else if doc.expiryDate != nil {
+            rows.append(PanelRow(label: "有效期至", value: expiryText(for: doc)))
+        }
+        for def in schema {
+            if covered.contains(def.key) { continue }
+            if def.key == Schemas.primaryNameKey(for: doc.typeId) { continue }
+            guard let value = doc.fields[def.key], !value.isEmpty else { continue }
+            let shown = def.key == "security_code" && !showNumber
+                ? maskNumber(value)
+                : displayFieldValue(kind: def.kind, value: value)
+            rows.append(PanelRow(label: def.label, value: shown,
+                                 isNumber: def.key == "security_code",
+                                 issue: Validators.issue(typeId: doc.typeId, key: def.key, value: value)))
+        }
+        if !doc.notes.isEmpty {
+            rows.append(PanelRow(label: "备注", value: doc.notes))
+        }
+        return rows
+    }
+
     private var emptyState: some View {
         VStack(spacing: 16) {
             Image(systemName: "tray")
                 .font(.system(size: 40))
                 .foregroundStyle(.secondary)
-            Text("演示卡已全部移除")
+            Text(searchText.isEmpty ? "还没有证件" : "没有找到匹配的证件")
                 .font(.system(size: 17, weight: .semibold))
-            Button("重置演示") { resetDemo() }
+            Text("点右下角 + 添加，或在设置里导入旧版备份。")
+                .font(.system(size: 14))
+                .foregroundStyle(.secondary)
+            Button("添加证件") { showAdd = true }
                 .font(.system(size: 16, weight: .semibold))
                 .padding(.horizontal, 22)
                 .frame(height: 50)
                 .glassCapsule()
                 .foregroundStyle(.primary)
         }
+        .padding(.horizontal, 32)
     }
 
-    private func undoToast(_ removed: RemovedCard) -> some View {
+    private func undoToast(_ doc: DocumentRecord) -> some View {
         HStack(spacing: 14) {
-            Text("已\(removed.actionName)「\(removed.card.title)」")
+            Text("已删除「\(doc.label)」")
                 .font(.system(size: 14))
                 .lineLimit(1)
-            Button("撤销") { undoRemove() }
-                .font(.system(size: 14, weight: .semibold))
-            Button("重置演示") { resetDemo() }
-                .font(.system(size: 14, weight: .semibold))
+            Button("撤销") {
+                store.restore(id: doc.id)
+                ReminderService.rescheduleAll(store: store)
+                withAnimation(spring) { removedDoc = nil }
+            }
+            .font(.system(size: 14, weight: .semibold))
         }
         .foregroundStyle(.primary)
         .padding(.horizontal, 18)
@@ -575,83 +786,11 @@ struct WalletPrototypeView: View {
         .padding(.horizontal, 16)
     }
 
-    private var settingsSheet: some View {
-        NavigationStack {
-            List {
-                Section("原型说明") {
-                    Text("显示名「证件夹夹原型」，Bundle ID 与正式版不同，可共存安装。全部为虚构示例数据，不接真实证件。")
-                    Text("对比重点：卡堆展开/收起、左滑隐藏删除、长按排序、右滑返回视差、玻璃栏质感。")
-                }
-                Section {
-                    Button("重置演示") {
-                        showSettings = false
-                        resetDemo()
-                    }
-                }
-            }
-            .navigationTitle("设置")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { showSettings = false }
-                }
-            }
-        }
-        .presentationDetents([.medium])
-    }
-
     private func haptic(_ style: UIImpactFeedbackGenerator.FeedbackStyle) {
         UIImpactFeedbackGenerator(style: style).impactOccurred()
     }
 }
 
-private struct RemovedCard: Identifiable {
-    let id = UUID()
-    let card: DemoCard
-    let index: Int
-    let actionName: String
-}
-
-private struct PlaceholderAlert: Identifiable {
-    let id = UUID()
-    let title: String
-    let message: String
-}
-
-/// 系统 material + 高光描边模拟液态玻璃，不依赖 iOS 26 专属 API。
-private struct GlassCapsule: ViewModifier {
-    func body(content: Content) -> some View {
-        content
-            .background(.ultraThinMaterial, in: Capsule())
-            .overlay {
-                Capsule()
-                    .strokeBorder(
-                        LinearGradient(
-                            colors: [Color.white.opacity(0.85), Color.white.opacity(0.25)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        ),
-                        lineWidth: 1
-                    )
-            }
-            .overlay(alignment: .top) {
-                Capsule()
-                    .fill(
-                        LinearGradient(
-                            colors: [Color.white.opacity(0.35), Color.white.opacity(0)],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    )
-                    .frame(height: 18)
-                    .padding(.horizontal, 10)
-                    .allowsHitTesting(false)
-            }
-    }
-}
-
-private extension View {
-    func glassCapsule() -> some View {
-        modifier(GlassCapsule())
-    }
+struct IdentifiedID: Identifiable {
+    let id: String
 }
