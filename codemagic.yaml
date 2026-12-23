@@ -67,3 +67,60 @@ workflows:
       - id-wallet-unsigned.ipa
       - build/ios/iphoneos/Runner.app
       - /tmp/xcodebuild_logs/*.log
+
+  swiftui-prototype-unsigned:
+    name: SwiftUI prototype unsigned build
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: latest
+      cocoapods: default
+    triggering:
+      events:
+        - push
+      branch_patterns:
+        - pattern: swiftui-prototype
+          include: true
+          source: true
+    scripts:
+      - name: Restore prototype app icon
+        script: |
+          # Snapshot pushes are text-only, so the 1024 PNG is stored as base64.
+          base64 -D -i swiftui-prototype/App/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png.b64 -o swiftui-prototype/App/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png
+          file swiftui-prototype/App/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png
+      - name: Install XcodeGen
+        script: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+      - name: Generate Xcode project
+        script: |
+          cd swiftui-prototype
+          xcodegen generate
+      - name: Build iOS (no code signing)
+        script: |
+          cd swiftui-prototype
+          xcodebuild \
+            -project IdWalletPrototype.xcodeproj \
+            -scheme IdWalletPrototype \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            build
+      - name: Package unsigned IPA
+        script: |
+          cd swiftui-prototype
+          rm -rf Payload id-wallet-prototype-unsigned.ipa
+          mkdir Payload
+          cp -r build/Build/Products/Release-iphoneos/IdWalletPrototype.app Payload/
+          zip -r -y id-wallet-prototype-unsigned.ipa Payload
+          ls -la id-wallet-prototype-unsigned.ipa
+          /usr/libexec/PlistBuddy -c "Print :CFBundleDisplayName" Payload/IdWalletPrototype.app/Info.plist
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" Payload/IdWalletPrototype.app/Info.plist
+          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" Payload/IdWalletPrototype.app/Info.plist
+    artifacts:
+      - swiftui-prototype/id-wallet-prototype-unsigned.ipa
+      - /tmp/xcodebuild_logs/*.log
