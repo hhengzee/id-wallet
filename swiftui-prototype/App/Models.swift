@@ -27,7 +27,7 @@ struct Member: Identifiable, Equatable {
     var isPrimary: Bool
     var createdAt: Date
 
-    init(id: String = UUID().uuidString, name: String,
+    init(id: String = UUID().uuidString.lowercased(), name: String,
          isPrimary: Bool = false, createdAt: Date = Date()) {
         self.id = id
         self.name = name
@@ -58,7 +58,7 @@ struct DocumentRecord: Identifiable, Equatable {
     var deletedAt: Date?
     var sourcePdfPath: String?
 
-    init(id: String = UUID().uuidString,
+    init(id: String = UUID().uuidString.lowercased(),
          typeId: String,
          label: String = "",
          number: String = "",
@@ -138,7 +138,7 @@ struct DocPhoto: Identifiable, Equatable {
     var label: String
     var createdAt: Date
 
-    init(id: String = UUID().uuidString, documentId: String, path: String,
+    init(id: String = UUID().uuidString.lowercased(), documentId: String, path: String,
          label: String = "", createdAt: Date = Date()) {
         self.id = id
         self.documentId = documentId
@@ -455,20 +455,14 @@ enum Schemas {
     }
 }
 
-// MARK: - 配色主题（8 套，Flutter card_colors.dart 口径）
+// MARK: - 配色主题（8 套，Flutter card_colors.dart 逐值转录）
 //
-// 实验室配色（colorlab，默认）色值为 Flutter 原值；其余 7 套的逐类型色值
-// 规格未转录（spec-data-backup §7.1），下表按各主题描述以高饱和色重配
-// （避开莫兰迪低饱和），拿到 card_colors.dart 原值后只需替换 hues 表。
-//
-// CardView 接入点（另一路在改 CardView，本次未动）：
-// - 现有调用 Palettes.palette(for:) 已自动按当前主题返回配色，无需改调用处；
-// - 要让已显示的卡片切换主题立即重绘，在卡片/首页加
-//   @ObservedObject var themeStore = CardThemeStore.shared，
-//   或监听 Notification.Name.cardColorThemeDidChange；
-// - 版式差异看 palette.layout：.colorlab = 浅灰上部+细色带+下部大色块（现版式）；
-//   .gradient = top→mid→bottom 整卡渐变（真实卡面/月光白/纯色/徽章亮色/深色/浅色）；
-//   .colorblock = 近白卡面+左侧大色块（色块色 = palette.accent/bottom，深字 foreground）。
+// 色值来源：GitHub hhengzee/id-wallet main 分支 lib/utils/card_colors.dart
+// （内置 7 类型 × 8 主题 + 自定义池：实验室/纯色 8 色、徽章 21 色、其余
+// 12 色）与 badgeConfettiForType 碎片色，脚本解析生成、逐值核对，勿手改
+// 单个色值。版式/质感在 CardView.swift 按 palette.theme 分流（对齐
+// lib/widgets/document_card.dart）；主题持久化键 card_color_theme 与
+// Flutter CardColorThemeService 一致，设置页与卡片共用 CardThemeStore.shared。
 
 extension Color {
     init(hex: UInt) {
@@ -484,17 +478,17 @@ extension Notification.Name {
     static let cardColorThemeDidChange = Notification.Name("IdWalletCardColorThemeDidChange")
 }
 
-/// 卡片颜色主题 8 套，顺序即设置页展示顺序；rawValue 与 Flutter
-/// storageValue 一致，存 UserDefaults 键 "card_color_theme"。
+/// 卡片颜色主题 8 套，顺序即 Flutter 枚举/设置页展示顺序；rawValue 与
+/// Flutter storageValue 一致，存 UserDefaults 键 "card_color_theme"。
 enum CardColorTheme: String, CaseIterable, Identifiable {
     case wallet     // 真实卡面
     case moonwhite  // 月光白
     case colorblock // 白底大色块
-    case vivid      // 深色
-    case light      // 浅色
     case colorlab   // 实验室配色（默认）
     case solid      // 纯色
     case badge      // 徽章亮色
+    case vivid      // 深色
+    case light      // 浅色
 
     var id: String { rawValue }
 
@@ -503,11 +497,11 @@ enum CardColorTheme: String, CaseIterable, Identifiable {
         case .wallet: return "真实卡面"
         case .moonwhite: return "月光白"
         case .colorblock: return "白底大色块"
-        case .vivid: return "深色"
-        case .light: return "浅色"
         case .colorlab: return "实验室配色"
         case .solid: return "纯色"
         case .badge: return "徽章亮色"
+        case .vivid: return "深色"
+        case .light: return "浅色"
         }
     }
 
@@ -516,11 +510,11 @@ enum CardColorTheme: String, CaseIterable, Identifiable {
         case .wallet: return "像真实卡片的实色卡面，白字"
         case .moonwhite: return "近白卡面，深字，点缀用饱和亮色"
         case .colorblock: return "近白卡面，左侧一条醒目的饱和色块"
-        case .vivid: return "鲜明的深色卡面，白字"
-        case .light: return "明亮的浅色卡面，深字"
         case .colorlab: return "浅灰上部＋细色带＋大色块，8 款参考图配色"
         case .solid: return "实验室配色大色块色做整张纯色"
         case .badge: return "彩色徽章照片里的扁平亮色"
+        case .vivid: return "鲜明的深色卡面，白字"
+        case .light: return "明亮的浅色卡面，深字"
         }
     }
 
@@ -535,6 +529,8 @@ enum CardColorTheme: String, CaseIterable, Identifiable {
 
 /// 当前主题的持有者：UserDefaults 持久化 + @Published 立即通知观察者，
 /// 同时发 NotificationCenter 事件给不方便持有 ObservableObject 的页面。
+/// 设置页写入、CardView 读取的是同一单例（与 Flutter
+/// CardColorThemeService.instance.notifier 同口径）。
 final class CardThemeStore: ObservableObject {
     static let shared = CardThemeStore()
     static let storageKey = "card_color_theme"
@@ -555,208 +551,387 @@ final class CardThemeStore: ObservableObject {
     }
 }
 
-/// 卡面版式提示，CardView 按此决定画法；未接入时现有版式也能用各主题色值。
+/// 卡面版式提示：.colorlab = 浅灰上部+细色带+下部大色块；
+/// .colorblock = 近白卡面+左侧 84px 大色块；其余整卡对角渐变
+/// （月光白另加顶部 5px 点缀色带、徽章另加小碎片、真实卡面另加颗粒，
+/// 细节按 palette.theme 在 CardView 分流）。
 enum CardPaletteLayout {
-    case colorlab   // 浅灰上部 + 细色带 + 下部大色块
-    case gradient   // top→mid→bottom 整卡渐变
-    case colorblock // 近白卡面 + 左侧大色块（accent）
+    case colorlab
+    case gradient
+    case colorblock
 }
 
+/// 一组配色（Flutter CardGradient 原值语义）：
+/// top/mid/bottom 为对角渐变三档（stops 0 / 0.55 / 1，左上→右下；
+/// 实验室配色 top/mid 为浅灰、bottom 为大色块下档）；
+/// accentColor 只月光白/白底大色块/实验室配色有（Flutter accent，
+/// 其余为 nil）；stripe/bottomForegroundColor 只实验室配色有，
+/// 其余为 nil（下部文字直接用 foreground）。
+/// accent/stripe/bottomForeground 为兼容既有调用的非空兜底
+/// （accent ?? top、stripe ?? accent ?? top、bottomForeground ?? foreground），
+/// 画卡面时用带 Color 后缀的可空原值判断有无。
 struct CardPalette: Equatable {
+    var theme: CardColorTheme
     var top: Color
-    /// 渐变中间档（stops 0 / 0.55 / 1）；实验室版式下与 top 同色。
     var mid: Color
-    var stripe: Color
     var bottom: Color
     var foreground: Color
-    var bottomForeground: Color
-    /// 大色块色（右上角图标/设置色块用）；默认与 bottom 相同，
-    /// 仅亮蓝/亮红两款 bottom 压深时与 bottom 不同。
-    var accent: Color
+    var accentColor: Color?
+    var stripeColor: Color?
+    var bottomForegroundColor: Color?
     var layout: CardPaletteLayout
 
-    init(top: Color, stripe: Color, bottom: Color,
-         foreground: Color, bottomForeground: Color, accent: Color? = nil,
-         mid: Color? = nil, layout: CardPaletteLayout = .colorlab) {
-        self.top = top
-        self.mid = mid ?? top
-        self.stripe = stripe
-        self.bottom = bottom
-        self.foreground = foreground
-        self.bottomForeground = bottomForeground
-        self.accent = accent ?? bottom
-        self.layout = layout
-    }
+    var accent: Color { accentColor ?? top }
+    var stripe: Color { stripeColor ?? accent }
+    var bottomForeground: Color { bottomForegroundColor ?? foreground }
+}
+
+/// 徽章亮色小碎片形状（Flutter BadgeConfettiShape）。
+enum BadgeConfettiShape {
+    case dot    // 小实心圆点，直径 11
+    case tile   // 方正小方块，边长 15
+    case wave   // 竖向胖 S 波浪条，高 26，描边 4.5
+    case loop   // 圈形弯钩，圈直径 14，描边 4.0
+}
+
+/// 徽章亮色一枚小碎片：x/y 为中心相对位置（0–1），size 逻辑像素，
+/// angleDegrees 顺时针旋转角（Flutter BadgeConfetti 原值）。
+struct BadgeConfettiPiece: Equatable {
+    var color: Color
+    var x: Double
+    var y: Double
+    var size: Double
+    var angleDegrees: Double
+    var shape: BadgeConfettiShape
 }
 
 enum Palettes {
-    private static let labTop = Color(hex: 0xF2F2F2)
-    private static let darkText = Color(hex: 0x141419)
-
-    /// 一款色相在各主题下的色值。accent/bottom/stripe/bottomForegroundWhite
-    /// 为实验室配色原值；其余主题按描述重配（高饱和，避开莫兰迪）。
-    private struct Hue {
-        var accent: UInt
+    /// 色值规格（0xRRGGBB），与 Dart Color(0xFFRRGGBB) 一一对应。
+    private struct PaletteSpec {
+        var top: UInt
+        var mid: UInt
         var bottom: UInt
-        var stripe: UInt
-        var bottomForegroundWhite: Bool
-        var walletTop: UInt
-        var walletBottom: UInt
-        var vividTop: UInt
-        var vividBottom: UInt
-        var lightTop: UInt
-        var lightBottom: UInt
-        var badge: UInt
-        var badgeForegroundWhite: Bool
+        var foreground: UInt
+        var accent: UInt? = nil
+        var stripe: UInt? = nil
+        var bottomForeground: UInt? = nil
     }
 
-    /// 8 款色相（顺序即实验室自定义池顺序，哈希取模顺序不变）。
-    private static let hues: [Hue] = [
-        // 01 紫
-        Hue(accent: 0xA785FE, bottom: 0xA785FE, stripe: 0xFAD3EE, bottomForegroundWhite: false,
-            walletTop: 0x7C3AED, walletBottom: 0x4C1D95,
-            vividTop: 0x5B21B6, vividBottom: 0x2E1065,
-            lightTop: 0xDDD6FE, lightBottom: 0xC4B5FD,
-            badge: 0x8B5CF6, badgeForegroundWhite: true),
-        // 02 粉
-        Hue(accent: 0xFF7BB5, bottom: 0xFF7BB5, stripe: 0x179350, bottomForegroundWhite: false,
-            walletTop: 0xDB2777, walletBottom: 0x9D174D,
-            vividTop: 0xBE185D, vividBottom: 0x831843,
-            lightTop: 0xFBCFE8, lightBottom: 0xF9A8D4,
-            badge: 0xEC4899, badgeForegroundWhite: true),
-        // 03 荧光黄绿
-        Hue(accent: 0xDDF977, bottom: 0xDDF977, stripe: 0x02C062, bottomForegroundWhite: false,
-            walletTop: 0x65A30D, walletBottom: 0x3F6212,
-            vividTop: 0x4D7C0F, vividBottom: 0x365314,
-            lightTop: 0xECFCCB, lightBottom: 0xBEF264,
-            badge: 0x84CC16, badgeForegroundWhite: false),
-        // 04 亮蓝（bottom 压深保白字）
-        Hue(accent: 0x557EF2, bottom: 0x405EB6, stripe: 0xFE5417, bottomForegroundWhite: true,
-            walletTop: 0x2563EB, walletBottom: 0x1E3A8A,
-            vividTop: 0x1E40AF, vividBottom: 0x172554,
-            lightTop: 0xBFDBFE, lightBottom: 0x93C5FD,
-            badge: 0x2563EB, badgeForegroundWhite: true),
-        // 05 天蓝
-        Hue(accent: 0x45B4FC, bottom: 0x45B4FC, stripe: 0xE0F978, bottomForegroundWhite: false,
-            walletTop: 0x0284C7, walletBottom: 0x0C4A6E,
-            vividTop: 0x0369A1, vividBottom: 0x082F49,
-            lightTop: 0xBAE6FD, lightBottom: 0x7DD3FC,
-            badge: 0x0EA5E9, badgeForegroundWhite: true),
-        // 06 黄
-        Hue(accent: 0xFEE717, bottom: 0xFEE717, stripe: 0xFFBB01, bottomForegroundWhite: false,
-            walletTop: 0xCA8A04, walletBottom: 0x713F12,
-            vividTop: 0xA16207, vividBottom: 0x422006,
-            lightTop: 0xFEF08A, lightBottom: 0xFDE047,
-            badge: 0xFACC15, badgeForegroundWhite: false),
-        // 07 橙
-        Hue(accent: 0xFF7131, bottom: 0xFF7131, stripe: 0xFFE71E, bottomForegroundWhite: false,
-            walletTop: 0xEA580C, walletBottom: 0x7C2D12,
-            vividTop: 0xC2410C, vividBottom: 0x431407,
-            lightTop: 0xFED7AA, lightBottom: 0xFDBA74,
-            badge: 0xF97316, badgeForegroundWhite: true),
-        // 08 红（bottom 压深保白字）
-        Hue(accent: 0xF73A2C, bottom: 0xB92C21, stripe: 0xB5DDFF, bottomForegroundWhite: true,
-            walletTop: 0xDC2626, walletBottom: 0x7F1D1D,
-            vividTop: 0x991B1B, vividBottom: 0x450A0A,
-            lightTop: 0xFECACA, lightBottom: 0xFCA5A5,
-            badge: 0xEF4444, badgeForegroundWhite: true),
+    /// 内置 7 类型 × 8 主题（card_colors.dart 各 _xxxGradientForType 原值）。
+    private static let builtinSpecs: [CardColorTheme: [String: PaletteSpec]] = [
+        .wallet: [
+            "id_card": PaletteSpec(top: 0x2B527C, mid: 0x274C74, bottom: 0x214266, foreground: 0xFFFFFF),
+            "passport": PaletteSpec(top: 0x892929, mid: 0x7C2323, bottom: 0x6F2020, foreground: 0xFFFFFF),
+            "driver_license": PaletteSpec(top: 0x2E5D43, mid: 0x28523A, bottom: 0x224631, foreground: 0xFFFFFF),
+            "bank_card": PaletteSpec(top: 0x3E4A5E, mid: 0x374254, bottom: 0x2F3847, foreground: 0xFFFFFF),
+            "social_security": PaletteSpec(top: 0x2C6E7E, mid: 0x276274, bottom: 0x215464, foreground: 0xFFFFFF),
+            "household": PaletteSpec(top: 0x7A5731, mid: 0x6E4E2C, bottom: 0x654629, foreground: 0xFFFFFF),
+            "insurance": PaletteSpec(top: 0x684968, mid: 0x5D4060, bottom: 0x553A5A, foreground: 0xFFFFFF),
+        ],
+        .moonwhite: [
+            "id_card": PaletteSpec(top: 0xF3F6FA, mid: 0xEDF1F6, bottom: 0xE4EAF1, foreground: 0x14202E, accent: 0x2563EB),
+            "passport": PaletteSpec(top: 0xFBF3F1, mid: 0xF7E9E6, bottom: 0xF2DDD8, foreground: 0x2E1410, accent: 0xDC2626),
+            "driver_license": PaletteSpec(top: 0xF1F8F3, mid: 0xE6F2E9, bottom: 0xDAEBDE, foreground: 0x10291B, accent: 0x059669),
+            "bank_card": PaletteSpec(top: 0xF2F4F7, mid: 0xE9ECEF, bottom: 0xDEE2E8, foreground: 0x1B2230, accent: 0x4F46E5),
+            "social_security": PaletteSpec(top: 0xEFF8F9, mid: 0xE2F2F4, bottom: 0xD3E9EC, foreground: 0x0E2A30, accent: 0x0891B2),
+            "household": PaletteSpec(top: 0xFBF6EC, mid: 0xF6EDDA, bottom: 0xF0E2C6, foreground: 0x2E2110, accent: 0xD97706),
+            "insurance": PaletteSpec(top: 0xF8F3FB, mid: 0xF1E6F6, bottom: 0xE8D8F0, foreground: 0x2A1830, accent: 0x9333EA),
+        ],
+        .colorblock: [
+            "id_card": PaletteSpec(top: 0xF2F7FC, mid: 0xE9F1FA, bottom: 0xDFE9F5, foreground: 0x12263E, accent: 0x2563EB),
+            "passport": PaletteSpec(top: 0xFBF4F2, mid: 0xF7EBE7, bottom: 0xF1DEDA, foreground: 0x2E1410, accent: 0xDC2626),
+            "driver_license": PaletteSpec(top: 0xF2F8F4, mid: 0xE7F2EA, bottom: 0xDBEBDF, foreground: 0x10291B, accent: 0x059669),
+            "bank_card": PaletteSpec(top: 0xF3F5F8, mid: 0xEAEDF0, bottom: 0xDFE3E9, foreground: 0x1B2230, accent: 0x4F46E5),
+            "social_security": PaletteSpec(top: 0xF0F9FA, mid: 0xE3F3F5, bottom: 0xD4EAED, foreground: 0x0E2A30, accent: 0x0891B2),
+            "household": PaletteSpec(top: 0xFCF7ED, mid: 0xF7EEDB, bottom: 0xF1E3C7, foreground: 0x2E2110, accent: 0xD97706),
+            "insurance": PaletteSpec(top: 0xF9F4FC, mid: 0xF2E7F7, bottom: 0xE9D9F1, foreground: 0x2A1830, accent: 0x9333EA),
+        ],
+        .colorlab: [
+            "id_card": PaletteSpec(top: 0xF2F2F2, mid: 0xF2F2F2, bottom: 0x405EB6, foreground: 0x141419, accent: 0x557EF2, stripe: 0xFE5417, bottomForeground: 0xFFFFFF),
+            "passport": PaletteSpec(top: 0xF2F2F2, mid: 0xF2F2F2, bottom: 0xB92C21, foreground: 0x141419, accent: 0xF73A2C, stripe: 0xB5DDFF, bottomForeground: 0xFFFFFF),
+            "driver_license": PaletteSpec(top: 0xF2F2F2, mid: 0xF2F2F2, bottom: 0xDDF977, foreground: 0x141419, accent: 0xDDF977, stripe: 0x02C062, bottomForeground: 0x141419),
+            "bank_card": PaletteSpec(top: 0xF2F2F2, mid: 0xF2F2F2, bottom: 0xA785FE, foreground: 0x141419, accent: 0xA785FE, stripe: 0xFAD3EE, bottomForeground: 0x141419),
+            "social_security": PaletteSpec(top: 0xF2F2F2, mid: 0xF2F2F2, bottom: 0x45B4FC, foreground: 0x141419, accent: 0x45B4FC, stripe: 0xE0F978, bottomForeground: 0x141419),
+            "household": PaletteSpec(top: 0xF2F2F2, mid: 0xF2F2F2, bottom: 0xFEE717, foreground: 0x141419, accent: 0xFEE717, stripe: 0xFFBB01, bottomForeground: 0x141419),
+            "insurance": PaletteSpec(top: 0xF2F2F2, mid: 0xF2F2F2, bottom: 0xFF7131, foreground: 0x141419, accent: 0xFF7131, stripe: 0xFFE71E, bottomForeground: 0x141419),
+        ],
+        .solid: [
+            "id_card": PaletteSpec(top: 0x405EB6, mid: 0x405EB6, bottom: 0x405EB6, foreground: 0xFFFFFF),
+            "passport": PaletteSpec(top: 0xB92C21, mid: 0xB92C21, bottom: 0xB92C21, foreground: 0xFFFFFF),
+            "driver_license": PaletteSpec(top: 0xDDF977, mid: 0xDDF977, bottom: 0xDDF977, foreground: 0x141419),
+            "bank_card": PaletteSpec(top: 0xA785FE, mid: 0xA785FE, bottom: 0xA785FE, foreground: 0x141419),
+            "social_security": PaletteSpec(top: 0x45B4FC, mid: 0x45B4FC, bottom: 0x45B4FC, foreground: 0x141419),
+            "household": PaletteSpec(top: 0xFEE717, mid: 0xFEE717, bottom: 0xFEE717, foreground: 0x141419),
+            "insurance": PaletteSpec(top: 0xFF7131, mid: 0xFF7131, bottom: 0xFF7131, foreground: 0x141419),
+        ],
+        .badge: [
+            "id_card": PaletteSpec(top: 0x009DFA, mid: 0x0AA0FB, bottom: 0x0FA2FB, foreground: 0x141419),
+            "passport": PaletteSpec(top: 0xBD1625, mid: 0xBD1625, bottom: 0xBD1625, foreground: 0xFFFA92),
+            "driver_license": PaletteSpec(top: 0x00721F, mid: 0x00721F, bottom: 0x00721F, foreground: 0xFFFFFF),
+            "bank_card": PaletteSpec(top: 0x2D388F, mid: 0x2D388F, bottom: 0x2D388F, foreground: 0xDED40D),
+            "social_security": PaletteSpec(top: 0x1A6690, mid: 0x1A6690, bottom: 0x1A6690, foreground: 0xFCF7FE),
+            "household": PaletteSpec(top: 0xFBE920, mid: 0xFBE920, bottom: 0xFBE920, foreground: 0x364400),
+            "insurance": PaletteSpec(top: 0x4C4BDA, mid: 0x4C4BDA, bottom: 0x4C4BDA, foreground: 0xFFFFFF),
+        ],
+        .vivid: [
+            "id_card": PaletteSpec(top: 0x1958AC, mid: 0x134787, bottom: 0x0D2C59, foreground: 0xFFFFFF),
+            "passport": PaletteSpec(top: 0xAB1515, mid: 0x891111, bottom: 0x620C0C, foreground: 0xFFFFFF),
+            "driver_license": PaletteSpec(top: 0x0D733B, mid: 0x09532B, bottom: 0x052D1A, foreground: 0xFFFFFF),
+            "bank_card": PaletteSpec(top: 0x38387D, mid: 0x29295C, bottom: 0x191937, foreground: 0xFFFFFF),
+            "social_security": PaletteSpec(top: 0x0F6D83, mid: 0x0B5364, bottom: 0x07333F, foreground: 0xFFFFFF),
+            "household": PaletteSpec(top: 0x925512, mid: 0x73400E, bottom: 0x4A2B09, foreground: 0xFFFFFF),
+            "insurance": PaletteSpec(top: 0x9926A0, mid: 0x741D7E, bottom: 0x551558, foreground: 0xFFFFFF),
+        ],
+        .light: [
+            "id_card": PaletteSpec(top: 0xB7D9F5, mid: 0x96C6EE, bottom: 0x82BAE9, foreground: 0x12263E),
+            "passport": PaletteSpec(top: 0xF8CDB4, mid: 0xF2B291, bottom: 0xEFAE88, foreground: 0x3D1F14),
+            "driver_license": PaletteSpec(top: 0xBCE3C2, mid: 0x9CD6AB, bottom: 0x82C997, foreground: 0x14301F),
+            "bank_card": PaletteSpec(top: 0xD2D7DF, mid: 0xB9C0CC, bottom: 0xACB4C4, foreground: 0x202634),
+            "social_security": PaletteSpec(top: 0xB5E4E7, mid: 0x90D5D9, bottom: 0x74C9D0, foreground: 0x0F2F33),
+            "household": PaletteSpec(top: 0xF6E0B2, mid: 0xEFCB8C, bottom: 0xE2B566, foreground: 0x33260E),
+            "insurance": PaletteSpec(top: 0xE7D2F6, mid: 0xD2ADE8, bottom: 0xCEA2E4, foreground: 0x2C1E3A),
+        ],
     ]
 
-    /// 内置类型 → 色相下标（与实验室映射一致）。
-    private static let builtinHueIndex: [String: Int] = [
-        "bank_card": 0,        // 紫
-        "driver_license": 2,   // 荧光黄绿
-        "id_card": 3,          // 亮蓝
-        "social_security": 4,  // 天蓝
-        "household": 5,        // 黄
-        "insurance": 6,        // 橙
-        "passport": 7,         // 亮红
+    /// 自定义类型配色池（customColorPalettes 原值，顺序即哈希取模顺序）：
+    /// 实验室/纯色 8 色、徽章 21 色、其余 12 色。
+    private static let customPoolSpecs: [CardColorTheme: [PaletteSpec]] = [
+        .wallet: [
+            PaletteSpec(top: 0x7A2E44, mid: 0x6E283D, bottom: 0x5E2235, foreground: 0xFFFFFF),
+            PaletteSpec(top: 0x2F5D36, mid: 0x295130, bottom: 0x224528, foreground: 0xFFFFFF),
+            PaletteSpec(top: 0x2E4A68, mid: 0x28425D, bottom: 0x223850, foreground: 0xFFFFFF),
+            PaletteSpec(top: 0x7A482C, mid: 0x6D4027, bottom: 0x633A24, foreground: 0xFFFFFF),
+            PaletteSpec(top: 0x2A5E5E, mid: 0x245252, bottom: 0x1E4646, foreground: 0xFFFFFF),
+            PaletteSpec(top: 0x575048, mid: 0x4E4740, bottom: 0x47413A, foreground: 0xFFFFFF),
+            PaletteSpec(top: 0x3A3E6A, mid: 0x33365D, bottom: 0x2E3155, foreground: 0xFFFFFF),
+            PaletteSpec(top: 0x7A5E22, mid: 0x6B521E, bottom: 0x5B461A, foreground: 0xFFFFFF),
+            PaletteSpec(top: 0x6E2F5E, mid: 0x622A53, bottom: 0x532347, foreground: 0xFFFFFF),
+            PaletteSpec(top: 0x5E5E2A, mid: 0x525225, bottom: 0x45451F, foreground: 0xFFFFFF),
+            PaletteSpec(top: 0x2A5E6E, mid: 0x245260, bottom: 0x1E4552, foreground: 0xFFFFFF),
+            PaletteSpec(top: 0x7E3A22, mid: 0x6F331E, bottom: 0x5F2C1A, foreground: 0xFFFFFF),
+        ],
+        .moonwhite: [
+            PaletteSpec(top: 0xFDF2F5, mid: 0xFBE9EF, bottom: 0xF6DCE4, foreground: 0x33121F, accent: 0xE11D48),
+            PaletteSpec(top: 0xF0F8F0, mid: 0xE4F1E2, bottom: 0xD6E9D2, foreground: 0x152B18, accent: 0x16A34A),
+            PaletteSpec(top: 0xF1F5FA, mid: 0xE5EDF5, bottom: 0xD8E4F0, foreground: 0x16283C, accent: 0x2563EB),
+            PaletteSpec(top: 0xFBF3ED, mid: 0xF7E7D8, bottom: 0xF0D9C2, foreground: 0x331E10, accent: 0xEA580C),
+            PaletteSpec(top: 0xEFF8F7, mid: 0xE0F2F0, bottom: 0xCFE9E6, foreground: 0x0F2A28, accent: 0x0D9488),
+            PaletteSpec(top: 0xF5F4F2, mid: 0xEDEBE7, bottom: 0xE2DDD6, foreground: 0x26221D, accent: 0xB45309),
+            PaletteSpec(top: 0xF1F2FC, mid: 0xE4E6FA, bottom: 0xD5D9F7, foreground: 0x1A1C38, accent: 0x4F46E5),
+            PaletteSpec(top: 0xFBF7E9, mid: 0xF6EDCE, bottom: 0xEFE0B4, foreground: 0x33270A, accent: 0xF59E0B),
+            PaletteSpec(top: 0xFAF1F7, mid: 0xF5E4F0, bottom: 0xEDD2E4, foreground: 0x30142A, accent: 0xC026D3),
+            PaletteSpec(top: 0xF6F7EA, mid: 0xEDF0D3, bottom: 0xE0E4BC, foreground: 0x2A2E0E, accent: 0x65A30D),
+            PaletteSpec(top: 0xEFF8FA, mid: 0xDFF1F5, bottom: 0xCBE7EE, foreground: 0x0F2830, accent: 0x0891B2),
+            PaletteSpec(top: 0xFBF2EE, mid: 0xF7E4DC, bottom: 0xF0D3C6, foreground: 0x33180E, accent: 0xDC2626),
+        ],
+        .colorblock: [
+            PaletteSpec(top: 0xFEF3F6, mid: 0xFCE9F0, bottom: 0xF7DCE5, foreground: 0x33121F, accent: 0xE11D48),
+            PaletteSpec(top: 0xF1F9F1, mid: 0xE5F2E3, bottom: 0xD7EAD3, foreground: 0x152B18, accent: 0x16A34A),
+            PaletteSpec(top: 0xF2F6FB, mid: 0xE6EEF6, bottom: 0xD9E5F1, foreground: 0x16283C, accent: 0x2563EB),
+            PaletteSpec(top: 0xFCF4EE, mid: 0xF8E8D9, bottom: 0xF1DAC3, foreground: 0x331E10, accent: 0xEA580C),
+            PaletteSpec(top: 0xF0F9F8, mid: 0xE1F3F1, bottom: 0xD0EAE7, foreground: 0x0F2A28, accent: 0x0D9488),
+            PaletteSpec(top: 0xF6F5F3, mid: 0xEEECE8, bottom: 0xE3DED7, foreground: 0x26221D, accent: 0xB45309),
+            PaletteSpec(top: 0xF2F3FD, mid: 0xE5E7FB, bottom: 0xD6DAF8, foreground: 0x1A1C38, accent: 0x4F46E5),
+            PaletteSpec(top: 0xFCF8EA, mid: 0xF7EECF, bottom: 0xF0E1B5, foreground: 0x33270A, accent: 0xF59E0B),
+            PaletteSpec(top: 0xFBF2F8, mid: 0xF6E5F1, bottom: 0xEED3E5, foreground: 0x30142A, accent: 0xC026D3),
+            PaletteSpec(top: 0xF7F8EB, mid: 0xEEF1D4, bottom: 0xE1E5BD, foreground: 0x2A2E0E, accent: 0x65A30D),
+            PaletteSpec(top: 0xF0F9FB, mid: 0xE0F2F6, bottom: 0xCCE8EF, foreground: 0x0F2830, accent: 0x0891B2),
+            PaletteSpec(top: 0xFCF3EF, mid: 0xF8E5DD, bottom: 0xF1D4C7, foreground: 0x33180E, accent: 0xDC2626),
+        ],
+        .colorlab: [
+            PaletteSpec(top: 0xF2F2F2, mid: 0xF2F2F2, bottom: 0xA785FE, foreground: 0x141419, accent: 0xA785FE, stripe: 0xFAD3EE, bottomForeground: 0x141419),
+            PaletteSpec(top: 0xF2F2F2, mid: 0xF2F2F2, bottom: 0xFF7BB5, foreground: 0x141419, accent: 0xFF7BB5, stripe: 0x179350, bottomForeground: 0x141419),
+            PaletteSpec(top: 0xF2F2F2, mid: 0xF2F2F2, bottom: 0xDDF977, foreground: 0x141419, accent: 0xDDF977, stripe: 0x02C062, bottomForeground: 0x141419),
+            PaletteSpec(top: 0xF2F2F2, mid: 0xF2F2F2, bottom: 0x405EB6, foreground: 0x141419, accent: 0x557EF2, stripe: 0xFE5417, bottomForeground: 0xFFFFFF),
+            PaletteSpec(top: 0xF2F2F2, mid: 0xF2F2F2, bottom: 0x45B4FC, foreground: 0x141419, accent: 0x45B4FC, stripe: 0xE0F978, bottomForeground: 0x141419),
+            PaletteSpec(top: 0xF2F2F2, mid: 0xF2F2F2, bottom: 0xFEE717, foreground: 0x141419, accent: 0xFEE717, stripe: 0xFFBB01, bottomForeground: 0x141419),
+            PaletteSpec(top: 0xF2F2F2, mid: 0xF2F2F2, bottom: 0xFF7131, foreground: 0x141419, accent: 0xFF7131, stripe: 0xFFE71E, bottomForeground: 0x141419),
+            PaletteSpec(top: 0xF2F2F2, mid: 0xF2F2F2, bottom: 0xB92C21, foreground: 0x141419, accent: 0xF73A2C, stripe: 0xB5DDFF, bottomForeground: 0xFFFFFF),
+        ],
+        .solid: [
+            PaletteSpec(top: 0xA785FE, mid: 0xA785FE, bottom: 0xA785FE, foreground: 0x141419),
+            PaletteSpec(top: 0xFF7BB5, mid: 0xFF7BB5, bottom: 0xFF7BB5, foreground: 0x141419),
+            PaletteSpec(top: 0xDDF977, mid: 0xDDF977, bottom: 0xDDF977, foreground: 0x141419),
+            PaletteSpec(top: 0x405EB6, mid: 0x405EB6, bottom: 0x405EB6, foreground: 0xFFFFFF),
+            PaletteSpec(top: 0x45B4FC, mid: 0x45B4FC, bottom: 0x45B4FC, foreground: 0x141419),
+            PaletteSpec(top: 0xFEE717, mid: 0xFEE717, bottom: 0xFEE717, foreground: 0x141419),
+            PaletteSpec(top: 0xFF7131, mid: 0xFF7131, bottom: 0xFF7131, foreground: 0x141419),
+            PaletteSpec(top: 0xB92C21, mid: 0xB92C21, bottom: 0xB92C21, foreground: 0xFFFFFF),
+        ],
+        .badge: [
+            PaletteSpec(top: 0xEFF0FA, mid: 0xEFF0FA, bottom: 0xEFF0FA, foreground: 0x141419),
+            PaletteSpec(top: 0x009DFA, mid: 0x0AA0FB, bottom: 0x0FA2FB, foreground: 0x141419),
+            PaletteSpec(top: 0xFBE920, mid: 0xFBE920, bottom: 0xFBE920, foreground: 0x364400),
+            PaletteSpec(top: 0xC5D6E4, mid: 0xC5D6E4, bottom: 0xC5D6E4, foreground: 0x141419),
+            PaletteSpec(top: 0x00721F, mid: 0x00721F, bottom: 0x00721F, foreground: 0xFFFFFF),
+            PaletteSpec(top: 0x1A6690, mid: 0x1A6690, bottom: 0x1A6690, foreground: 0xFCF7FE),
+            PaletteSpec(top: 0xB5B300, mid: 0xB5B300, bottom: 0xB5B300, foreground: 0x08262F),
+            PaletteSpec(top: 0xE7C6F1, mid: 0xE7C6F1, bottom: 0xE7C6F1, foreground: 0x141419),
+            PaletteSpec(top: 0x4C4BDA, mid: 0x4C4BDA, bottom: 0x4C4BDA, foreground: 0xFFFFFF),
+            PaletteSpec(top: 0x2D388F, mid: 0x2D388F, bottom: 0x2D388F, foreground: 0xDED40D),
+            PaletteSpec(top: 0xBD1625, mid: 0xBD1625, bottom: 0xBD1625, foreground: 0xFFFA92),
+            PaletteSpec(top: 0xE9E47A, mid: 0xE9E47A, bottom: 0xE9E47A, foreground: 0x6C2E08),
+            PaletteSpec(top: 0x0095E9, mid: 0x0A9BEB, bottom: 0x0FA2FB, foreground: 0x141419),
+            PaletteSpec(top: 0xF4DF00, mid: 0xF4DF00, bottom: 0xF4DF00, foreground: 0x141419),
+            PaletteSpec(top: 0xAD3A1D, mid: 0xAD3A1D, bottom: 0xAD3A1D, foreground: 0xFFFFFF),
+            PaletteSpec(top: 0x82259E, mid: 0x82259E, bottom: 0x82259E, foreground: 0xFFFFFF),
+            PaletteSpec(top: 0x276B20, mid: 0x276B20, bottom: 0x276B20, foreground: 0xFFFFFF),
+            PaletteSpec(top: 0x379EFB, mid: 0x379EFB, bottom: 0x379EFB, foreground: 0x141419),
+            PaletteSpec(top: 0xFF7131, mid: 0xFF7131, bottom: 0xFF7131, foreground: 0x141419),
+            PaletteSpec(top: 0xFAD3EE, mid: 0xFAD3EE, bottom: 0xFAD3EE, foreground: 0x141419),
+            PaletteSpec(top: 0xB5DDFF, mid: 0xB5DDFF, bottom: 0xB5DDFF, foreground: 0x141419),
+        ],
+        .vivid: [
+            PaletteSpec(top: 0x891634, mid: 0x6D122A, bottom: 0x500D20, foreground: 0xFFFFFF),
+            PaletteSpec(top: 0x187329, mid: 0x125527, bottom: 0x0B351B, foreground: 0xFFFFFF),
+            PaletteSpec(top: 0x154383, mid: 0x113169, bottom: 0x0C224B, foreground: 0xFFFFFF),
+            PaletteSpec(top: 0x9B4319, mid: 0x7C3414, bottom: 0x59250F, foreground: 0xFFFFFF),
+            PaletteSpec(top: 0x136C73, mid: 0x0F545C, bottom: 0x0A3A3F, foreground: 0xFFFFFF),
+            PaletteSpec(top: 0x6C563A, mid: 0x55442E, bottom: 0x3C3020, foreground: 0xFFFFFF),
+            PaletteSpec(top: 0x14199F, mid: 0x10157E, bottom: 0x0B105B, foreground: 0xFFFFFF),
+            PaletteSpec(top: 0x7D6014, mid: 0x624910, bottom: 0x42310B, foreground: 0xFFFFFF),
+            PaletteSpec(top: 0x7D1863, mid: 0x61134F, bottom: 0x440D39, foreground: 0xFFFFFF),
+            PaletteSpec(top: 0x676711, mid: 0x4E4E0D, bottom: 0x313108, foreground: 0xFFFFFF),
+            PaletteSpec(top: 0x12697B, mid: 0x0E5261, bottom: 0x0A3844, foreground: 0xFFFFFF),
+            PaletteSpec(top: 0x913615, mid: 0x732A10, bottom: 0x501E0B, foreground: 0xFFFFFF),
+        ],
+        .light: [
+            PaletteSpec(top: 0xF8D2DA, mid: 0xF2B2C0, bottom: 0xE88FA5, foreground: 0x3A1420),
+            PaletteSpec(top: 0xD2E4C4, mid: 0xB5D4A2, bottom: 0x9CC78B, foreground: 0x1E2F16),
+            PaletteSpec(top: 0xC6D2E8, mid: 0xA6B8D8, bottom: 0x9DB0D4, foreground: 0x1B2438),
+            PaletteSpec(top: 0xF5D3B2, mid: 0xEDB988, bottom: 0xE4A973, foreground: 0x381E0F),
+            PaletteSpec(top: 0xBAE6E2, mid: 0x93D6CF, bottom: 0x6FC6BA, foreground: 0x0F2B28),
+            PaletteSpec(top: 0xDDD8CD, mid: 0xC8BFB1, bottom: 0xC0B6A6, foreground: 0x2A251F),
+            PaletteSpec(top: 0xCDCFEF, mid: 0xAFB2E4, bottom: 0xA9ACE2, foreground: 0x1A1C3A),
+            PaletteSpec(top: 0xF5E4B2, mid: 0xEDD28A, bottom: 0xE0BE67, foreground: 0x33270C),
+            PaletteSpec(top: 0xFBE7C9, mid: 0xF5CF9E, bottom: 0xEDBE7E, foreground: 0x3A2410),
+            PaletteSpec(top: 0xE9D9F7, mid: 0xDCC0EE, bottom: 0xCDA9E5, foreground: 0x2E1B40),
+            PaletteSpec(top: 0xC2DFF8, mid: 0xA5CCF0, bottom: 0x8FBFEB, foreground: 0x12283F),
+            PaletteSpec(top: 0xF7EFB9, mid: 0xF0DF8E, bottom: 0xE3CB66, foreground: 0x33290B),
+        ],
     ]
 
-    private static func hue(for typeId: String) -> Hue {
-        if let index = builtinHueIndex[typeId] {
-            return hues[index]
+    private static func layout(for theme: CardColorTheme) -> CardPaletteLayout {
+        switch theme {
+        case .colorlab: return .colorlab
+        case .colorblock: return .colorblock
+        default: return .gradient
         }
-        // 自定义类型哈希取色：与 Dart codeUnits（UTF-16 码元）逐字一致。
+    }
+
+    private static func palette(spec: PaletteSpec, theme: CardColorTheme) -> CardPalette {
+        CardPalette(
+            theme: theme,
+            top: Color(hex: spec.top),
+            mid: Color(hex: spec.mid),
+            bottom: Color(hex: spec.bottom),
+            foreground: Color(hex: spec.foreground),
+            accentColor: spec.accent.map { Color(hex: $0) },
+            stripeColor: spec.stripe.map { Color(hex: $0) },
+            bottomForegroundColor: spec.bottomForeground.map { Color(hex: $0) },
+            layout: layout(for: theme))
+    }
+
+    /// 与 Dart codeUnits（UTF-16 码元）逐字一致的哈希：
+    /// hash = 7; hash = (hash * 31 + unit) & 0x7fffffff。
+    private static func stableHash(_ typeId: String) -> Int {
         var hash = 7
         for unit in typeId.utf16 {
             hash = (hash * 31 + Int(unit)) & 0x7fffffff
         }
-        return hues[hash % hues.count]
+        return hash
     }
 
-    /// 指定主题下某类型的配色。
+    /// 指定主题下某类型的配色（Flutter gradientForType 口径）：
+    /// 内置 7 类型查表，自定义类型按 id 哈希从该主题池取模。
     static func palette(for typeId: String, theme: CardColorTheme) -> CardPalette {
-        let hue = hue(for: typeId)
-        let accent = Color(hex: hue.accent)
-        let stripe = Color(hex: hue.stripe)
-        let bottomForeground: Color = hue.bottomForegroundWhite ? .white : darkText
-
-        switch theme {
-        case .colorlab:
-            return CardPalette(top: labTop, stripe: stripe,
-                               bottom: Color(hex: hue.bottom),
-                               foreground: darkText,
-                               bottomForeground: bottomForeground,
-                               accent: accent, mid: labTop, layout: .colorlab)
-        case .solid:
-            // 实验室大色块色做整张纯色，字色沿用大色块字色。
-            let solid = Color(hex: hue.bottom)
-            return CardPalette(top: solid, stripe: stripe, bottom: solid,
-                               foreground: bottomForeground,
-                               bottomForeground: bottomForeground,
-                               accent: accent, mid: solid, layout: .gradient)
-        case .wallet:
-            return CardPalette(top: Color(hex: hue.walletTop), stripe: accent,
-                               bottom: Color(hex: hue.walletBottom),
-                               foreground: .white, bottomForeground: .white,
-                               accent: accent, mid: Color(hex: hue.walletBottom),
-                               layout: .gradient)
-        case .vivid:
-            return CardPalette(top: Color(hex: hue.vividTop), stripe: accent,
-                               bottom: Color(hex: hue.vividBottom),
-                               foreground: .white, bottomForeground: .white,
-                               accent: accent, mid: Color(hex: hue.vividBottom),
-                               layout: .gradient)
-        case .light:
-            return CardPalette(top: Color(hex: hue.lightTop), stripe: accent,
-                               bottom: Color(hex: hue.lightBottom),
-                               foreground: darkText, bottomForeground: darkText,
-                               accent: accent, mid: Color(hex: hue.lightBottom),
-                               layout: .gradient)
-        case .badge:
-            let flat = Color(hex: hue.badge)
-            let fg: Color = hue.badgeForegroundWhite ? .white : darkText
-            return CardPalette(top: flat, stripe: stripe, bottom: flat,
-                               foreground: fg, bottomForeground: fg,
-                               accent: accent, mid: flat, layout: .gradient)
-        case .moonwhite:
-            // 近白卡面深字，饱和亮色只作点缀（stripe/accent）。
-            return CardPalette(top: Color(hex: 0xFFFFFF), stripe: accent,
-                               bottom: Color(hex: 0xF1F5F9),
-                               foreground: darkText, bottomForeground: darkText,
-                               accent: accent, mid: Color(hex: 0xF8FAFC),
-                               layout: .gradient)
-        case .colorblock:
-            // 近白卡面 + 左侧大色块；未接版式时下部色块即 accent 色。
-            return CardPalette(top: Color(hex: 0xFFFFFF), stripe: accent,
-                               bottom: accent,
-                               foreground: darkText,
-                               bottomForeground: bottomForeground,
-                               accent: accent, mid: Color(hex: 0xFFFFFF),
-                               layout: .colorblock)
+        if let spec = builtinSpecs[theme]?[typeId] {
+            return palette(spec: spec, theme: theme)
         }
+        let pool = customPoolSpecs[theme] ?? []
+        precondition(!pool.isEmpty, "配色池为空：\(theme.rawValue)")
+        return palette(spec: pool[stableHash(typeId) % pool.count], theme: theme)
     }
 
-    /// 当前主题下某类型的配色（CardView 现有调用处不变，自动跟随主题）。
+    /// 当前主题下某类型的配色（读 CardThemeStore.shared，与设置页同一来源）。
     static func palette(for typeId: String) -> CardPalette {
         palette(for: typeId, theme: CardThemeStore.shared.theme)
     }
 
-    /// 设置页主题预览色块：id_card/passport/driver_license/insurance 四型 accent。
+    /// 设置页主题预览色块（Flutter themeSwatches 口径）：
+    /// 身份证/护照/驾驶证/保险四型的 accent ?? top。
     static func themeSwatches(for theme: CardColorTheme) -> [Color] {
         ["id_card", "passport", "driver_license", "insurance"].map {
             palette(for: $0, theme: theme).accent
+        }
+    }
+
+    // MARK: 徽章亮色小碎片（Flutter badgeConfettiForType 原值）
+
+    /// 五枚碎片排版（各档共用位置）：(x, y, angle)。
+    private static let badgeConfettiLayout: [(x: Double, y: Double, angle: Double)] = [
+        (0.88, 0.30, 0.0),
+        (0.07, 0.44, 18.0),
+        (0.93, 0.56, -8.0),
+        (0.16, 0.72, 0.0),
+        (0.72, 0.74, 12.0),
+    ]
+
+    private static let badgeConfettiShapes: [BadgeConfettiShape] = [
+        .dot, .tile, .wave, .loop,
+    ]
+
+    private static let badgeConfettiTypeOrder = [
+        "id_card", "passport", "driver_license", "bank_card",
+        "social_security", "household_register", "insurance",
+    ]
+
+    private static let badgeConfettiColors: [String: [UInt]] = [
+        "id_card": [0xFFFFFF, 0xF4DF00, 0xB5DDFF, 0x82259E, 0x338729],
+        "passport": [0xFAD3EE, 0xB5DDFF, 0x0095E9, 0xFF7131, 0xFFFFFF],
+        "driver_license": [0xF4DF00, 0xB5DDFF, 0xFFFFFF, 0xF4DF00, 0x0095E9],
+        "bank_card": [0xE64E25, 0x338729, 0xFF7131, 0xFAD3EE, 0xF4DF00],
+        "social_security": [0x0095E9, 0xF4DF00, 0xFAD3EE, 0x379EFB, 0xFFFFFF],
+        "household_register": [0x82259E, 0x338729, 0x82259E, 0xE64E25, 0x0095E9],
+        "insurance": [0xFFFFFF, 0xB5DDFF, 0x379EFB, 0xFFFFFF, 0xB5DDFF],
+    ]
+
+    /// 每种证件 5 枚碎片：形状按槽位轮换（槽 4 与槽 0 同形，
+    /// 起始偏移按类型轮换），大小跟形状走（圆点 11/方块 15/
+    /// 波浪 26/弯钩 14）。户口本 typeId household 归一到
+    /// household_register（Flutter 同口径）。
+    /// 自定义类型：Flutter 用 Dart String.hashCode 取色组/偏移，
+    /// 该值实现相关、无法逐值复刻，这里用与配色池相同的稳定哈希
+    /// 代替（同一 id 恒定不变，内置 7 类型不受影响）。
+    static func badgeConfetti(for typeId: String) -> [BadgeConfettiPiece] {
+        let key = typeId == "household" ? "household_register" : typeId
+        let orderedKeys = badgeConfettiTypeOrder
+        let colors: [UInt]
+        if let own = badgeConfettiColors[key] {
+            colors = own
+        } else {
+            let fallbackKey = orderedKeys[stableHash(key) % orderedKeys.count]
+            colors = badgeConfettiColors[fallbackKey] ?? []
+        }
+        let shapeOffset: Int
+        if let index = orderedKeys.firstIndex(of: key) {
+            shapeOffset = index
+        } else {
+            shapeOffset = stableHash(key) % badgeConfettiShapes.count
+        }
+        return badgeConfettiLayout.enumerated().map { index, slot in
+            let shape = badgeConfettiShapes[(index + shapeOffset) % badgeConfettiShapes.count]
+            let size: Double
+            switch shape {
+            case .dot: size = 11
+            case .tile: size = 15
+            case .wave: size = 26
+            case .loop: size = 14
+            }
+            return BadgeConfettiPiece(
+                color: Color(hex: colors[index]),
+                x: slot.x, y: slot.y, size: size,
+                angleDegrees: slot.angle, shape: shape)
         }
     }
 }
@@ -1186,8 +1361,10 @@ func cardSubtitle(for doc: DocumentRecord, memberName: String?) -> String {
     return base
 }
 
-/// 「复制信息」文本：按重要复制键顺序，每行「标签：值」，空值跳过。
-/// 号码键标签固定「证件号码」、值取 doc.number；期限键取格式化期限范围。
+/// 「复制信息」文本：按重要复制键顺序，每行「标签：值」，空值跳过；
+/// 全部为空返回空串（调用方不复制、无提示）。号码键标签固定
+/// 「证件号码」、值取 doc.number；期限键取格式化期限范围，两边都缺
+/// 时为「未填写」照样成行（见下）。
 func copyKeyInfoText(for doc: DocumentRecord) -> String {
     let keys = Schemas.keyCopyKeys(for: doc.typeId)
     let numberKey = Schemas.numberKey(for: doc.typeId)
@@ -1219,10 +1396,9 @@ func copyKeyInfoText(for doc: DocumentRecord) -> String {
                     value = "长期"
                 }
             } else {
-                let range = formatPeriodRange(start: start, end: doc.expiryDate)
-                if range != "未填写" {
-                    value = range
-                }
+                // 怪癖照抄：期限两边都缺时值为「未填写」非空，
+                // 会复制出「有效期限：未填写」（保险「保险期：未填写」）一行。
+                value = formatPeriodRange(start: start, end: doc.expiryDate)
             }
         } else if key == "number" && numberKey == nil {
             // 自定义类型通用号码：退到核心号码。

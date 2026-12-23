@@ -1,7 +1,6 @@
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
-import SQLite3
 
 // MARK: - 设置页
 
@@ -25,6 +24,9 @@ struct SettingsView: View {
     @State private var alertMessage = ""
     @State private var showAlert = false
     @State private var toast: String?
+    /// 备份导出/导入等待框文案（「正在导出备份…」/「正在导入备份…」），
+    /// 非 nil 时全屏遮罩拦截操作，重活在后台队列执行不假死。
+    @State private var busyText: String?
 
     private var hiddenCount: Int {
         store.documents.filter { $0.hidden && $0.deletedAt == nil }.count
@@ -58,6 +60,17 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             List {
+                if let databaseError = store.databaseError {
+                    Section {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("数据库打开失败")
+                                .foregroundStyle(.red)
+                            Text(databaseError)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
                 Section("安全") {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("应用锁")
@@ -116,7 +129,7 @@ struct SettingsView: View {
                         }
                     }
                     .onChange(of: reminderEnabled) { enabled in
-                        UserDefaults.standard.set(enabled, forKey: ReminderService.enabledKey)
+                        ReminderService.setEnabled(enabled)
                         if enabled { ReminderService.requestAuthorization() }
                         ReminderService.rescheduleAll(store: store)
                     }
@@ -221,12 +234,9 @@ struct SettingsView: View {
                                 .buttonStyle(.borderless)
                                 .accessibilityLabel("重命名")
                                 Button(role: .destructive) {
-                                    // 类型下有证件（含已隐藏/最近删除）不可删。
-                                    if store.documents.contains(where: { $0.typeId == type.id }) {
-                                        showToast("该类型下还有证件，无法删除")
-                                    } else {
-                                        deleteTypeTarget = type
-                                    }
+                                    // Flutter 口径：先弹确认，确认后再校验
+                                    // 类型下是否还有证件（Store 判定）。
+                                    deleteTypeTarget = type
                                 } label: {
                                     Image(systemName: "trash")
                                 }
@@ -276,6 +286,28 @@ struct SettingsView: View {
                 }
             }
             .navigationTitle("设置")
+            .navigationBarBackButtonHidden(busyText != nil)
+            .onAppear {
+                // 计数前先清理过期最近删除（Flutter 设置页计数口径），
+                // 从子页返回时同样刷新。
+                store.purgeExpiredTrash()
+            }
+            .overlay {
+                if let busyText {
+                    ZStack {
+                        Color.black.opacity(0.25)
+                            .ignoresSafeArea()
+                        VStack(spacing: 12) {
+                            ProgressView()
+                            Text(busyText)
+                                .font(.subheadline)
+                        }
+                        .padding(24)
+                        .background(RoundedRectangle(cornerRadius: 16)
+                            .fill(Color(.systemBackground)))
+                    }
+                }
+            }
             .overlay(alignment: .bottom) {
                 if let toast {
                     Text(toast)
@@ -289,7 +321,12 @@ struct SettingsView: View {
             }
             .sheet(isPresented: $showExporter) {
                 if let exportURL {
-                    SettingsActivitySheet(items: [exportURL])
+                    SettingsActivitySheet(url: exportURL) {
+                        // 分享结束（无论是否真发出）删临时 zip 并提示。
+                        try? FileManager.default.removeItem(at: exportURL)
+                        self.exportURL = nil
+                        showToast("备份已分享，临时文件已删除")
+                    }
                 }
             }
             .fileImporter(isPresented: $showImporter, allowedContentTypes: [.zip]) { result in
@@ -299,7 +336,12 @@ struct SettingsView: View {
                 get: { pendingImport != nil },
                 set: { if !$0 { pendingImport = nil } }
             )) {
-                Button("取消", role: .cancel) { pendingImport = nil }
+                Button("取消", role: .cancel) {
+                    if let pending = pendingImport {
+                        try? FileManager.default.removeItem(at: pending.url)
+                    }
+                    pendingImport = nil
+                }
                 Button("导入并覆盖", role: .destructive) {
                     if let pending = pendingImport {
                         pendingImport = nil
@@ -341,8 +383,7 @@ struct SettingsView: View {
                         let name = String(renameText
                             .trimmingCharacters(in: .whitespacesAndNewlines).prefix(10))
                         if !name.isEmpty && name != target.name {
-                            if SettingsDatabase.renameType(store: store, id: target.id, name: name) {
-                                store.reload()
+                            if store.renameCustomType(id: target.id, name: name) {
                                 showToast("已重命名为「\(name)」")
                             } else {
                                 showToast("重命名失败，请重试")
@@ -361,12 +402,12 @@ struct SettingsView: View {
                 Button("取消", role: .cancel) { deleteTypeTarget = nil }
                 Button("删除", role: .destructive) {
                     if let target = deleteTypeTarget {
-                        if store.documents.contains(where: { $0.typeId == target.id }) {
-                            showToast("该类型下还有证件，无法删除")
-                        } else if SettingsDatabase.deleteType(store: store, id: target.id) {
-                            store.reload()
+                        switch store.deleteCustomType(id: target.id) {
+                        case .deleted:
                             showToast("已删除类型「\(target.name)」")
-                        } else {
+                        case .hasDocuments:
+                            showToast("该类型下还有证件，无法删除")
+                        case .failed:
                             showToast("删除失败，请重试")
                         }
                     }
@@ -398,58 +439,109 @@ struct SettingsView: View {
         }
     }
 
-    /// 删除全部数据：取消提醒 + 清证件/照片/自定义类型 + 删照片与原 PDF 文件。
-    /// 应用锁（PIN/面容 ID 开关）与成员不受影响。
+    /// 删除全部数据（Flutter 口径）：取消提醒 + Store 清证件/照片/
+    /// 成员/自定义类型并删照片与原 PDF 文件；内置类型保留、清后
+    /// 成员为空（不立即重种）。应用锁（PIN/面容 ID 开关）不受影响。
+    /// 确认文案与 Flutter 逐字一致（原文未提成员，照抄不增字）。
     private func deleteAllData() {
         ReminderService.cancelAll()
-        let ok = SettingsDatabase.deleteAllData(store: store)
-        store.reload()
+        let ok = store.deleteAllData()
         showToast(ok ? "已删除全部数据" : "删除失败，请重试")
     }
 
+    /// 导出：等待框「正在导出备份…」，打包在后台队列执行，
+    /// 完成后弹系统分享菜单（subject「证件夹夹备份」）。
     private func exportBackup() {
-        do {
-            exportURL = try BackupService.exportBackup(store: store, appVersion: bundleVersion)
-            showExporter = true
-        } catch {
-            showError(title: "导出备份失败", error: error)
+        guard busyText == nil else { return }
+        if bundleVersion.isEmpty {
+            alertTitle = "导出备份失败"
+            alertMessage = "读不到应用版本号，请重试。"
+            showAlert = true
+            return
+        }
+        busyText = "正在导出备份…"
+        let store = self.store
+        let version = bundleVersion
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                let url = try BackupService.exportBackup(
+                    store: store, appVersion: version)
+                DispatchQueue.main.async {
+                    busyText = nil
+                    exportURL = url
+                    showExporter = true
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    busyText = nil
+                    showError(title: "导出备份失败", error: error)
+                }
+            }
         }
     }
 
+    /// 选文件后：后台拷到临时目录并校验（等待框「正在导入备份…」）。
+    /// 导入的是这份收到的副本：成功后 BackupService 删除它，
+    /// 用户在「文件」里的原备份不受影响；取消确认也删副本。
     private func handleImportSelection(_ result: Result<URL, Error>) {
         switch result {
         case .failure(let error):
             showError(title: "无法导入这个备份", error: error)
         case .success(let url):
-            let scoped = url.startAccessingSecurityScopedResource()
-            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            do {
-                let manifest = try BackupService.inspect(url: url)
-                if store.documents.isEmpty {
-                    performImport(url: url)
-                } else {
-                    // 拷到临时目录，确认弹窗期间文件选择器的安全域可能失效
-                    let copy = FileManager.default.temporaryDirectory
-                        .appendingPathComponent("import-\(UUID().uuidString).zip")
-                    try? FileManager.default.copyItem(at: url, to: copy)
-                    pendingImport = (url: copy, manifest: manifest)
+            guard busyText == nil else { return }
+            busyText = "正在导入备份…"
+            let store = self.store
+            DispatchQueue.global(qos: .userInitiated).async {
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                let copy = FileManager.default.temporaryDirectory
+                    .appendingPathComponent(
+                        "import-\(UUID().uuidString.lowercased()).zip")
+                do {
+                    try FileManager.default.copyItem(at: url, to: copy)
+                    let manifest = try BackupService.inspect(url: copy)
+                    DispatchQueue.main.async {
+                        if store.documents.isEmpty {
+                            performImport(url: copy)
+                        } else {
+                            busyText = nil
+                            pendingImport = (url: copy, manifest: manifest)
+                        }
+                    }
+                } catch {
+                    try? FileManager.default.removeItem(at: copy)
+                    DispatchQueue.main.async {
+                        busyText = nil
+                        showError(title: "无法导入这个备份", error: error)
+                    }
                 }
-            } catch {
-                showError(title: "无法导入这个备份", error: error)
             }
         }
     }
 
+    /// 导入：等待框「正在导入备份…」，整库替换在后台队列执行；
+    /// 成功后收到的 zip 已被 BackupService 删除，按新库重排提醒。
     private func performImport(url: URL) {
-        let scoped = url.startAccessingSecurityScopedResource()
-        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        do {
-            let result = try BackupService.importBackup(url: url, store: store)
-            store.reload()
-            ReminderService.rescheduleAll(store: store)
-            showToast("已导入 \(result.documents) 张证件")
-        } catch {
-            showError(title: "导入备份失败", error: error)
+        busyText = "正在导入备份…"
+        let store = self.store
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                let result = try BackupService.importBackup(url: url, store: store)
+                DispatchQueue.main.async {
+                    busyText = nil
+                    store.reload()
+                    ReminderService.rescheduleAll(store: store)
+                    showToast("已导入 \(result.documents) 张证件")
+                }
+            } catch {
+                // 失败保留原备份供重试，临时副本删掉不累积。
+                try? FileManager.default.removeItem(at: url)
+                DispatchQueue.main.async {
+                    busyText = nil
+                    store.reload()
+                    showError(title: "导入备份失败", error: error)
+                }
+            }
         }
     }
 
@@ -471,13 +563,50 @@ struct SettingsView: View {
     }
 }
 
-/// 系统分享菜单（文件内私有）。
+/// 系统分享菜单（文件内私有）：subject「证件夹夹备份」，
+/// 分享结束回调（无论是否真发出/取消）由调用方删临时 zip。
 private struct SettingsActivitySheet: UIViewControllerRepresentable {
-    let items: [Any]
+    let url: URL
+    let onFinish: () -> Void
+
     func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: items, applicationActivities: nil)
+        let controller = UIActivityViewController(
+            activityItems: [BackupShareItemSource(url: url)],
+            applicationActivities: nil)
+        controller.completionWithItemsHandler = { _, _, _, _ in
+            onFinish()
+        }
+        return controller
     }
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+
+/// 分享条目源：文件 URL + subject「证件夹夹备份」
+/// （邮件等渠道用作主题，Flutter share_plus subject 口径）。
+private final class BackupShareItemSource: NSObject, UIActivityItemSource {
+    private let url: URL
+
+    init(url: URL) {
+        self.url = url
+        super.init()
+    }
+
+    func activityViewControllerPlaceholderItem(
+        _ activityViewController: UIActivityViewController) -> Any {
+        return url
+    }
+
+    func activityViewController(
+        _ activityViewController: UIActivityViewController,
+        itemForActivityType activityType: UIActivity.ActivityType?) -> Any? {
+        return url
+    }
+
+    func activityViewController(
+        _ activityViewController: UIActivityViewController,
+        subjectForActivityType activityType: UIActivity.ActivityType?) -> String {
+        return "证件夹夹备份"
+    }
 }
 
 // MARK: - 小卡片列表行（文件内私有）
@@ -549,13 +678,6 @@ struct MembersView: View {
                             }
                         }
                         Spacer()
-                        if member.isPrimary {
-                            Text("主成员")
-                                .font(.caption2)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(Capsule().fill(Color.secondary.opacity(0.15)))
-                        }
                     }
                 }
             }
@@ -610,11 +732,8 @@ struct HiddenView: View {
             } else {
                 ForEach(hiddenDocs, id: \.id) { doc in
                     HStack {
-                        NavigationLink {
-                            DocumentDetailView(documentId: doc.id, store: store)
-                        } label: {
-                            SettingsDocRow(doc: doc, store: store)
-                        }
+                        // 已隐藏行不可点进详情（Flutter 口径），只能取消隐藏。
+                        SettingsDocRow(doc: doc, store: store)
                         Button("取消隐藏") {
                             store.setHidden(id: doc.id, hidden: false)
                             showToast("已恢复到首页")
@@ -667,7 +786,7 @@ struct TrashView: View {
         List {
             if trashDocs.isEmpty {
                 VStack(spacing: 6) {
-                    Text("暂无删除的卡片").font(.headline)
+                    Text("最近删除为空").font(.headline)
                     Text("删除的卡片会在这里保留 30 天，逾期自动彻底删除")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
@@ -755,83 +874,3 @@ struct TrashView: View {
     }
 }
 
-// MARK: - 设置页直写数据库（Store 未提供改名/删类型/清空接口时的兜底）
-//
-// Database.swift 不在本路可改范围内，故这里用第二条 SQLite 连接写同一库文件，
-// 写完 store.reload() 刷新。后续若 Store 增加 renameCustomType /
-// deleteCustomType / deleteAll 接口，应改走 Store 并删除本段。
-
-private enum SettingsDatabase {
-    private static let sqliteTransient = unsafeBitCast(
-        -1, to: sqlite3_destructor_type.self)
-
-    static func renameType(store: Store, id: String, name: String) -> Bool {
-        execute(store: store,
-                sql: "UPDATE document_types SET name = ? WHERE id = ? AND is_builtin = 0",
-                binds: [name, id])
-    }
-
-    static func deleteType(store: Store, id: String) -> Bool {
-        execute(store: store,
-                sql: "DELETE FROM document_types WHERE id = ? AND is_builtin = 0",
-                binds: [id])
-    }
-
-    /// 清空证件/照片/自定义类型并删除全部照片与原 PDF 文件（成员保留）。
-    static func deleteAllData(store: Store) -> Bool {
-        let sql = """
-        BEGIN IMMEDIATE;
-        DELETE FROM photos;
-        DELETE FROM documents;
-        DELETE FROM document_types WHERE is_builtin = 0;
-        COMMIT;
-        """
-        guard execScript(store: store, sql: sql) else {
-            _ = execScript(store: store, sql: "ROLLBACK;")
-            return false
-        }
-        let fm = FileManager.default
-        for dir in [store.photosDir, store.pdfsDir] {
-            if let items = try? fm.contentsOfDirectory(
-                at: dir, includingPropertiesForKeys: nil) {
-                for item in items {
-                    try? fm.removeItem(at: item)
-                }
-            }
-        }
-        return true
-    }
-
-    private static func open(_ store: Store) -> OpaquePointer? {
-        var db: OpaquePointer? = nil
-        guard sqlite3_open(store.dbURL.path, &db) == SQLITE_OK else {
-            if let db { sqlite3_close(db) }
-            return nil
-        }
-        sqlite3_busy_timeout(db, 3000)
-        return db
-    }
-
-    private static func execute(store: Store, sql: String, binds: [String]) -> Bool {
-        guard let db = open(store) else { return false }
-        defer { sqlite3_close(db) }
-        var stmt: OpaquePointer? = nil
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK,
-              let stmt else { return false }
-        defer { sqlite3_finalize(stmt) }
-        for (offset, value) in binds.enumerated() {
-            sqlite3_bind_text(stmt, Int32(offset + 1), value, -1, sqliteTransient)
-        }
-        let result = sqlite3_step(stmt)
-        return result == SQLITE_DONE || result == SQLITE_ROW
-    }
-
-    private static func execScript(store: Store, sql: String) -> Bool {
-        guard let db = open(store) else { return false }
-        defer { sqlite3_close(db) }
-        var errorMessage: UnsafeMutablePointer<CChar>? = nil
-        let result = sqlite3_exec(db, sql, nil, nil, &errorMessage)
-        if let errorMessage { sqlite3_free(errorMessage) }
-        return result == SQLITE_OK
-    }
-}

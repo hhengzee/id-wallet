@@ -50,7 +50,12 @@ enum BackupError: Error, LocalizedError {
 
 /// 备份导出/导入：zip 包（manifest.json + id_wallet.db + photos/ + source_pdfs/），
 /// 与 Flutter 版 backup_service.dart 布局/校验链/错误文案一致。
-/// zip 读写自实现：写用 stored（不压缩），读支持 stored 与 deflate，并校验 CRC。
+/// zip 读写自实现：写用 deflate 压缩（压不小则回落 stored，
+/// 如 JPEG/PDF 本身已压缩），读兼容 stored 与 deflate 并校验 CRC，
+/// 旧版 stored 备份与 Flutter 版 deflate 备份都能导入。
+/// 线程约定：exportBackup/importBackup/inspect 的重活（读文件、
+/// 压缩、解包、复制目录）在调用线程执行，调用方应放后台队列并
+/// 显示等待框；触碰 Store 的阶段内部切回主线程串行执行。
 enum BackupService {
     static let backupFormatVersion = 1
     static let currentDbVersion = 7
@@ -107,6 +112,15 @@ enum BackupService {
         return 0
     }
 
+    /// Store 阶段切主线程执行（已在主线程则直接执行）。
+    /// 后台调用方的主线程在此期间只显示等待框，不会死锁。
+    private static func onMainSync<T>(_ body: () throws -> T) rethrows -> T {
+        if Thread.isMainThread {
+            return try body()
+        }
+        return try DispatchQueue.main.sync(execute: body)
+    }
+
     // MARK: - 导出
 
     /// 导出到临时目录，返回 zip 文件 URL；调用方分享完负责删除。
@@ -128,9 +142,20 @@ enum BackupService {
 
     private static func exportInternal(store: Store, appVersion: String,
                                        destination: URL) throws -> URL {
-        store.reload()
-        let photoFiles = listTopLevelFiles(store.photosDir)
-        let pdfFiles = listTopLevelFiles(store.pdfsDir)
+        // 快照阶段（主线程）：刷新计数、列文件；数据库打不开时
+        // 直接报错，不导出一份看似空库的备份。
+        let snapshot: (documents: Int, photoFiles: [URL], pdfFiles: [URL]) =
+            try onMainSync {
+                if let error = store.databaseError {
+                    throw BackupError.message(error)
+                }
+                store.reload()
+                return (store.documents.count,
+                        listTopLevelFiles(store.photosDir),
+                        listTopLevelFiles(store.pdfsDir))
+            }
+        let photoFiles = snapshot.photoFiles
+        let pdfFiles = snapshot.pdfFiles
 
         let manifestDict: [String: Any] = [
             "format_version": backupFormatVersion,
@@ -138,7 +163,7 @@ enum BackupService {
             "db_version": currentDbVersion,
             "exported_at": iso8601String(Date()),
             "counts": [
-                "documents": store.documents.count,
+                "documents": snapshot.documents,
                 "photos": photoFiles.count,
                 "source_pdfs": pdfFiles.count,
             ],
@@ -159,18 +184,25 @@ enum BackupService {
             fileEntries.append((name: "\(sourcePdfsDirName)/\(file.lastPathComponent)", data: data))
         }
 
-        // 关库再拷 DB，保证无未落盘 journal；拷完立刻 reopen。
-        store.closeDB()
-        var dbData: Data? = nil
-        var dbError: Error? = nil
-        if FileManager.default.fileExists(atPath: store.dbURL.path) {
-            do {
-                dbData = try Data(contentsOf: store.dbURL)
-            } catch {
-                dbError = error
+        // 关库再拷 DB，保证无未落盘 journal；关库/读库/重开在
+        // 同一个主线程块内原子完成，中途不会有其他代码把库打开。
+        // 照片/PDF 的读取与压缩在调用线程（后台）完成，不卡界面。
+        let dbSnapshot: (data: Data?, error: Error?) = onMainSync {
+            store.closeDB()
+            var data: Data? = nil
+            var error: Error? = nil
+            if FileManager.default.fileExists(atPath: store.dbURL.path) {
+                do {
+                    data = try Data(contentsOf: store.dbURL)
+                } catch {
+                    error = error
+                }
             }
+            store.reopen()
+            return (data, error)
         }
-        store.reopen()
+        let dbData = dbSnapshot.data
+        let dbError = dbSnapshot.error
         guard let databaseData = dbData else {
             if dbError != nil {
                 throw dbError!
@@ -183,11 +215,19 @@ enum BackupService {
         let zipData = try ZipWriter.makeZip(entries: entries)
         try? FileManager.default.removeItem(at: destination)
         try zipData.write(to: destination, options: [.atomic])
+        // 备份 zip 含全部证件数据：钉文件保护 + 排除系统备份。
+        Store.applyFileProtection(to: destination)
         return destination
     }
 
     // MARK: - 导入（整库覆盖替换，无合并）
 
+    /// 整库覆盖导入。成功后删除收到的 zip（调用方传入的应是
+    /// 收到文件的副本）；失败保留，以便重试。
+    /// 安全备份生命周期：导入成功、或失败但已从安全备份恢复，
+    /// 都删除安全备份不累积；只有「替换失败且自动恢复也失败」
+    /// 时保留安全备份供手动重新导入（修正 Flutter 版 finally
+    /// 无条件删除却声称备份还在的矛盾）。
     static func importBackup(url: URL, store: Store) throws
         -> (manifest: BackupManifest, documents: Int) {
         let scoped = url.startAccessingSecurityScopedResource()
@@ -211,26 +251,55 @@ enum BackupService {
             throw BackupError.message("备份文件不完整：里面没有数据库，请换一个备份文件。")
         }
 
-        // 本机有数据先做安全备份并保留（不照抄 Flutter 版 finally 删除的缺陷）。
-        store.reload()
+        // 本机有数据先做安全备份（计数快照在主线程，
+        // 打包重活在调用线程）。
+        let localCount: Int = onMainSync {
+            store.reload()
+            return store.documents.count
+        }
         var safetyURL: URL? = nil
-        if store.documents.count > 0 {
-            let exported = try exportBackup(store: store, appVersion: manifest.appVersion)
+        if localCount > 0 {
+            let currentVersion = Bundle.main.object(
+                forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+            let exported = try exportBackup(
+                store: store,
+                appVersion: currentVersion ?? manifest.appVersion)
             let safetyName = "id-wallet-backup-before-import-"
                 + dateStamp(Date(), format: "yyyyMMdd-HHmmss") + ".zip"
             let safety = store.documentsDir.appendingPathComponent(safetyName)
             try? FileManager.default.removeItem(at: safety)
-            try FileManager.default.copyItem(at: exported, to: safety)
+            do {
+                try FileManager.default.copyItem(at: exported, to: safety)
+            } catch {
+                try? FileManager.default.removeItem(at: exported)
+                throw error
+            }
             try? FileManager.default.removeItem(at: exported)
+            Store.applyFileProtection(to: safety)
             safetyURL = safety
         }
 
         // 暂存解包 + 校验暂存 DB 可打开（未动本机数据）。
-        let staging = try stageEntries(entries)
+        // 此阶段失败本机数据未动，安全备份一并删除不累积。
+        let staging: URL
+        do {
+            staging = try stageEntries(entries)
+            do {
+                try validateStagedDatabase(
+                    staging.appendingPathComponent(databaseName))
+            } catch {
+                try? FileManager.default.removeItem(at: staging)
+                throw error
+            }
+        } catch {
+            if let safety = safetyURL {
+                try? FileManager.default.removeItem(at: safety)
+            }
+            throw error
+        }
         defer {
             try? FileManager.default.removeItem(at: staging)
         }
-        try validateStagedDatabase(staging.appendingPathComponent(databaseName))
 
         // 替换阶段：失败尝试从安全备份恢复。
         do {
@@ -242,12 +311,14 @@ enum BackupService {
                     try restoreFromBackupFile(safety, store: store)
                 } catch {
                     // 恢复也失败：保留安全备份文件，文案带文件名。
-                    store.reopen()
+                    onMainSync { store.resumeDatabase() }
                     throw BackupError.message(
                         "导入失败，且自动恢复也失败了。导入前的安全备份还在：\(safety.lastPathComponent)，请用它重新导入。")
                 }
+                // 已恢复本机原数据，安全备份使命完成，删除不累积。
+                try? FileManager.default.removeItem(at: safety)
             } else {
-                store.reopen()
+                onMainSync { store.resumeDatabase() }
             }
             if let backupError = original as? BackupError {
                 throw backupError
@@ -255,8 +326,16 @@ enum BackupService {
             throw BackupError.message("导入失败：\(shortError(original))")
         }
 
-        store.reload()
-        return (manifest: manifest, documents: store.documents.count)
+        // 成功：安全备份删除不累积，收到的 zip 删除。
+        if let safety = safetyURL {
+            try? FileManager.default.removeItem(at: safety)
+        }
+        try? FileManager.default.removeItem(at: url)
+        let importedCount: Int = onMainSync {
+            store.reload()
+            return store.documents.count
+        }
+        return (manifest: manifest, documents: importedCount)
     }
 
     private static func restoreFromBackupFile(_ url: URL, store: Store) throws {
@@ -282,6 +361,8 @@ enum BackupService {
                                withIntermediateDirectories: true, attributes: nil)
         try fm.createDirectory(at: staging.appendingPathComponent(sourcePdfsDirName),
                                withIntermediateDirectories: true, attributes: nil)
+        // 暂存区含全部证件数据，钉文件保护等级。
+        Store.applyFileProtection(to: staging)
 
         for entry in entries {
             let name = entry.name
@@ -355,9 +436,12 @@ enum BackupService {
         }
     }
 
-    /// 关库 → 替换 photos/source_pdfs 顶层文件 → 替换 DB → 删边车文件 → reopen。
+    /// 挂起关库 → 替换 photos/source_pdfs 顶层文件 → 替换 DB →
+    /// 删边车文件 → 解除挂起重开。目录复制等重活在调用线程
+    /// （后台）执行；挂起期间主线程的 ensureOpen 不会把半成品
+    /// 库打开。失败时保持挂起，由调用方决定恢复或 resumeDatabase。
     private static func replaceFromStaging(store: Store, staging: URL) throws {
-        store.closeDB()
+        onMainSync { store.suspendDatabase() }
         try replaceDirectoryContents(target: store.photosDir,
                                      staging: staging.appendingPathComponent(photosDirName))
         try replaceDirectoryContents(target: store.pdfsDir,
@@ -368,8 +452,17 @@ enum BackupService {
         for suffix in ["-wal", "-shm", "-journal"] {
             try? fm.removeItem(atPath: store.dbURL.path + suffix)
         }
-        store.reopen()
-        store.reload()
+        Store.applyFileProtection(to: store.dbURL)
+        let reopenError: String? = onMainSync {
+            store.resumeDatabase()
+            store.reload()
+            return store.databaseError
+        }
+        if let reopenError {
+            // 替换后新库打不开：按替换失败处理，调用方从安全备份恢复。
+            onMainSync { store.suspendDatabase() }
+            throw BackupError.message(reopenError)
+        }
     }
 
     private static func replaceDirectoryContents(target: URL, staging: URL) throws {
@@ -383,8 +476,9 @@ enum BackupService {
         }
         if fm.fileExists(atPath: staging.path) {
             for file in listTopLevelFiles(staging) {
-                try fm.copyItem(at: file,
-                                to: target.appendingPathComponent(file.lastPathComponent))
+                let dest = target.appendingPathComponent(file.lastPathComponent)
+                try fm.copyItem(at: file, to: dest)
+                Store.applyFileProtection(to: dest)
             }
         }
     }
@@ -486,7 +580,7 @@ private enum CRC32 {
     }
 }
 
-// MARK: - Zip 写入（stored 不压缩）
+// MARK: - Zip 写入（deflate 压缩，压不小回落 stored）
 
 private enum ZipWriter {
     static func makeZip(entries: [(name: String, data: Data)]) throws -> Data {
@@ -505,32 +599,42 @@ private enum ZipWriter {
             let crc = CRC32.checksum(entry.data)
             let size = UInt32(entry.data.count)
             let localOffset = UInt32(out.count)
+            // deflate 压缩减小体积（数据库/manifest 收益明显）；
+            // JPEG/PDF 等已压缩数据压不小则回落 stored 不胀包。
+            var method: UInt16 = 0
+            var payload = entry.data
+            if let compressed = deflate(entry.data),
+               compressed.count < entry.data.count {
+                method = 8
+                payload = compressed
+            }
+            let compressedSize = UInt32(payload.count)
 
             // 本地文件头
             out.appendZipUInt32(0x04034b50)
             out.appendZipUInt16(20)          // version needed
             out.appendZipUInt16(0x0800)      // flags: UTF-8 文件名
-            out.appendZipUInt16(0)           // method: stored
+            out.appendZipUInt16(method)      // 8 = deflate，0 = stored
             out.appendZipUInt16(dos.time)
             out.appendZipUInt16(dos.date)
             out.appendZipUInt32(crc)
-            out.appendZipUInt32(size)        // compressed size
+            out.appendZipUInt32(compressedSize)
             out.appendZipUInt32(size)        // uncompressed size
             out.appendZipUInt16(UInt16(nameBytes.count))
             out.appendZipUInt16(0)           // extra length
             out.append(contentsOf: nameBytes)
-            out.append(entry.data)
+            out.append(payload)
 
             // 中央目录条目
             central.appendZipUInt32(0x02014b50)
             central.appendZipUInt16(20)      // version made by
             central.appendZipUInt16(20)      // version needed
             central.appendZipUInt16(0x0800)
-            central.appendZipUInt16(0)
+            central.appendZipUInt16(method)
             central.appendZipUInt16(dos.time)
             central.appendZipUInt16(dos.date)
             central.appendZipUInt32(crc)
-            central.appendZipUInt32(size)
+            central.appendZipUInt32(compressedSize)
             central.appendZipUInt32(size)
             central.appendZipUInt16(UInt16(nameBytes.count))
             central.appendZipUInt16(0)       // extra
@@ -554,6 +658,38 @@ private enum ZipWriter {
         out.appendZipUInt32(centralOffset)
         out.appendZipUInt16(0)               // comment length
         return out
+    }
+
+    /// raw deflate（RFC1951，无 zlib 头尾，zip method 8 的格式）。
+    /// Apple Compression 的 COMPRESSION_ZLIB 编码产出的正是
+    /// raw deflate 流（与 ZipReader.inflate 的解码口径一致，
+    /// Flutter archive 包的 ZipDecoder 也按 raw deflate 解）。
+    /// 失败或空数据返回 nil，调用方回落 stored。
+    private static func deflate(_ data: Data) -> Data? {
+        if data.isEmpty {
+            return nil
+        }
+        // 目标缓冲留足余量：不可压缩数据 deflate 存块开销约
+        // 每 64KB 多 5 字节，+1KB 绰绰有余。
+        let capacity = data.count + 1024
+        var destination = [UInt8](repeating: 0, count: capacity)
+        var written = 0
+        destination.withUnsafeMutableBufferPointer { dstBuffer in
+            data.withUnsafeBytes { srcRaw in
+                guard let dstBase = dstBuffer.baseAddress,
+                      let srcBase = srcRaw.baseAddress else {
+                    return
+                }
+                let srcPtr = srcBase.assumingMemoryBound(to: UInt8.self)
+                written = compression_encode_buffer(dstBase, capacity,
+                                                    srcPtr, data.count,
+                                                    nil, COMPRESSION_ZLIB)
+            }
+        }
+        if written <= 0 || written > capacity {
+            return nil
+        }
+        return Data(destination[0..<written])
     }
 
     private static func dosDateTime(_ date: Date) -> (time: UInt16, date: UInt16) {

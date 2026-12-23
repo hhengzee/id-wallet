@@ -2,6 +2,14 @@ import Foundation
 import Combine
 import SQLite3
 
+/// 删除自定义类型的结果（区分「还有证件」与真失败，
+/// 对应 Flutter deleteCustomType 抛 StateError 与正常删除两路）。
+enum DeleteCustomTypeResult {
+    case deleted
+    case hasDocuments
+    case failed
+}
+
 /// SQLite 数据层，与 Flutter 版 sqflite v7 schema 逐字一致，
 /// 保证备份 zip 与 Flutter 版互通。
 /// 约定：所有方法在主线程调用，内部简单串行，不做额外同步。
@@ -13,8 +21,14 @@ final class Store: ObservableObject {
     @Published var members: [Member] = []
     @Published var types: [DocType] = []
     @Published var photos: [DocPhoto] = []
+    /// 数据库打开/校验失败时的报错文案。非 nil 表示库不可用，
+    /// UI 必须把错误显示出来，不能把空数组当成空库呈现。
+    @Published var databaseError: String? = nil
 
     private var db: OpaquePointer? = nil
+    /// 备份导入替换文件期间挂起：ensureOpen 不自动重开，
+    /// 避免主线程在替换中途把半成品库打开。
+    private var databaseSuspended = false
 
     // MARK: - 路径
 
@@ -68,7 +82,7 @@ final class Store: ObservableObject {
         }
     }
 
-    /// 重新打开数据库（导入替换 DB 文件后调用）：迁移 + 种子 + 刷新。
+    /// 重新打开数据库（导入替换 DB 文件后调用）：迁移 + 刷新（不种成员）。
     func reopen() {
         ensureDirectories()
         if db == nil {
@@ -81,25 +95,95 @@ final class Store: ObservableObject {
     private func ensureDirectories() {
         let fm = FileManager.default
         try? fm.createDirectory(at: documentsDir, withIntermediateDirectories: true, attributes: nil)
-        try? fm.createDirectory(at: photosDir, withIntermediateDirectories: true, attributes: nil)
-        try? fm.createDirectory(at: pdfsDir, withIntermediateDirectories: true, attributes: nil)
+        // 照片/原 PDF 目录：文件保护 completeUntilFirstUserAuthentication
+        // （设备重启后首次解锁前不可读，之后可用，与系统默认等级一致但
+        // 显式钉死），并排除 iCloud/电脑备份——证件数据只存本机，
+        // 不随系统备份上云。目录上设置后，新建文件继承保护等级，
+        // 目录内容整体排除备份。
+        for dir in [photosDir, pdfsDir] {
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true,
+                                    attributes: [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication])
+            Store.applyFileProtection(to: dir)
+        }
+        // 数据库文件本身（含边车文件）同样保护 + 排除备份。
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let url = URL(fileURLWithPath: dbURL.path + suffix)
+            if fm.fileExists(atPath: url.path) {
+                Store.applyFileProtection(to: url)
+            }
+        }
+    }
+
+    /// 给文件/目录钉文件保护等级并排除 iCloud 备份。
+    /// 照片、原 PDF、数据库、安全备份 zip 落盘后都应调用。
+    static func applyFileProtection(to url: URL) {
+        try? FileManager.default.setAttributes(
+            [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+            ofItemAtPath: url.path)
+        var mutableURL = url
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? mutableURL.setResourceValues(values)
+    }
+
+    /// 备份导入替换文件前挂起数据库（关库且禁止 ensureOpen 自动重开）。
+    func suspendDatabase() {
+        databaseSuspended = true
+        closeDB()
+    }
+
+    /// 备份导入结束（成功或失败恢复后）解除挂起并重开数据库。
+    func resumeDatabase() {
+        databaseSuspended = false
+        reopen()
     }
 
     private func openDatabase() {
         var handle: OpaquePointer? = nil
         let rc = sqlite3_open(dbURL.path, &handle)
-        if rc == SQLITE_OK {
-            db = handle
-        } else {
+        guard rc == SQLITE_OK, let opened = handle else {
+            var detail = "sqlite 错误码 \(rc)"
             if let h = handle {
+                if let msg = sqlite3_errmsg(h) {
+                    detail = String(cString: msg)
+                }
                 sqlite3_close(h)
             }
             db = nil
+            databaseError = "数据库打开失败：\(detail)。证件数据未被删除，请重启应用重试；仍失败请用备份导入恢复。"
+            return
         }
+        // sqlite3_open 是惰性的：文件损坏时打开也返回 OK，
+        // 必须真查一次 sqlite_master 才能发现坏库，
+        // 否则后续查询全失败、界面呈现成空库。
+        var stmt: OpaquePointer? = nil
+        let prepareRc = sqlite3_prepare_v2(
+            opened, "SELECT COUNT(*) FROM sqlite_master", -1, &stmt, nil)
+        var stepRc: Int32 = SQLITE_OK
+        if prepareRc == SQLITE_OK, let prepared = stmt {
+            stepRc = sqlite3_step(prepared)
+            sqlite3_finalize(prepared)
+        } else if let prepared = stmt {
+            sqlite3_finalize(prepared)
+        }
+        guard prepareRc == SQLITE_OK, stepRc == SQLITE_ROW || stepRc == SQLITE_DONE else {
+            var detail = "sqlite 错误码 \(prepareRc != SQLITE_OK ? prepareRc : stepRc)"
+            if let msg = sqlite3_errmsg(opened) {
+                detail = String(cString: msg)
+            }
+            sqlite3_close(opened)
+            db = nil
+            databaseError = "数据库打开失败（文件可能已损坏）：\(detail)。证件数据未被删除，请用备份导入恢复。"
+            return
+        }
+        db = opened
+        databaseError = nil
+        // 新建的库文件落盘后补保护等级 + 排除备份。
+        Store.applyFileProtection(to: dbURL)
     }
 
     private func ensureOpen() {
-        if db == nil {
+        if db == nil && !databaseSuspended {
             ensureDirectories()
             openDatabase()
             migrateAndSeed()
@@ -174,8 +258,10 @@ final class Store: ObservableObject {
             exec("ALTER TABLE documents ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0")
             sortOrderJustAdded = true
         }
+        var memberIdJustAdded = false
         if !columns.contains("member_id") {
             exec("ALTER TABLE documents ADD COLUMN member_id TEXT")
+            memberIdJustAdded = true
         }
         if !columns.contains("hidden") {
             exec("ALTER TABLE documents ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0")
@@ -222,20 +308,25 @@ final class Store: ObservableObject {
             }
         }
 
-        // 种子：无成员时建主成员 member_primary/我，
-        // 并把 member_id 为空的老证件归到它名下（v4 迁移口径）。
-        var memberCount: Int64 = 0
-        query("SELECT COUNT(*) FROM members") { stmt in
-            memberCount = sqlite3_column_int64(stmt, 0)
-        }
-        if memberCount == 0 {
-            run("INSERT OR IGNORE INTO members (id, name, is_primary, created_at) VALUES (?, ?, 1, ?)") { stmt in
-                bindText(stmt, 1, Member.seedPrimaryId)
-                bindText(stmt, 2, Member.seedPrimaryName)
-                bindInt(stmt, 3, Store.millis(Date()))
+        // 成员种子时机（Flutter 口径）：不在启动/迁移时无条件建。
+        // 仅 v4 迁移（member_id 列刚补上）且已有证件时，建种子主成员
+        // member_primary/我 并把老证件归到它名下；无证件不建。
+        // 全新安装、删除全部数据后成员保持为空（成员页空状态可达），
+        // 直到进编辑/新建证件时 ensurePrimaryMember 懒建主成员「我」。
+        if memberIdJustAdded {
+            var documentCount: Int64 = 0
+            query("SELECT COUNT(*) FROM documents") { stmt in
+                documentCount = sqlite3_column_int64(stmt, 0)
             }
-            run("UPDATE documents SET member_id = ? WHERE member_id IS NULL") { stmt in
-                bindText(stmt, 1, Member.seedPrimaryId)
+            if documentCount > 0 {
+                run("INSERT OR IGNORE INTO members (id, name, is_primary, created_at) VALUES (?, ?, 1, ?)") { stmt in
+                    bindText(stmt, 1, Member.seedPrimaryId)
+                    bindText(stmt, 2, Member.seedPrimaryName)
+                    bindInt(stmt, 3, Store.millis(Date()))
+                }
+                run("UPDATE documents SET member_id = ? WHERE member_id IS NULL") { stmt in
+                    bindText(stmt, 1, Member.seedPrimaryId)
+                }
             }
         }
 
@@ -383,6 +474,12 @@ final class Store: ObservableObject {
             bindDate(stmt, 15, doc.deletedAt)
             bindTextOrNull(stmt, 16, doc.sourcePdfPath)
         }
+        if let pdf = doc.sourcePdfPath, !pdf.isEmpty {
+            let url = pdfURL(pdf)
+            if FileManager.default.fileExists(atPath: url.path) {
+                Store.applyFileProtection(to: url)
+            }
+        }
         reload()
     }
 
@@ -497,12 +594,30 @@ final class Store: ObservableObject {
 
     // MARK: - 成员 / 类型
 
+    /// 无成员时懒建主成员「我」（进编辑/新建证件时触发，
+    /// Flutter ensurePrimaryMember 口径：新 id 为小写 UUID，
+    /// 不是迁移种子 id）；已有成员直接返回主成员。
+    @discardableResult
+    func ensurePrimaryMember() -> Member {
+        ensureOpen()
+        reload()
+        if let primary = primaryMember() {
+            return primary
+        }
+        return addMember(name: Member.seedPrimaryName)
+    }
+
     func addMember(name: String) -> Member {
         ensureOpen()
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let member = Member(id: UUID().uuidString,
+        // 是否首位成员以库内计数为准，不依赖可能过期的内存数组。
+        var memberCount: Int64 = 0
+        query("SELECT COUNT(*) FROM members") { stmt in
+            memberCount = sqlite3_column_int64(stmt, 0)
+        }
+        let member = Member(id: UUID().uuidString.lowercased(),
                             name: trimmed,
-                            isPrimary: members.isEmpty,
+                            isPrimary: memberCount == 0,
                             createdAt: Date())
         run("INSERT INTO members (id, name, is_primary, created_at) VALUES (?, ?, ?, ?)") { stmt in
             bindText(stmt, 1, member.id)
@@ -516,6 +631,7 @@ final class Store: ObservableObject {
 
     func addCustomType(name: String) -> DocType {
         ensureOpen()
+        reload()
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         var maxOrder: Int? = nil
         for t in types {
@@ -528,7 +644,7 @@ final class Store: ObservableObject {
             }
         }
         let base = maxOrder ?? Schemas.builtinTypes.count
-        let type = DocType(id: UUID().uuidString,
+        let type = DocType(id: UUID().uuidString.lowercased(),
                            name: trimmed,
                            icon: "custom",
                            isBuiltin: false,
@@ -543,12 +659,110 @@ final class Store: ObservableObject {
         return type
     }
 
+    /// 重命名自定义类型（Flutter renameCustomType/updateType 口径）：
+    /// 名字先 trim，空名不写；仅自定义类型可改（is_builtin = 0 守卫，
+    /// 内置类型即使误传 id 也不会被改名）。返回是否真改到一行。
+    @discardableResult
+    func renameCustomType(id: String, name: String) -> Bool {
+        ensureOpen()
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let changes = run(
+            "UPDATE document_types SET name = ? WHERE id = ? AND is_builtin = 0"
+        ) { stmt in
+            bindText(stmt, 1, trimmed)
+            bindText(stmt, 2, id)
+        }
+        reload()
+        return changes > 0
+    }
+
+    /// 该类型下证件张数（含已隐藏/最近删除，Flutter
+    /// countDocumentsOfType 口径：全表按 type_id 计数）。
+    func countDocumentsOfType(_ typeId: String) -> Int {
+        ensureOpen()
+        var count: Int64 = 0
+        query("SELECT COUNT(*) FROM documents WHERE type_id = ?",
+              bind: { stmt in self.bindText(stmt, 1, typeId) }) { stmt in
+            count = sqlite3_column_int64(stmt, 0)
+        }
+        return Int(count)
+    }
+
+    /// 删除自定义类型（Flutter deleteCustomType 口径）：类型下还有
+    /// 证件（含已隐藏/最近删除）时拒绝删除；仅自定义类型可删。
+    @discardableResult
+    func deleteCustomType(id: String) -> DeleteCustomTypeResult {
+        ensureOpen()
+        guard countDocumentsOfType(id) == 0 else { return .hasDocuments }
+        let changes = run(
+            "DELETE FROM document_types WHERE id = ? AND is_builtin = 0"
+        ) { stmt in
+            bindText(stmt, 1, id)
+        }
+        reload()
+        return changes > 0 ? .deleted : .failed
+    }
+
+    // MARK: - 清空全部数据
+
+    /// 删除全部数据（Flutter DocumentRepository.deleteAllData +
+    /// DatabaseService.deleteAll 口径）：同一事务清照片行、证件、
+    /// 成员、自定义类型（内置类型保留），随后删全部照片文件与
+    /// 原 PDF 文件。清后不重种成员——成员为空、仅剩内置类型，
+    /// 与 Flutter 清后状态一致；启动/重开也不自动建回，
+    /// 只有进编辑/新建证件时 ensurePrimaryMember 才懒建「我」。
+    /// 应用锁（PIN/面容 ID 开关）不在库内，不受影响。
+    /// 返回事务是否成功；失败时回滚且不删文件。
+    @discardableResult
+    func deleteAllData() -> Bool {
+        ensureOpen()
+        guard exec("BEGIN IMMEDIATE TRANSACTION") else { return false }
+        let statements = [
+            "DELETE FROM photos",
+            "DELETE FROM documents",
+            "DELETE FROM members",
+            "DELETE FROM document_types WHERE is_builtin = 0",
+        ]
+        for sql in statements {
+            if !exec(sql) {
+                exec("ROLLBACK")
+                reload()
+                return false
+            }
+        }
+        guard exec("COMMIT") else {
+            exec("ROLLBACK")
+            reload()
+            return false
+        }
+        let fm = FileManager.default
+        for dir in [photosDir, pdfsDir] {
+            if let items = try? fm.contentsOfDirectory(
+                at: dir, includingPropertiesForKeys: nil) {
+                for item in items {
+                    try? fm.removeItem(at: item)
+                }
+            }
+        }
+        reload()
+        return true
+    }
+
     // MARK: - 照片
 
+    /// 照片入库。文件不存在或为空（savePhotoImage 写盘失败时
+    /// 它仍返回文件名）则不写记录，避免产生指向缺失文件的坏记录；
+    /// 调用方界面按 store.photos 刷新，自然不会出现这张。
     func addPhoto(_ p: DocPhoto) {
         ensureOpen()
+        let fileURL = photoURL(p.path)
+        let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path)
+        let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+        guard size > 0 else { return }
+        Store.applyFileProtection(to: fileURL)
         run("INSERT OR REPLACE INTO photos (id, document_id, path, label, created_at) VALUES (?, ?, ?, ?, ?)") { stmt in
-            bindText(stmt, 1, p.id)
+            bindText(stmt, 1, p.id.lowercased())
             bindText(stmt, 2, p.documentId)
             bindText(stmt, 3, (p.path as NSString).lastPathComponent)
             bindText(stmt, 4, p.label)
@@ -679,11 +893,15 @@ final class Store: ObservableObject {
     }
 
     /// 执行写语句，bind 闭包里绑定参数（下标从 1 起）。
-    private func run(_ sql: String, bind: (OpaquePointer) -> Void) {
-        guard let stmt = prepare(sql) else { return }
+    /// 返回受影响行数（sqlite3_changes），供改名/删类型判定是否真写到。
+    @discardableResult
+    private func run(_ sql: String, bind: (OpaquePointer) -> Void) -> Int32 {
+        guard let handle = db, let stmt = prepare(sql) else { return 0 }
         bind(stmt)
         sqlite3_step(stmt)
+        let changes = sqlite3_changes(handle)
         sqlite3_finalize(stmt)
+        return changes
     }
 
     /// 执行查询，逐行回调；bind 可选。

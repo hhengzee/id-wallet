@@ -2,13 +2,18 @@ import SwiftUI
 import PhotosUI
 import UniformTypeIdentifiers
 import UIKit
+import AVFoundation
+import PDFKit
+import Photos
 
 // 添加 / 编辑证件表单。接口按已定约定使用（Models / Store / OCRService /
 // Validators / PhotoViews / ReminderService），不在此重定义。
 // 行为对照 Flutter document_edit_screen.dart 与 spec-features §5、§7。
 // 合并策略：多图/多路按置信度取优（校验通过优先于校验失败），手动改过
-// 的字段置信度记 1.0 不被识别覆盖；无「名称」输入框，label 新建存类型名、
-// 编辑保留旧 label。
+// 的字段用单独标记集保护、不被识别覆盖（不用置信度 1.0 当哨兵，识别
+// 本身也可能给出 1.0）；无「名称」输入框，label 新建存类型名、编辑保留
+// 旧 label。照片改动（裁剪/改标注/删除）只影响本页暂存，保存才落盘；
+// sheet 下滑关闭与点「取消」一样清理本次暂存的原 PDF。
 
 /// 表单内暂存的一张照片：已入库照片（existingId 非空）与本次新加照片统一展示，
 /// 保存时才真正入库 / 删除 / 改标注，取消则丢弃暂存。
@@ -18,7 +23,9 @@ private struct PendingPhoto: Identifiable {
     var image: UIImage?          // 已入库照片文件丢失时为 nil（占位显示）
     var label: String
     var originalLabel: String    // 已入库照片原标注，用于判断是否需要改标注
-    var imageDirty: Bool         // 已入库照片被裁剪过：保存时换新文件（删旧加新）
+    var imageDirty: Bool         // 已入库照片被裁剪/转正过：保存时就地覆写原文件
+    var existingPath: String? = nil     // 已入库照片文件名（就地覆写用，不跳序）
+    var existingCreatedAt: Date? = nil  // 已入库照片原创建时间（保序用）
 }
 
 struct DocumentEditView: View {
@@ -40,6 +47,12 @@ struct DocumentEditView: View {
     @State private var expiryIsLongTerm: Bool   // 期限为「长期」（无到期日）
     @State private var fieldValues: [String: String]
     @State private var fieldConfidence: [String: Double]
+    // 手动改过标记集（与置信度分离）：标记过的字段/号码/日期不被识别覆盖，
+    // 手动清空同样保护。置信度只作识别合并比较，1.0 不再兼作手动哨兵。
+    @State private var manualFieldKeys: Set<String>
+    @State private var manualNumber: Bool
+    @State private var manualIssueDate: Bool
+    @State private var manualExpiryDate: Bool
     @State private var notes: String
     @State private var ocrText: String
     @State private var debugText: String = ""   // 识别原文（调试文本，只存内存）
@@ -50,18 +63,24 @@ struct DocumentEditView: View {
     @State private var photos: [PendingPhoto]
     @State private var removedExistingIds: [String] = []
 
-    @State private var isBusy = false           // 识别 / 导入中
+    @State private var isBusy = false           // 识别 / 导入中（禁用相关按钮）
+    @State private var busyMessage: String?     // 等待文案（按入口区分）
+    @State private var showBusyOverlay = false  // 等待框：超过 600ms 才出，不闪框
+    @State private var busyToken = 0
+    @State private var isSaving = false         // 保存转圈态
+    @State private var didSaveSuccessfully = false
+    @State private var stagedPdfPaths: Set<String> = []  // 本次导入的暂存原 PDF
     @State private var confirmedWithIssues = false
     @State private var toast: String?
 
     // MARK: 弹层状态
     @State private var showCamera = false
+    @State private var showAddPhotoSheet = false
+    @State private var showPhotoPicker = false
     @State private var pickerItems: [PhotosPickerItem] = []
     @State private var showPDFImporter = false
     @State private var showNewTypeAlert = false
     @State private var newTypeName = ""
-    @State private var renameTargetId: String?
-    @State private var renameText = ""
     @State private var previewTargetId: String?
     @State private var cropTargetId: String?
     // 上传逐张裁剪队列（拍照/选图）：逐张进裁剪，取消跳过用原图，全部裁完再识别
@@ -73,6 +92,12 @@ struct DocumentEditView: View {
     @State private var alertTitle = ""
     @State private var alertMessage = ""
     @State private var showAlert = false
+    // 权限类失败专用弹框（带「去系统设置」引导）
+    @State private var settingsAlertTitle = ""
+    @State private var settingsAlertMessage = ""
+    @State private var showSettingsAlert = false
+    // 多选部分失败：先走裁剪/识别流程，结束后再弹失败原因
+    @State private var pendingPhotoFailure: (message: String, needsSettings: Bool)?
 
     init(document: DocumentRecord?, store: Store) {
         self.original = document
@@ -90,34 +115,49 @@ struct DocumentEditView: View {
         _number = State(initialValue: document?.number ?? "")
         _issueDate = State(initialValue: document?.issueDate)
         _expiryDate = State(initialValue: document?.expiryDate)
-        _fieldValues = State(initialValue: document?.fields ?? [:])
-        // 已有非空字段若无置信度记录（旧数据/手动填），按 1.0 保护不被新识别覆盖
-        var initialConfidence = document?.fieldConfidence ?? [:]
+        // 日期类字段框内显示中文年月日（存储为 ISO/MM-YY，保存时转回）
+        _fieldValues = State(initialValue: Self.displayConvertedFields(
+            document?.fields ?? [:], typeId: document?.typeId ?? ""))
+        // 手动标记初始种子（仅旧数据兼容）：落盘置信度 1.0 或无置信度记录的
+        // 非空字段视为曾手动确认/旧数据，进页先标记保护；此后合并只认标记集，
+        // 不再拿置信度 >= 1.0 判断手动（识别也可能给出 1.0）。
+        let initialConfidence = document?.fieldConfidence ?? [:]
+        var initialManualKeys: Set<String> = []
         for (key, value) in document?.fields ?? [:] {
             if !value.trimmingCharacters(in: .whitespaces).isEmpty,
-               initialConfidence[key] == nil {
-                initialConfidence[key] = 1.0
+               (initialConfidence[key] ?? 1.0) >= 1.0 {
+                initialManualKeys.insert(key)
             }
         }
         _fieldConfidence = State(initialValue: initialConfidence)
+        _manualFieldKeys = State(initialValue: initialManualKeys)
         let docTypeKey = document?.typeId ?? ""
         let numberKey = Schemas.numberKey(for: docTypeKey) ?? "number"
         let initialNumberConfidence: Double = (document?.number ?? "").isEmpty
-            ? 0 : (initialConfidence[numberKey] ?? 1.0)
+            ? 0 : (initialConfidence[numberKey] ?? 0)
         _numberConfidence = State(initialValue: initialNumberConfidence)
+        _manualNumber = State(initialValue:
+            !(document?.number ?? "").isEmpty
+                && (initialConfidence[numberKey] ?? 1.0) >= 1.0)
         let periodKey = Schemas.periodKey(for: docTypeKey)
         let periodConfidence = periodKey.flatMap { initialConfidence[$0] }
         let initialIssueConfidence: Double = document?.issueDate == nil
-            ? 0 : (periodConfidence ?? initialConfidence["issue_date"] ?? 1.0)
+            ? 0 : (periodConfidence ?? initialConfidence["issue_date"] ?? 0)
         _issueDateConfidence = State(initialValue: initialIssueConfidence)
+        _manualIssueDate = State(initialValue:
+            document?.issueDate != nil
+                && (periodConfidence ?? initialConfidence["issue_date"] ?? 1.0) >= 1.0)
         let periodText = periodKey.flatMap { document?.fields[$0] } ?? ""
         let initialLongTerm = document?.expiryDate == nil
             && periodText.contains("长期")
         let initialExpiryConfidence: Double =
             document?.expiryDate == nil && !initialLongTerm
                 ? 0
-                : (periodConfidence ?? initialConfidence["expiry_date"] ?? 1.0)
+                : (periodConfidence ?? initialConfidence["expiry_date"] ?? 0)
         _expiryDateConfidence = State(initialValue: initialExpiryConfidence)
+        _manualExpiryDate = State(initialValue:
+            (document?.expiryDate != nil || initialLongTerm)
+                && (periodConfidence ?? initialConfidence["expiry_date"] ?? 1.0) >= 1.0)
         _expiryIsLongTerm = State(initialValue: initialLongTerm)
         _notes = State(initialValue: document?.notes ?? "")
         _ocrText = State(initialValue: document?.ocrText ?? "")
@@ -131,13 +171,36 @@ struct DocumentEditView: View {
                     image: UIImage(contentsOfFile: store.photoURL(photo.path).path),
                     label: photo.label,
                     originalLabel: photo.label,
-                    imageDirty: false
+                    imageDirty: false,
+                    existingPath: photo.path,
+                    existingCreatedAt: photo.createdAt
                 )
             }
             _photos = State(initialValue: existing)
         } else {
             _photos = State(initialValue: [])
         }
+    }
+
+    /// 日期/期限/月年字段转框内显示格式（中文年月日）；解析不出原样保留。
+    private static func displayConvertedFields(
+        _ fields: [String: String], typeId: String
+    ) -> [String: String] {
+        var out = fields
+        for def in Schemas.fields(for: typeId) {
+            guard let value = out[def.key], !value.isEmpty else { continue }
+            out[def.key] = displayFieldValue(kind: def.kind, value: value)
+        }
+        // 类型切换后遗留的已知日期键也转显示（保存时再转回 ISO）
+        for key in ["birth_date", "first_issue_date", "issue_date", "date"] {
+            if let value = out[key], !value.isEmpty {
+                out[key] = displayFieldValue(kind: .date, value: value)
+            }
+        }
+        if let value = out["expiry_date"], !value.isEmpty {
+            out["expiry_date"] = displayFieldValue(kind: .monthYear, value: value)
+        }
+        return out
     }
 
     private var isNew: Bool { original == nil }
@@ -264,33 +327,73 @@ struct DocumentEditView: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { cancel() }
+                        .disabled(isSaving)
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("保存") { save() }
-                        .disabled(isBusy || isCropQueueActive)
+                    if isSaving {
+                        ProgressView()
+                    } else {
+                        Button("保存") { save() }
+                            .disabled(isBusy || isCropQueueActive)
+                    }
                 }
             }
             .overlay(alignment: .bottom) { toastView }
-            .overlay { if isBusy { busyView } }
+            .overlay { if showBusyOverlay { busyView } }
+            .interactiveDismissDisabled(isSaving)
             .onAppear { ensureMember() }
+            // sheet 下滑关闭不走「取消」按钮：在此兜底清理暂存 PDF（保存成功除外）
+            .onDisappear {
+                if !didSaveSuccessfully { cleanupStagedPDFs() }
+            }
             .onChange(of: typeId) { _, newValue in
+                convertDateFieldsForDisplay()
                 if newValue == "bank_card" { applyBankHolderDefaultIfNeeded() }
             }
             .sheet(isPresented: $showCamera) {
                 CameraPicker { image in
                     showCamera = false
-                    // 相机弹层收起后再进裁剪，避免两个 sheet 抢呈现
+                    // 相机弹层收起后再进裁剪，避免两个 sheet 抢呈现；
+                    // 处理超过 600ms 才出等待框（文案按拍照入口）
+                    beginBusy("正在处理照片…")
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                        endBusy()
                         startUploadCropQueue([image])
                     }
                 }
             }
-            .sheet(item: previewBinding) { photo in
-                previewSheet(photo)
+            .sheet(isPresented: $showAddPhotoSheet) { addPhotoSheet }
+            .photosPicker(isPresented: $showPhotoPicker,
+                          selection: $pickerItems, matching: .images)
+            // 点缩略图进全屏查看器：分享/保存/裁剪/改标注/删除只动暂存
+            .fullScreenCover(item: previewBinding) { photo in
+                StagedPhotoViewer(
+                    photos: $photos,
+                    startId: photo.id,
+                    fixedAspect: ["id_card", "bank_card", "driver_license",
+                                  "social_security"].contains(typeId ?? ""),
+                    isBusy: $isBusy,
+                    showBusyIndicator: $showBusyOverlay,
+                    onCrop: { photoId, cropped in
+                        applyCrop(photoId: photoId, image: cropped)
+                    },
+                    onRename: { photoId, label in
+                        renamePhoto(id: photoId, label: label)
+                    },
+                    onDelete: { photoId in
+                        if let target = photos.first(where: { $0.id == photoId }) {
+                            removePhoto(target)
+                        }
+                    }
+                )
             }
             .sheet(item: cropBinding, onDismiss: { handleCropSheetDismissed() }) { photo in
                 if let image = photo.image {
-                    CropView(image: image) { cropped in
+                    CropView(image: image,
+                             fixedAspect: ["id_card", "bank_card",
+                                           "driver_license",
+                                           "social_security"].contains(typeId ?? ""),
+                             isUpload: uploadCropCurrentId == photo.id) { cropped in
                         cropTargetId = nil
                         if uploadCropCurrentId == photo.id {
                             // 上传队列中：先换图，全部裁完再统一识别合并
@@ -323,10 +426,15 @@ struct DocumentEditView: View {
             } message: {
                 Text("类型名称")
             }
-            .alert("照片标注", isPresented: renameBinding) {
-                TextField("如：正面、反面", text: $renameText)
-                Button("取消", role: .cancel) { renameTargetId = nil }
-                Button("保存") { applyRename() }
+            .alert(settingsAlertTitle, isPresented: $showSettingsAlert) {
+                Button("以后再说", role: .cancel) {}
+                Button("去系统设置") {
+                    if let url = URL(string: UIApplication.openSettingsURLString) {
+                        UIApplication.shared.open(url)
+                    }
+                }
+            } message: {
+                Text(settingsAlertMessage)
             }
             .alert(alertTitle, isPresented: $showAlert) {
                 Button("知道了", role: .cancel) {}
@@ -350,13 +458,6 @@ struct DocumentEditView: View {
         )
     }
 
-    private var renameBinding: Binding<Bool> {
-        Binding(
-            get: { renameTargetId != nil },
-            set: { if !$0 { renameTargetId = nil } }
-        )
-    }
-
     @ViewBuilder
     private var toastView: some View {
         if let toast {
@@ -375,11 +476,40 @@ struct DocumentEditView: View {
             Color.black.opacity(0.25).ignoresSafeArea()
             VStack(spacing: 12) {
                 ProgressView()
-                Text("正在识别…").font(.subheadline)
+                Text(busyMessage ?? "正在识别证件信息…").font(.subheadline)
             }
             .padding(24)
             .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
         }
+    }
+
+    /// 开始等待：立即禁用相关按钮，等待框超过 600ms 才显示（本地快操作不闪框）。
+    private func beginBusy(_ message: String) {
+        // 阶段切换（如 PDF 渲染→识别）时等待框已出则保持显示，不闪退重等
+        let wasShowing = isBusy && showBusyOverlay
+        isBusy = true
+        busyMessage = message
+        showBusyOverlay = wasShowing
+        busyToken += 1
+        let token = busyToken
+        Task {
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            if token == busyToken && isBusy {
+                showBusyOverlay = true
+            }
+        }
+    }
+
+    /// 等待中切换阶段文案（如选 PDF「正在打开文件…」→「正在渲染 PDF 页面…」）。
+    private func updateBusyMessage(_ message: String) {
+        if isBusy { busyMessage = message }
+    }
+
+    private func endBusy() {
+        isBusy = false
+        busyMessage = nil
+        showBusyOverlay = false
+        busyToken += 1
     }
 
     // MARK: 证件上传区
@@ -403,125 +533,225 @@ struct DocumentEditView: View {
                         photoCell(photo)
                     }
                 }
-                Text("已添加 \(photos.count) 张")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
             }
+            Text("已添加 \(photos.count) 张")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
 
-            HStack(spacing: 12) {
-                Button {
-                    showCamera = true
-                } label: {
-                    Label("拍照", systemImage: "camera")
-                }
-                PhotosPicker(selection: $pickerItems, matching: .images) {
-                    Label("从相册选择", systemImage: "photo.on.rectangle")
-                }
-                Button {
-                    showPDFImporter = true
-                } label: {
-                    Label(typeKey == "insurance" ? "上传 PDF 保单" : "上传 PDF",
-                          systemImage: "doc.richtext")
-                }
-            }
-            .buttonStyle(.borderless)
-            .font(.subheadline)
-            .disabled(isBusy || isCropQueueActive)
-
-            if !debugText.isEmpty || !ocrText.isEmpty {
+            // 识别原文只存内存：仅本次识别过才有入口，老证件的历史原文不露出
+            if !debugText.isEmpty {
                 Button("识别原文") { showRawText = true }
                     .font(.subheadline)
             }
         } header: {
-            Text("证件上传")
+            HStack {
+                Text("证件上传")
+                Spacer()
+                Button("添加") { showAddPhotoSheet = true }
+                    .font(.subheadline)
+                    .disabled(isBusy || isCropQueueActive || isSaving)
+            }
         }
     }
 
-    private func photoCell(_ photo: PendingPhoto) -> some View {
-        VStack(spacing: 4) {
-            ZStack(alignment: .topTrailing) {
-                Group {
-                    if let image = photo.image {
-                        Image(uiImage: image)
-                            .resizable()
-                            .scaledToFill()
-                    } else {
-                        ZStack {
-                            Color.secondary.opacity(0.15)
-                            Image(systemName: "photo")
-                                .foregroundStyle(.secondary)
-                        }
+    /// 添加照片弹层：拍照 / 从相册选择 / 上传 PDF（保险为「上传 PDF 保单」，
+    /// 副标题「每页转为图片识别」）。先收弹层再呈现下一层，避免抢呈现。
+    private var addPhotoSheet: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text("证件上传")
+                .font(.headline)
+                .padding(.top, 20)
+            Text(Schemas.shootingTip(for: typeKey))
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .padding(.top, 6)
+                .padding(.bottom, 12)
+
+            addPhotoRow(title: "拍照", subtitle: nil, symbol: "camera") {
+                presentAfterAddSheetDismiss { requestCamera() }
+            }
+            Divider()
+            addPhotoRow(title: "从相册选择", subtitle: nil,
+                        symbol: "photo.on.rectangle") {
+                presentAfterAddSheetDismiss { showPhotoPicker = true }
+            }
+            Divider()
+            addPhotoRow(
+                title: typeKey == "insurance" ? "上传 PDF 保单" : "上传 PDF",
+                subtitle: typeKey == "insurance" ? "每页转为图片识别" : nil,
+                symbol: "doc.richtext"
+            ) {
+                presentAfterAddSheetDismiss { showPDFImporter = true }
+            }
+            Divider()
+            Button("取消") { showAddPhotoSheet = false }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 14)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 20)
+        .presentationDetents([.medium])
+    }
+
+    private func addPhotoRow(title: String, subtitle: String?, symbol: String,
+                             action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                Image(systemName: symbol)
+                    .frame(width: 24)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).foregroundStyle(.primary)
+                    if let subtitle {
+                        Text(subtitle)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
                     }
                 }
-                .frame(height: 84)
-                .frame(maxWidth: .infinity)
-                .clipped()
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-                .onTapGesture { previewTargetId = photo.id }
-
-                Button {
-                    removePhoto(photo)
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(.white, .black.opacity(0.55))
-                }
-                .buttonStyle(.plain)
-                .padding(4)
+                Spacer()
             }
+            .padding(.vertical, 14)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
 
-            HStack(spacing: 6) {
+    private func presentAfterAddSheetDismiss(_ action: @escaping () -> Void) {
+        showAddPhotoSheet = false
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { action() }
+    }
+
+    /// 拍照入口前置检查：无相机 / 权限被拒给专门引导，不静默降级相册。
+    private func requestCamera() {
+        guard UIImagePickerController.isSourceTypeAvailable(.camera) else {
+            showError(title: "无法拍照",
+                      message: "当前设备没有可用相机，请改用从相册选择或上传 PDF。")
+            return
+        }
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized:
+            showCamera = true
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for: .video) { granted in
+                DispatchQueue.main.async {
+                    if granted {
+                        showCamera = true
+                    } else {
+                        showPermissionError(
+                            message: "没有相机权限。请在系统设置 → 证件夹夹里允许使用相机，然后再试一次。")
+                    }
+                }
+            }
+        case .denied, .restricted:
+            showPermissionError(
+                message: "没有相机权限。请在系统设置 → 证件夹夹里允许使用相机，然后再试一次。")
+        @unknown default:
+            showCamera = true
+        }
+    }
+
+    private func showPermissionError(message: String) {
+        settingsAlertTitle = "照片添加失败"
+        settingsAlertMessage = message
+        showSettingsAlert = true
+    }
+
+    /// 缩略图：点图进全屏查看器；三小钮左上裁剪 / 右上删除（无确认）/
+    /// 左下重新识别（对该张再跑 OCR 合并，手动改过的字段不被覆盖）；
+    /// 底部黑条为标注。
+    private func photoCell(_ photo: PendingPhoto) -> some View {
+        Group {
+            if let image = photo.image {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                ZStack {
+                    Color.secondary.opacity(0.15)
+                    Image(systemName: "photo")
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .frame(height: 96)
+        .frame(maxWidth: .infinity)
+        .clipped()
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if !isBusy && !isCropQueueActive {
+                previewTargetId = photo.id
+            }
+        }
+        // 底部标注黑条
+        .overlay(alignment: .bottom) {
+            HStack {
                 Text(photo.label.isEmpty ? "照片" : photo.label)
                     .font(.caption)
+                    .foregroundStyle(.white)
                     .lineLimit(1)
+                    .padding(.leading, 30)
                 Spacer()
-                Button {
-                    renameText = photo.label
-                    renameTargetId = photo.id
-                } label: {
-                    Image(systemName: "pencil").font(.caption)
-                }
-                .buttonStyle(.plain)
+            }
+            .frame(height: 22)
+            .background(Color.black.opacity(0.55))
+        }
+        // 左上裁剪
+        .overlay(alignment: .topLeading) {
+            photoCellButton(symbol: "crop", label: "裁剪") {
                 if photo.image != nil {
-                    Button {
-                        cropTargetId = photo.id
-                    } label: {
-                        Image(systemName: "crop").font(.caption)
-                    }
-                    .buttonStyle(.plain)
+                    cropTargetId = photo.id
+                } else {
+                    showError(title: "照片添加失败",
+                              message: "照片文件已丢失，无法裁剪，可删除后重新上传")
                 }
             }
+            .padding(4)
         }
+        // 右上删除
+        .overlay(alignment: .topTrailing) {
+            photoCellButton(symbol: "xmark", label: "删除") {
+                removePhoto(photo)
+            }
+            .padding(4)
+        }
+        // 左下重新识别
+        .overlay(alignment: .bottomLeading) {
+            photoCellButton(symbol: "text.viewfinder", label: "重新识别") {
+                rerecognize(photo)
+            }
+            .padding(4)
+        }
+        .frame(height: 96)
+        .clipShape(RoundedRectangle(cornerRadius: 8))
     }
 
-    private func previewSheet(_ photo: PendingPhoto) -> some View {
-        NavigationStack {
-            ZStack {
-                Color.black.ignoresSafeArea()
-                if let image = photo.image {
-                    ScrollView([.horizontal, .vertical]) {
-                        Image(uiImage: image)
-                            .resizable()
-                            .scaledToFit()
-                    }
-                } else {
-                    Text("照片文件已丢失，可删除后重新上传")
-                        .foregroundStyle(.white)
-                }
-            }
-            .navigationTitle(photo.label)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("关闭") { previewTargetId = nil }
-                }
-            }
+    private func photoCellButton(symbol: String, label: String,
+                                 action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.caption2.bold())
+                .foregroundStyle(.white)
+                .frame(width: 22, height: 22)
+                .background(Color.black.opacity(0.55), in: Circle())
         }
+        .buttonStyle(.plain)
+        .disabled(isBusy || isCropQueueActive || isSaving)
+        .accessibilityLabel(label)
+    }
+
+    /// 对单张照片重新 OCR 并合并进表单（手动标记字段不被覆盖）。
+    private func rerecognize(_ photo: PendingPhoto) {
+        guard let image = photo.image else {
+            showError(title: "照片添加失败",
+                      message: "照片文件已丢失，无法重新识别，可删除后重新上传")
+            return
+        }
+        Task { await recognize(image: image, photoId: photo.id) }
     }
 
     private var rawTextSheet: some View {
         NavigationStack {
             ScrollView {
-                Text(debugText.isEmpty ? ocrText : debugText)
+                Text(debugText)
                     .font(.footnote)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -535,7 +765,7 @@ struct DocumentEditView: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("复制") {
-                        UIPasteboard.general.string = debugText.isEmpty ? ocrText : debugText
+                        UIPasteboard.general.string = debugText
                         showToast("已复制识别原文")
                     }
                 }
@@ -549,16 +779,21 @@ struct DocumentEditView: View {
         Section("证件类型") {
             Picker("证件类型", selection: Binding(
                 get: { typeId ?? "" },
-                set: { typeId = $0.isEmpty ? nil : $0 }
+                set: { newValue in
+                    if newValue == "__new_type__" {
+                        // 下拉末项「+ 新建类型…」：弹新建框，不改变当前类型
+                        newTypeName = ""
+                        showNewTypeAlert = true
+                    } else {
+                        typeId = newValue.isEmpty ? nil : newValue
+                    }
+                }
             )) {
-                Text("未分类").tag("")
+                Text("请选择证件类型").tag("")
                 ForEach(store.types, id: \.id) { type in
                     Text(type.name).tag(type.id)
                 }
-            }
-            Button("+ 新建类型…") {
-                newTypeName = ""
-                showNewTypeAlert = true
+                Text("+ 新建类型…").tag("__new_type__")
             }
         }
     }
@@ -583,35 +818,35 @@ struct DocumentEditView: View {
 
     // MARK: 号码 / 期限（无「名称」输入框：label 新建存类型名、编辑保留旧值）
 
-    /// 号码绑定：手动修改置信度记 1.0，后续识别不再覆盖（清空同样保护）。
+    /// 号码绑定：手动修改打手动标记，后续识别不再覆盖（清空同样保护）。
     private var numberBinding: Binding<String> {
         Binding(
             get: { number },
             set: { newValue in
                 number = newValue
-                numberConfidence = 1.0
+                manualNumber = true
             }
         )
     }
 
-    /// 起始日期绑定：手动选/清置信度记 1.0，识别不再覆盖。
+    /// 起始日期绑定：手动选/清打手动标记，识别不再覆盖。
     private var issueDateBinding: Binding<Date?> {
         Binding(
             get: { issueDate },
             set: { newValue in
                 issueDate = newValue
-                issueDateConfidence = 1.0
+                manualIssueDate = true
             }
         )
     }
 
-    /// 结束日期绑定：手动选/清置信度记 1.0；选了具体日期即不再是「长期」。
+    /// 结束日期绑定：手动选/清打手动标记；选了具体日期即不再是「长期」。
     private var expiryDateBinding: Binding<Date?> {
         Binding(
             get: { expiryDate },
             set: { newValue in
                 expiryDate = newValue
-                expiryDateConfidence = 1.0
+                manualExpiryDate = true
                 if newValue != nil { expiryIsLongTerm = false }
             }
         )
@@ -626,6 +861,8 @@ struct DocumentEditView: View {
                         .multilineTextAlignment(.trailing)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.characters)
+                        // visiblePassword 等价键盘：ASCII 可见输入、不走自动填充
+                        .keyboardType(.asciiCapable)
                     if !number.isEmpty {
                         Button {
                             UIPasteboard.general.string = number
@@ -862,7 +1099,13 @@ struct DocumentEditView: View {
         VStack(alignment: .leading, spacing: 4) {
             if let options = def.options, !options.isEmpty {
                 Picker(def.label, selection: fieldBinding(def.key)) {
-                    Text("请选择").tag("")
+                    // 卡类/卡组织等固定选项：未选时有「请选择」，选后不能清空
+                    if (fieldValues[def.key] ?? "").isEmpty {
+                        Text("请选择").tag("")
+                    } else if let current = fieldValues[def.key],
+                              !options.contains(current) {
+                        Text(current).tag(current)
+                    }
                     ForEach(options, id: \.self) { option in
                         Text(option).tag(option)
                     }
@@ -873,7 +1116,7 @@ struct DocumentEditView: View {
                     TextField(fieldPlaceholder(def), text: fieldBinding(def.key))
                         .multilineTextAlignment(.trailing)
                         .autocorrectionDisabled()
-                        .keyboardType(def.key == "security_code" ? .numberPad : .default)
+                        .keyboardType(fieldKeyboardType(def))
                     if !(fieldValues[def.key] ?? "").isEmpty {
                         Button {
                             UIPasteboard.general.string = fieldValues[def.key]
@@ -893,6 +1136,15 @@ struct DocumentEditView: View {
         }
     }
 
+    private func fieldKeyboardType(_ def: FieldDef) -> UIKeyboardType {
+        if def.key == "security_code" { return .numberPad }
+        switch def.kind {
+        case .number: return .asciiCapable
+        case .date, .monthYear, .period: return .numbersAndPunctuation
+        case .text: return .default
+        }
+    }
+
     private func fieldPlaceholder(_ def: FieldDef) -> String {
         switch def.kind {
         case .date: return "如：2020年1月1日"
@@ -902,15 +1154,20 @@ struct DocumentEditView: View {
         }
     }
 
-    /// 字段绑定：手动修改的字段置信度记为 1.0，后续识别不再覆盖。
+    /// 字段绑定：手动修改打手动标记，后续识别不再覆盖（不动置信度）。
     private func fieldBinding(_ key: String) -> Binding<String> {
         Binding(
             get: { fieldValues[key] ?? "" },
             set: { newValue in
                 fieldValues[key] = newValue
-                fieldConfidence[key] = 1.0
+                manualFieldKeys.insert(key)
             }
         )
+    }
+
+    /// 类型切换后把日期类字段转框内中文显示（值本身不变义，保存转 ISO）。
+    private func convertDateFieldsForDisplay() {
+        fieldValues = Self.displayConvertedFields(fieldValues, typeId: typeKey)
     }
 
     private var notesSection: some View {
@@ -957,12 +1214,11 @@ struct DocumentEditView: View {
         }
     }
 
-    private func applyRename() {
-        guard let targetId = renameTargetId else { return }
-        let name = String(renameText.trimmingCharacters(in: .whitespaces).prefix(10))
-        renameTargetId = nil
+    /// 改标注只改暂存，保存时才写库。
+    private func renamePhoto(id: String, label: String) {
+        let name = String(label.trimmingCharacters(in: .whitespaces).prefix(10))
         guard !name.isEmpty,
-              let idx = photos.firstIndex(where: { $0.id == targetId }) else { return }
+              let idx = photos.firstIndex(where: { $0.id == id }) else { return }
         photos[idx].label = name
     }
 
@@ -1025,19 +1281,68 @@ struct DocumentEditView: View {
     }
 
     private func loadPickedItems(_ items: [PhotosPickerItem]) async {
+        beginBusy("正在从 iCloud 下载原图…")
         var images: [UIImage] = []
+        var firstFailure: (message: String, needsSettings: Bool)?
         for item in items {
-            if let data = try? await item.loadTransferable(type: Data.self),
-               let image = UIImage(data: data) {
+            do {
+                guard let data = try await item.loadTransferable(type: Data.self) else {
+                    if firstFailure == nil {
+                        firstFailure = (
+                            "没有取到这张照片的文件。这张照片的原图可能还在 iCloud 上，请先在相册里打开它、等原图下载完成后再添加。",
+                            false)
+                    }
+                    continue
+                }
+                guard let image = UIImage(data: data) else {
+                    if firstFailure == nil {
+                        firstFailure = ("这张照片无法读取，请换一张照片试试。", false)
+                    }
+                    continue
+                }
                 images.append(image)
+            } catch {
+                if firstFailure == nil {
+                    firstFailure = photoLoadFailure(for: error)
+                }
             }
         }
+        endBusy()
         if images.isEmpty {
-            showError(title: "照片添加失败",
-                      message: "这张照片无法读取，请换一张照片试试。")
+            let failure = firstFailure ?? ("照片添加失败，请重试。", false)
+            if failure.needsSettings {
+                showPermissionError(message: failure.message)
+            } else {
+                showError(title: "照片添加失败", message: failure.message)
+            }
             return
         }
+        // 部分成功：失败原因等裁剪/识别流程结束后再弹，不抢呈现
+        if let firstFailure { pendingPhotoFailure = firstFailure }
         startUploadCropQueue(images)
+    }
+
+    /// 选图失败分类：无权限 / iCloud 原图未下载 / 未知，文案照规格 §4.3。
+    private func photoLoadFailure(for error: Error) -> (message: String, needsSettings: Bool) {
+        let nsError = error as NSError
+        let description = (nsError.domain + " " + nsError.localizedDescription)
+            .lowercased()
+        let authStatus = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        if authStatus == .denied || authStatus == .restricted
+            || description.contains("permission")
+            || description.contains("denied")
+            || description.contains("not authorized") {
+            return ("没有相册访问权限。请在系统设置 → 证件夹夹里允许访问相册，然后再试一次。", true)
+        }
+        if nsError.domain == NSURLErrorDomain
+            || description.contains("icloud")
+            || description.contains("network")
+            || description.contains("download")
+            || description.contains("offline")
+            || description.contains("internet") {
+            return ("这张照片的原图还在 iCloud 上，没有下载成功。请先在相册里打开这张照片、等原图下载完成后再添加；也可以连上网络后重试。", false)
+        }
+        return ("照片添加失败，请重试。", false)
     }
 
     /// 新照片暂存进表单（保存时才入库），返回暂存 id 与图片。
@@ -1063,13 +1368,21 @@ struct DocumentEditView: View {
 
     /// 逐张识别暂存照片并合并（多图按置信度取优，见 recognize 合并层）。
     private func recognizePhotos(ids: [String]) async {
-        isBusy = true
+        beginBusy("正在识别证件信息…")
         for id in ids {
             if let image = photos.first(where: { $0.id == id })?.image {
                 await recognize(image: image, photoId: id, manageBusy: false)
             }
         }
-        isBusy = false
+        endBusy()
+        if let failure = pendingPhotoFailure {
+            pendingPhotoFailure = nil
+            if failure.needsSettings {
+                showPermissionError(message: failure.message)
+            } else {
+                showError(title: "照片添加失败", message: failure.message)
+            }
+        }
     }
 
     /// 新照片先暂存进表单，再逐张 OCR（PDF 全页识别合并，不逐页裁剪）。
@@ -1096,27 +1409,58 @@ struct DocumentEditView: View {
     }
 
     private func importPDF(url: URL) async {
-        isBusy = true
-        defer { isBusy = false }
+        beginBusy("正在打开文件…")
+        defer { endBusy() }
         let accessed = url.startAccessingSecurityScopedResource()
         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
 
-        guard let data = try? Data(contentsOf: url) else {
+        // iCloud 未下载：先提示去「文件」App 下载，不当损坏处理
+        if let values = try? url.resourceValues(forKeys: [
+            .isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey]),
+           values.isUbiquitousItem == true,
+           values.ubiquitousItemDownloadingStatus == .notDownloaded {
             showError(title: "PDF 导入失败",
                       message: "这个 PDF 文件还没有下载到本机。请先在“文件”App 里打开这个 PDF，等它下载完成后再导入。")
+            return
+        }
+        // 先把文件读成字节再渲染（避开安全域/临时副本路径问题）
+        let data: Data
+        do {
+            data = try Data(contentsOf: url)
+        } catch {
+            if FileManager.default.fileExists(atPath: url.path) {
+                showError(title: "PDF 导入失败",
+                          message: "无法读取这个 PDF 文件，请重试或换一个 PDF 试试。")
+            } else {
+                showError(title: "PDF 导入失败",
+                          message: "这个 PDF 文件还没有下载到本机。请先在“文件”App 里打开这个 PDF，等它下载完成后再导入。")
+            }
             return
         }
         if data.isEmpty {
             showError(title: "PDF 导入失败", message: "这个 PDF 文件是空的，请换一个 PDF 试试。")
             return
         }
-        let pages = renderPDFPages(url: url)
-        if pages.isEmpty {
+        updateBusyMessage("正在渲染 PDF 页面…")
+        // 渲染放后台，等待框才能在超过 600ms 时按阶段文案出现
+        let renderResult = await Task.detached(priority: .userInitiated) {
+            Self.renderPDFPages(data: data)
+        }.value
+        let pages: [UIImage]
+        switch renderResult {
+        case .corrupted:
+            showError(title: "PDF 导入失败",
+                      message: "这个 PDF 文件无法打开，可能已损坏或格式不受支持，请换一个 PDF 试试。")
+            return
+        case .noPages:
             showError(title: "PDF 导入失败",
                       message: "这个 PDF 没有可识别的页面，请换一个 PDF 试试。")
             return
+        case .success(let rendered):
+            pages = rendered
         }
-        // 原 PDF 拷入 pdfsDir，记录只存相对文件名；旧文件保存成功后才删。
+        // 原 PDF 字节另存沙盒，记录只存相对文件名；渲染失败不留原 PDF，
+        // 被替换的旧文件保存成功后才删，取消/下滑关闭删暂存新文件。
         let fileName = UUID().uuidString.lowercased() + ".pdf"
         let dest = store.pdfsDir.appendingPathComponent(fileName)
         do {
@@ -1127,6 +1471,7 @@ struct DocumentEditView: View {
             showError(title: "PDF 导入失败", message: "无法读取这个 PDF 文件，请重试或换一个 PDF 试试。")
             return
         }
+        stagedPdfPaths.insert(fileName)
         if let old = sourcePdfPath, old != fileName {
             replacedSourcePdfPath = old
         }
@@ -1135,31 +1480,75 @@ struct DocumentEditView: View {
         await addImages(pages, pdfPageLabels: true, recognizeAll: true)
     }
 
-    // MARK: - OCR 合并（多图/多路按置信度取优，手动改过 1.0 不覆盖）
+    private enum PDFRenderResult {
+        case success([UIImage])
+        case corrupted   // 打不开 / 已加密
+        case noPages     // 0 页或一页都渲染不出
+    }
 
-    /// 是否用新识别值替换现有值：现有为空（且非手动清空）填入；手动改过
-    /// （置信度 1.0）永不覆盖；校验通过者优先于校验失败者（含出生/性别
-    /// 交叉校验）；同为通过/失败时置信度高者胜，平局保留现有。
+    /// 字节渲染：逐页 2 倍点尺寸、白底。损坏/加密与 0 页分开报错。
+    private static func renderPDFPages(data: Data) -> PDFRenderResult {
+        guard let document = PDFDocument(data: data), !document.isLocked else {
+            return .corrupted
+        }
+        guard document.pageCount > 0 else { return .noPages }
+        var images: [UIImage] = []
+        for index in 0..<document.pageCount {
+            guard let page = document.page(at: index) else { continue }
+            let bounds = page.bounds(for: .mediaBox)
+            guard bounds.width > 0, bounds.height > 0 else { continue }
+            let size = CGSize(width: bounds.width * 2, height: bounds.height * 2)
+            let thumbnail = page.thumbnail(of: size, for: .mediaBox)
+            let format = UIGraphicsImageRendererFormat.default()
+            format.scale = 1
+            let renderer = UIGraphicsImageRenderer(size: size, format: format)
+            let image = renderer.image { context in
+                UIColor.white.setFill()
+                context.fill(CGRect(origin: .zero, size: size))
+                thumbnail.draw(in: CGRect(origin: .zero, size: size))
+            }
+            images.append(image)
+        }
+        return images.isEmpty ? .noPages : .success(images)
+    }
+
+    // MARK: - OCR 合并（多图/多路按置信度取优，手动标记字段不覆盖）
+
+    /// 是否用新识别值替换现有值：手动标记过的永不覆盖（含手动清空）；
+    /// 现有为空填入；校验通过者优先于校验失败者（含出生/性别交叉校验）；
+    /// 同为通过/失败时置信度高者胜，平局保留现有。置信度本身可为 1.0，
+    /// 不作手动判断。
     private func shouldReplace(existing: String, existingConfidence: Double,
                                incoming: String, incomingConfidence: Double,
-                               key: String) -> Bool {
+                               key: String, isManual: Bool) -> Bool {
+        if isManual { return false }
         let existingTrimmed = existing
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if existingTrimmed.isEmpty {
-            return existingConfidence < 1.0
+            return true
         }
-        if existingConfidence >= 1.0 { return false }
         let existingValid = issue(forKey: key, value: existingTrimmed) == nil
         let incomingValid = issue(forKey: key, value: incoming) == nil
         if existingValid != incomingValid { return incomingValid }
         return incomingConfidence > existingConfidence
     }
 
-    /// 结构化字段按置信度合并；同值只抬升置信度记录。
-    private func mergeField(key: String, value: String, confidence: Double) {
+    /// 结构化字段按置信度合并；同值只抬升置信度记录。日期类先转框内
+    /// 中文显示再比较/填入，保存时转回 ISO/MM-YY。
+    private func mergeField(key: String, rawValue: String, confidence: Double) {
+        let value: String
+        if let def = Schemas.fieldDef(for: typeKey, key: key) {
+            value = displayFieldValue(kind: def.kind, value: rawValue)
+        } else if ["birth_date", "first_issue_date", "issue_date", "date"]
+            .contains(key) {
+            value = displayFieldValue(kind: .date, value: rawValue)
+        } else if key == "expiry_date" {
+            value = displayFieldValue(kind: .monthYear, value: rawValue)
+        } else {
+            value = rawValue
+        }
         let existing = fieldValues[key] ?? ""
-        let existingConfidence = fieldConfidence[key]
-            ?? (existing.trimmingCharacters(in: .whitespaces).isEmpty ? 0 : 1.0)
+        let existingConfidence = fieldConfidence[key] ?? 0
         if existing.trimmingCharacters(in: .whitespacesAndNewlines) == value {
             fieldConfidence[key] = max(existingConfidence, confidence)
             return
@@ -1168,7 +1557,8 @@ struct DocumentEditView: View {
                             existingConfidence: existingConfidence,
                             incoming: value,
                             incomingConfidence: confidence,
-                            key: key) else { return }
+                            key: key,
+                            isManual: manualFieldKeys.contains(key)) else { return }
         fieldValues[key] = value
         fieldConfidence[key] = confidence
     }
@@ -1182,7 +1572,8 @@ struct DocumentEditView: View {
                                 existingConfidence: numberConfidence,
                                 incoming: value,
                                 incomingConfidence: confidence,
-                                key: key) {
+                                key: key,
+                                isManual: manualNumber) {
             number = value
             numberConfidence = confidence
         }
@@ -1196,18 +1587,17 @@ struct DocumentEditView: View {
         }
     }
 
-    /// 起始日期按置信度合并（手动选/清为 1.0 保护）。
+    /// 起始日期按置信度合并（手动选/清打标记保护）。
     private func mergeIssueDate(_ date: Date?, confidence: Double) {
-        guard let date else { return }
+        guard let date, !manualIssueDate else { return }
         if let existing = issueDate {
             if Calendar.current.isDate(existing, inSameDayAs: date) {
                 issueDateConfidence = max(issueDateConfidence, confidence)
-            } else if issueDateConfidence < 1.0,
-                      confidence > issueDateConfidence {
+            } else if confidence > issueDateConfidence {
                 issueDate = date
                 issueDateConfidence = confidence
             }
-        } else if issueDateConfidence < 1.0 {
+        } else {
             issueDate = date
             issueDateConfidence = confidence
         }
@@ -1215,18 +1605,16 @@ struct DocumentEditView: View {
 
     /// 结束日期按置信度合并；现有为「长期」时具体日期须置信度更高才替换。
     private func mergeExpiryDate(_ date: Date?, confidence: Double) {
-        guard let date else { return }
+        guard let date, !manualExpiryDate else { return }
         if let existing = expiryDate {
             if Calendar.current.isDate(existing, inSameDayAs: date) {
                 expiryDateConfidence = max(expiryDateConfidence, confidence)
-            } else if expiryDateConfidence < 1.0,
-                      confidence > expiryDateConfidence {
+            } else if confidence > expiryDateConfidence {
                 expiryDate = date
                 expiryDateConfidence = confidence
                 expiryIsLongTerm = false
             }
-        } else if expiryDateConfidence < 1.0,
-                  !expiryIsLongTerm || confidence > expiryDateConfidence {
+        } else if !expiryIsLongTerm || confidence > expiryDateConfidence {
             expiryDate = date
             expiryDateConfidence = confidence
             expiryIsLongTerm = false
@@ -1235,7 +1623,7 @@ struct DocumentEditView: View {
 
     /// 「长期」按置信度合并：覆盖已有具体到期日须置信度更高。
     private func mergeLongTermExpiry(confidence: Double) {
-        guard expiryDateConfidence < 1.0 else { return }
+        guard !manualExpiryDate else { return }
         if expiryDate != nil {
             guard confidence > expiryDateConfidence else { return }
             expiryDate = nil
@@ -1257,13 +1645,13 @@ struct DocumentEditView: View {
 
     /// 银行卡持卡人为空时默认主成员真实姓名：成员名非「我」用成员名，
     /// 否则取其身份证姓名；都没有留空，绝不填「我」。置信度 0.5，
-    /// 后续真识别（>0.5）可覆盖；手动清空（1.0）不回填。
+    /// 后续真识别（>0.5）可覆盖；手动清空（已标记）不回填。
     private func applyBankHolderDefaultIfNeeded() {
         guard typeKey == "bank_card" else { return }
         let existing = (fieldValues["holder_name"] ?? "")
             .trimmingCharacters(in: .whitespaces)
         guard existing.isEmpty,
-              (fieldConfidence["holder_name"] ?? 0) < 1.0 else { return }
+              !manualFieldKeys.contains("holder_name") else { return }
         guard let primary = store.members.first(where: { $0.isPrimary })
             ?? store.members.first else { return }
         let memberName = primary.name
@@ -1289,9 +1677,9 @@ struct DocumentEditView: View {
 
     private func recognize(image: UIImage, photoId: String,
                            manageBusy: Bool = true) async {
-        if manageBusy { isBusy = true }
+        if manageBusy { beginBusy("正在识别证件信息…") }
         let result = await OCRService.recognize(image: image, hintTypeId: typeId ?? "")
-        if manageBusy { isBusy = false }
+        if manageBusy { endBusy() }
 
         // 转正后的图片替换暂存图，保存时存盘
         if let corrected = result.correctedImage,
@@ -1335,7 +1723,7 @@ struct DocumentEditView: View {
                 mergeNumber(value: value, confidence: confidence, key: key)
                 continue
             }
-            mergeField(key: key, value: value, confidence: confidence)
+            mergeField(key: key, rawValue: value, confidence: confidence)
             if key == periodKey || key == "valid_period"
                 || key == "insurance_period" {
                 applyPeriodText(value, confidence: confidence)
@@ -1351,13 +1739,13 @@ struct DocumentEditView: View {
         }
 
         // 银行卡：卡组织按卡号 BIN 推断（空缺补填；BIN 推导值随卡号更新，
-        // 卡面文字识别 0.9 与手动选择 1.0 不动）
+        // 卡面文字识别 0.9 与手动选择不动）
         if typeKey == "bank_card", !number.isEmpty,
            let scheme = cardSchemeFromBin(number) {
             let existingScheme = (fieldValues["card_scheme"] ?? "")
                 .trimmingCharacters(in: .whitespaces)
-            if (existingScheme.isEmpty
-                    && (fieldConfidence["card_scheme"] ?? 0) < 1.0)
+            if !manualFieldKeys.contains("card_scheme"),
+               existingScheme.isEmpty
                 || ((fieldConfidence["card_scheme"] ?? 0) <= 0.85
                     && existingScheme != scheme) {
                 fieldValues["card_scheme"] = scheme
@@ -1381,18 +1769,33 @@ struct DocumentEditView: View {
     // MARK: - 保存 / 取消
 
     private func cancel() {
-        // 本次新导入、未保存的原 PDF 清理掉；被替换的旧文件保留
-        if let staged = sourcePdfPath, staged != originalSourcePdfPath {
-            try? FileManager.default.removeItem(
-                at: store.pdfsDir.appendingPathComponent(staged))
-        }
+        cleanupStagedPDFs()
         dismiss()
     }
 
+    /// 取消 / sheet 下滑关闭：删本次暂存的新原 PDF，被替换的旧文件保留。
+    private func cleanupStagedPDFs() {
+        var staged = stagedPdfPaths
+        if let current = sourcePdfPath { staged.insert(current) }
+        for path in staged where path != originalSourcePdfPath {
+            try? FileManager.default.removeItem(
+                at: store.pdfsDir.appendingPathComponent(path))
+        }
+        stagedPdfPaths = []
+    }
+
     private func save() {
+        guard !isSaving else { return }
+        isSaving = true
+        // 先让保存转圈渲染一帧，再执行同步落盘
+        DispatchQueue.main.async { performSave() }
+    }
+
+    private func performSave() {
         let count = issueCount
         if count > 0 && !confirmedWithIssues {
             confirmedWithIssues = true
+            isSaving = false
             showError(
                 title: "请核对字段",
                 message: "有 \(count) 个字段可能有误（橙色标出），请核对；确认无误可再点一次保存")
@@ -1420,6 +1823,20 @@ struct DocumentEditView: View {
             case .text, .number, .period:
                 break
             }
+        }
+        // 类型切换后遗留的已知日期键：框内中文显示转回 ISO，月年转 MM/YY，
+        // 解析不出原样保留不丢输入
+        for key in ["birth_date", "first_issue_date", "issue_date", "date"] {
+            if let raw = fieldsOut[key] {
+                let parsed = parseDateText(raw)
+                if let date = parsed.end ?? parsed.start {
+                    fieldsOut[key] = isoDateString(date)
+                }
+            }
+        }
+        if typeKey != "bank_card", let raw = fieldsOut["expiry_date"],
+           let date = parseMonthYear(raw) {
+            fieldsOut["expiry_date"] = monthYearString(date)
         }
         // 核心字段同步回结构化字段（号码键 / 期限键 / 月年 / 签发日期）
         let trimmedNumber = number.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1515,6 +1932,31 @@ struct DocumentEditView: View {
            issueDateConfidence > 0 {
             confidenceOut["issue_date"] = issueDateConfidence
         }
+        // 手动标记落盘兼容：库里没有单独的手动标记列，保存时把手动字段
+        // 置信度写 1.0，下次进编辑页据此种子标记集；本页合并只认标记集。
+        for key in manualFieldKeys where fieldsOut[key] != nil {
+            confidenceOut[key] = 1.0
+        }
+        if manualNumber {
+            if let numberKey = Schemas.numberKey(for: typeKey),
+               fieldsOut[numberKey] != nil {
+                confidenceOut[numberKey] = 1.0
+            }
+            if fieldsOut["number"] != nil {
+                confidenceOut["number"] = 1.0
+            }
+        }
+        if manualIssueDate || manualExpiryDate,
+           let periodKey = Schemas.periodKey(for: typeKey),
+           fieldsOut[periodKey] != nil {
+            confidenceOut[periodKey] = 1.0
+        }
+        if manualExpiryDate, fieldsOut["expiry_date"] != nil {
+            confidenceOut["expiry_date"] = 1.0
+        }
+        if manualIssueDate, fieldsOut["issue_date"] != nil {
+            confidenceOut["issue_date"] = 1.0
+        }
 
         // 无名称输入框：新建 label 存类型名（未分类存「证件」），
         // 编辑老证件 label 原样保留兼容旧数据。
@@ -1548,35 +1990,66 @@ struct DocumentEditView: View {
         )
         store.save(record)
 
-        // 照片：新照片 / 裁剪过的已有照片先存文件再入库；改标注；删除待删照片
-        for photo in photos {
-            if photo.existingId == nil || photo.imageDirty {
-                guard let image = photo.image else { continue }
+        // 照片保序：裁剪过的已有照片就地覆写原文件（同 id/同 created_at，
+        // 不跳到最后）；新照片按当前展示顺序给递增时间戳（间隔 10ms，
+        // 大于落盘毫秒精度），同批顺序稳定；改标注；删除待删照片。
+        let existingLatest = photos.compactMap { $0.existingCreatedAt }.max()
+        let newPhotoBase = max(now, existingLatest?.addingTimeInterval(1) ?? now)
+        for (offset, photo) in photos.enumerated() {
+            if let existingId = photo.existingId {
+                if photo.imageDirty, let image = photo.image {
+                    if let path = photo.existingPath,
+                       let data = normalizedImage(image)
+                           .jpegData(compressionQuality: 0.9) {
+                        try? data.write(to: store.photoURL(path))
+                    } else {
+                        // 原文件名未知（异常兜底）：换文件但保留原创建时间保序
+                        let fileName = savePhotoImage(image, store: store)
+                        store.addPhoto(DocPhoto(
+                            id: UUID().uuidString.lowercased(),
+                            documentId: documentId,
+                            path: fileName,
+                            label: photo.label,
+                            createdAt: photo.existingCreatedAt
+                                ?? newPhotoBase.addingTimeInterval(
+                                    Double(offset) * 0.01)
+                        ))
+                        store.removePhoto(id: existingId)
+                        continue
+                    }
+                }
+                if photo.label != photo.originalLabel {
+                    store.updatePhotoLabel(id: existingId, label: photo.label)
+                }
+            } else if let image = photo.image {
                 let fileName = savePhotoImage(image, store: store)
                 store.addPhoto(DocPhoto(
                     id: UUID().uuidString.lowercased(),
                     documentId: documentId,
                     path: fileName,
                     label: photo.label,
-                    createdAt: Date()
+                    createdAt: newPhotoBase.addingTimeInterval(
+                        Double(offset) * 0.01)
                 ))
-                if let existingId = photo.existingId {
-                    store.removePhoto(id: existingId)
-                }
-            } else if let existingId = photo.existingId, photo.label != photo.originalLabel {
-                store.updatePhotoLabel(id: existingId, label: photo.label)
             }
         }
         for id in removedExistingIds {
             store.removePhoto(id: id)
         }
-        // 被新 PDF 替换的旧原 PDF 保存成功后删除
+        // 被新 PDF 替换的旧原 PDF 与本次暂存但未采用的 PDF，保存成功后删除
         if let replaced = replacedSourcePdfPath, replaced != sourcePdfPath {
             try? FileManager.default.removeItem(
                 at: store.pdfsDir.appendingPathComponent(replaced))
         }
+        for staged in stagedPdfPaths where staged != sourcePdfPath {
+            try? FileManager.default.removeItem(
+                at: store.pdfsDir.appendingPathComponent(staged))
+        }
+        stagedPdfPaths = []
 
         ReminderService.rescheduleAll(store: store)
+        didSaveSuccessfully = true
+        isSaving = false
         dismiss()
     }
 
@@ -1620,4 +2093,340 @@ struct DocumentEditView: View {
         alertMessage = message
         showAlert = true
     }
+}
+
+// MARK: - 编辑页全屏查看器（暂存版）
+//
+// 与 PhotoViews.PhotoViewer 的区别：那版按 DocPhoto + Store 直写库
+// （改标注/删除/裁剪立即落盘），编辑页的新照片还没有入库文件、已入库
+// 照片的改动也要等保存才生效、取消须能回滚，所以这里只读暂存数组，
+// 裁剪/改标注/删除全部走回调改暂存；分享/保存到相册用暂存图片本身。
+// 行为照规格 §4.1：黑底横滑、双指缩放、下拉过屏高 1/3 关闭；改标注
+// 保存后退出查看器；删除确认后退出；裁剪确认后回调换图并重新识别，
+// 留在查看器刷新显示。
+
+private struct StagedPhotoViewer: View {
+    @Binding var photos: [PendingPhoto]
+    let fixedAspect: Bool
+    @Binding var isBusy: Bool
+    @Binding var showBusyIndicator: Bool
+    var onCrop: (String, UIImage) -> Void
+    var onRename: (String, String) -> Void
+    var onDelete: (String) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var index: Int
+    @State private var showShare = false
+    @State private var showCrop = false
+    @State private var showRename = false
+    @State private var renameText = ""
+    @State private var showDeleteConfirm = false
+    @State private var message: String?
+    @State private var dismissOffset: CGFloat = 0
+
+    init(photos: Binding<[PendingPhoto]>, startId: String,
+         fixedAspect: Bool, isBusy: Binding<Bool>,
+         showBusyIndicator: Binding<Bool>,
+         onCrop: @escaping (String, UIImage) -> Void,
+         onRename: @escaping (String, String) -> Void,
+         onDelete: @escaping (String) -> Void) {
+        self._photos = photos
+        self.fixedAspect = fixedAspect
+        self._isBusy = isBusy
+        self._showBusyIndicator = showBusyIndicator
+        self.onCrop = onCrop
+        self.onRename = onRename
+        self.onDelete = onDelete
+        let start = photos.wrappedValue.firstIndex(where: { $0.id == startId }) ?? 0
+        self._index = State(initialValue: start)
+    }
+
+    private var current: PendingPhoto? {
+        photos.indices.contains(index) ? photos[index] : nil
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack {
+                Color.black.ignoresSafeArea()
+                    .opacity(1 - min(abs(dismissOffset) / max(geo.size.height, 1), 0.6))
+                if photos.isEmpty {
+                    Text("没有照片").foregroundStyle(.white)
+                } else {
+                    TabView(selection: $index) {
+                        ForEach(Array(photos.enumerated()), id: \.element.id) { offset, photo in
+                            StagedZoomableImage(image: photo.image)
+                                .tag(offset)
+                        }
+                    }
+                    .tabViewStyle(.page(indexDisplayMode: .never))
+                    .offset(y: dismissOffset)
+                }
+                VStack {
+                    topBar
+                    Spacer()
+                    if showBusyIndicator {
+                        HStack(spacing: 8) {
+                            ProgressView().tint(.white)
+                            Text("正在识别证件信息…")
+                                .font(.subheadline)
+                                .foregroundStyle(.white)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(Capsule().fill(Color.white.opacity(0.2)))
+                        .padding(.bottom, 10)
+                    } else if let message {
+                        Text(message)
+                            .font(.subheadline)
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(Capsule().fill(Color.white.opacity(0.2)))
+                            .padding(.bottom, 10)
+                    }
+                    bottomBar
+                }
+            }
+            .simultaneousGesture(dismissDragGesture(screenHeight: geo.size.height))
+            .onChange(of: photos.count) { _, count in
+                if count == 0 {
+                    dismiss()
+                } else if index >= count {
+                    index = count - 1
+                }
+            }
+        }
+        .sheet(isPresented: $showShare) {
+            if let image = current?.image {
+                EditPhotoActivitySheet(items: [image])
+            }
+        }
+        .sheet(isPresented: $showCrop) {
+            if let photo = current, let image = photo.image {
+                CropView(image: image, fixedAspect: fixedAspect) { cropped in
+                    // 只换暂存图并重新识别合并，保存时才落盘
+                    onCrop(photo.id, cropped)
+                }
+            }
+        }
+        .alert("照片标注", isPresented: $showRename) {
+            TextField("如：正面、反面", text: $renameText)
+            Button("取消", role: .cancel) {}
+            Button("保存") {
+                let label = String(
+                    renameText.trimmingCharacters(in: .whitespaces).prefix(10))
+                guard let photo = current, !label.isEmpty else { return }
+                onRename(photo.id, label)
+                dismiss()
+            }
+        }
+        .alert("删除这张照片？", isPresented: $showDeleteConfirm) {
+            Button("取消", role: .cancel) {}
+            Button("删除", role: .destructive) {
+                guard let photo = current else { return }
+                onDelete(photo.id)
+                dismiss()
+            }
+        } message: {
+            Text("照片文件将从本机删除，无法恢复。")
+        }
+    }
+
+    /// 下拉关闭：竖直位移为主，松手超过屏高 1/3 关闭（横滑仍是分页）。
+    private func dismissDragGesture(screenHeight: CGFloat) -> some Gesture {
+        DragGesture(minimumDistance: 24)
+            .onChanged { value in
+                let t = value.translation
+                if t.height > 0 && t.height > abs(t.width) {
+                    dismissOffset = t.height
+                } else if dismissOffset != 0 {
+                    dismissOffset = 0
+                }
+            }
+            .onEnded { _ in
+                if dismissOffset > screenHeight / 3 {
+                    dismiss()
+                } else {
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+                        dismissOffset = 0
+                    }
+                }
+            }
+    }
+
+    private var topBar: some View {
+        HStack {
+            Button {
+                dismiss()
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.title2)
+                    .foregroundStyle(.white)
+            }
+            .accessibilityLabel("关闭")
+            Spacer()
+            if let photo = current {
+                VStack(spacing: 2) {
+                    if !photo.label.isEmpty {
+                        Text(photo.label)
+                            .font(.subheadline.bold())
+                            .foregroundStyle(.white)
+                    }
+                    Text("\(index + 1) / \(photos.count)")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.7))
+                }
+            }
+            Spacer()
+            Color.clear.frame(width: 28, height: 28)
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 12)
+    }
+
+    private var bottomBar: some View {
+        HStack(spacing: 8) {
+            bottomButton("分享", "square.and.arrow.up") {
+                if current?.image != nil {
+                    showShare = true
+                } else {
+                    showMessage("照片文件已丢失，无法分享，可删除后重新上传")
+                }
+            }
+            bottomButton("保存到相册", "square.and.arrow.down") { saveToAlbum() }
+            bottomButton("裁剪", "crop") {
+                if current?.image != nil {
+                    showCrop = true
+                } else {
+                    showMessage("照片文件已丢失，无法裁剪，可删除后重新上传")
+                }
+            }
+            bottomButton("改标注", "tag") {
+                renameText = current?.label ?? ""
+                showRename = true
+            }
+            bottomButton("删除", "trash") { showDeleteConfirm = true }
+        }
+        .padding(.horizontal, 8)
+        .padding(.bottom, 16)
+    }
+
+    private func bottomButton(_ title: String, _ symbol: String,
+                              action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 4) {
+                Image(systemName: symbol).font(.title3)
+                Text(title).font(.caption2)
+            }
+            .foregroundStyle(.white)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 8)
+        }
+        .disabled(current == nil || isBusy)
+        .accessibilityLabel(title)
+    }
+
+    private func saveToAlbum() {
+        guard let image = current?.image else {
+            showMessage("照片文件已丢失，无法保存，可删除后重新上传")
+            return
+        }
+        PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
+            DispatchQueue.main.async {
+                guard status == .authorized || status == .limited else {
+                    showMessage("没有相册写入权限，请在系统设置里允许后重试")
+                    return
+                }
+                PHPhotoLibrary.shared().performChanges {
+                    PHAssetChangeRequest.creationRequestForAsset(from: image)
+                } completionHandler: { success, _ in
+                    DispatchQueue.main.async {
+                        showMessage(success ? "已保存到相册" : "保存失败，请重试")
+                    }
+                }
+            }
+        }
+    }
+
+    private func showMessage(_ text: String) {
+        message = text
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+            if message == text { message = nil }
+        }
+    }
+}
+
+/// 可捏合缩放、拖动平移、双击放大/复位的图片（查看器内私有）。
+private struct StagedZoomableImage: View {
+    let image: UIImage?
+    @State private var scale: CGFloat = 1
+    @State private var lastScale: CGFloat = 1
+    @State private var offset: CGSize = .zero
+    @State private var lastOffset: CGSize = .zero
+
+    var body: some View {
+        Group {
+            if let image {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFit()
+                    .scaleEffect(scale)
+                    .offset(offset)
+                    .gesture(
+                        MagnificationGesture()
+                            .onChanged { value in
+                                scale = min(max(lastScale * value, 1), 5)
+                            }
+                            .onEnded { _ in
+                                lastScale = scale
+                                if scale <= 1 {
+                                    offset = .zero
+                                    lastOffset = .zero
+                                }
+                            }
+                    )
+                    .simultaneousGesture(
+                        DragGesture()
+                            .onChanged { value in
+                                guard scale > 1 else { return }
+                                offset = CGSize(
+                                    width: lastOffset.width + value.translation.width,
+                                    height: lastOffset.height + value.translation.height
+                                )
+                            }
+                            .onEnded { _ in lastOffset = offset }
+                    )
+                    .onTapGesture(count: 2) {
+                        withAnimation {
+                            if scale > 1.01 {
+                                scale = 1
+                                offset = .zero
+                                lastOffset = .zero
+                            } else {
+                                scale = 2
+                            }
+                        }
+                        lastScale = scale
+                    }
+            } else {
+                VStack(spacing: 8) {
+                    Image(systemName: "photo").font(.largeTitle)
+                    Text("照片文件已丢失").font(.subheadline)
+                }
+                .foregroundStyle(.white.opacity(0.7))
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+/// 系统分享菜单（编辑页内私有，分享暂存图片本身）。
+private struct EditPhotoActivitySheet: UIViewControllerRepresentable {
+    let items: [Any]
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+    func updateUIViewController(_ uiViewController: UIActivityViewController,
+                                context: Context) {}
 }

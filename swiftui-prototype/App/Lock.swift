@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import LocalAuthentication
 import CryptoKit
 import Security
@@ -226,6 +227,104 @@ final class LockManager: ObservableObject {
     }
 }
 
+// MARK: - 隐私遮罩与窗口层覆盖
+
+/// scenePhase 非 active 时的隐私遮罩：强模糊 + 蒙白，快照里看不到证件内容。
+struct PrivacyMaskView: View {
+    var body: some View {
+        ZStack {
+            Rectangle()
+                .fill(.thickMaterial)
+                .ignoresSafeArea()
+            Color.white.opacity(0.85).ignoresSafeArea()
+            VStack(spacing: 12) {
+                Image(systemName: "lock.fill").font(.system(size: 40))
+                Text("证件夹夹").font(.title2.bold())
+            }
+        }
+    }
+}
+
+/// 窗口层覆盖：根 ZStack 里的锁屏/遮罩盖不住 sheet、fullScreenCover
+/// （它们呈现在根视图之上），所以 inactive 时另起一个窗口盖在主窗口上，
+/// 任务切换器快照和回前台未解锁期间都看不到 sheet 里的证件。
+/// 窗口层级只比主窗口高一级：系统权限弹窗、面容 ID 弹窗仍在其上可操作。
+/// 所有方法只在主线程调用（scenePhase / isUnlocked 变化回调）。
+final class LockOverlayWindow {
+    static let shared = LockOverlayWindow()
+
+    private enum Mode: Equatable {
+        case hidden
+        case privacy
+        case lock
+    }
+
+    private var mode: Mode = .hidden
+    private var window: UIWindow?
+    private var host: UIHostingController<AnyView>?
+
+    private init() {}
+
+    /// 主窗口上是否有 sheet / fullScreenCover / alert 呈现在根视图之上。
+    var hasPresentedContent: Bool {
+        guard let scene = UIApplication.shared.connectedScenes
+                .compactMap({ $0 as? UIWindowScene }).first,
+              let mainWindow = scene.windows.first(where: { $0 !== window && $0.rootViewController != nil }),
+              let root = mainWindow.rootViewController else {
+            return false
+        }
+        var top = root
+        while let presented = top.presentedViewController {
+            top = presented
+        }
+        return top !== root
+    }
+
+    func showPrivacy() {
+        setMode(.privacy, content: AnyView(PrivacyMaskView()))
+    }
+
+    /// 回前台仍锁定且有 sheet 时，窗口层换成锁屏（不透明底，盖严 sheet），
+    /// 解锁后由 PrototypeApp 调 hide() 撤掉，sheet 状态原样保留。
+    func showLock(_ lock: LockManager) {
+        setMode(.lock, content: AnyView(LockView(lock: lock, opaqueBackdrop: true)))
+    }
+
+    func hide() {
+        mode = .hidden
+        window?.isHidden = true
+    }
+
+    private func setMode(_ newMode: Mode, content: AnyView) {
+        guard ensureWindow() else { return }
+        // 同模式不换 rootView，避免重建 LockView 丢掉已输入的 PIN。
+        if mode != newMode {
+            host?.rootView = content
+            mode = newMode
+        }
+        window?.isHidden = false
+        // 立即布局，确保随后的任务切换器快照拍到的是遮罩。
+        host?.view.layoutIfNeeded()
+    }
+
+    private func ensureWindow() -> Bool {
+        if window != nil { return true }
+        guard let scene = UIApplication.shared.connectedScenes
+                .compactMap({ $0 as? UIWindowScene }).first else {
+            return false
+        }
+        let host = UIHostingController(rootView: AnyView(PrivacyMaskView()))
+        host.view.backgroundColor = .clear
+        let window = UIWindow(windowScene: scene)
+        window.windowLevel = .normal + 1
+        window.backgroundColor = .clear
+        window.rootViewController = host
+        self.host = host
+        self.window = window
+        return true
+    }
+}
+
 // MARK: - PIN 键盘（文件内私有）
 
 private struct LockPINPad: View {
@@ -301,6 +400,10 @@ private struct LockPINPad: View {
 
 struct LockView: View {
     @ObservedObject var lock: LockManager
+    /// 窗口层锁屏（盖 sheet 时）用不透明底盖严下方内容；
+    /// 根覆盖层用半透明强模糊，透出首页卡堆轮廓。
+    var opaqueBackdrop: Bool = false
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var pin = ""
     @State private var firstPIN: String?
@@ -310,10 +413,18 @@ struct LockView: View {
 
     var body: some View {
         ZStack {
-            Rectangle()
-                .fill(.ultraThinMaterial)
-                .ignoresSafeArea()
-            Color.white.opacity(0.35).ignoresSafeArea()
+            if opaqueBackdrop {
+                Rectangle()
+                    .fill(.thickMaterial)
+                    .ignoresSafeArea()
+                Color.white.opacity(0.85).ignoresSafeArea()
+            } else {
+                // 半透明强模糊 + 蒙白：下方首页已 blur 22，只透卡堆轮廓、看不清文字。
+                Rectangle()
+                    .fill(.thinMaterial)
+                    .ignoresSafeArea()
+                Color.white.opacity(0.25).ignoresSafeArea()
+            }
 
             VStack(spacing: 18) {
                 Spacer()
@@ -334,7 +445,10 @@ struct LockView: View {
             }
         }
         .task {
-            if !lock.needsPINSetup && !lock.showPIN {
+            // 只在前台自动弹验证：切后台上锁时本视图在后台插入，
+            // 后台调 LAContext 会被系统取消并误计一次失败。
+            // 从后台返回由 PrototypeApp 的 scenePhase 变化重新触发。
+            if scenePhase == .active, !lock.needsPINSetup, !lock.showPIN {
                 await lock.authenticate()
             }
         }
@@ -446,14 +560,9 @@ struct LockView: View {
                     Label("再试一次", systemImage: lock.biometryName == "指纹" ? "touchid" : "faceid")
                 }
                 .buttonStyle(.borderedProminent)
-            } else {
-                Button {
-                    Task { await lock.authenticate() }
-                } label: {
-                    Label("使用\(lock.biometryName)解锁", systemImage: lock.biometryName == "指纹" ? "touchid" : "faceid")
-                }
-                .buttonStyle(.borderedProminent)
             }
+            // 无常驻「使用面容 ID 解锁」按钮（对齐 Flutter）：进入锁屏自动弹验证，
+            // 只有失败后才出现上面的错误文案 +「再试一次」。
         }
     }
 }

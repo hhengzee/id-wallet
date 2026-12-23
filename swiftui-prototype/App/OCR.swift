@@ -1,8 +1,10 @@
 // OCR.swift — 证件夹夹 SwiftUI 完整版：Vision 识别 + 方向判定 + 类型判定 + 字段解析 + 校验
 // 规格来源：swiftui-full-spec/spec-ocr.md、spec-data-backup.md §2（字段 key 与 Schemas 一致）
 // 约定：认不到留空不编造；period 单字段存「yyyy-MM-dd 至 yyyy-MM-dd」或「长期」；
-//       置信度分档：标签/正则命中 0.9、推导 0.85、兜底 0.55（纠错卡号 0.8，
-//       低置信度行纠 4 个的候选再 ×0.9）。识别原文逐行带 Vision 置信度。
+//       置信度照 Flutter 真实分档（spec §3/§4.1/§11）：字段 = 来源行 Vision
+//       observation 置信度；跨行命中取含年份行、无年份取全行最低；period 取
+//       两边较小；BIN 推导取卡号置信度、卡面文字路取标志行（找不到 0.9）；
+//       保险跨行期间固定 0.8；低置信度行纠 4 个的卡号候选 ×0.9。
 
 import CoreImage
 import Foundation
@@ -418,6 +420,7 @@ private struct OCRPassportMRZ {
     var gender: String?
     var expiryDate: String?
     var namePinyin: String?
+    var confidence: Double = 0   // MRZ 来源行置信度（跨行命中走跨行规则）
 }
 
 private struct OCRHit {
@@ -458,6 +461,18 @@ private struct OCRParser {
         return lineConfidences[index]
     }
 
+    /// 跨行命中置信度（spec §4.1 _crossLineConfidence）：取含匹配中首个
+    /// 4 位年份的那行置信度，找不到取全部行最低值，空行集 0。
+    /// 纯文本构造（无行置信度记录）时各行按 1.0，与 lineConfidence 一致。
+    func crossLineConfidence(matchedText: String) -> Double {
+        guard !lines.isEmpty else { return 0 }
+        if let year = ocrRegexGroups("\\d{4}", in: matchedText).first?[0],
+           let index = lines.firstIndex(where: { $0.contains(year) }) {
+            return lineConfidence(at: index)
+        }
+        return lines.indices.map { lineConfidence(at: $0) }.min() ?? 0
+    }
+
     mutating func set(_ key: String, _ hit: OCRHit?) {
         guard let hit = hit else { return }
         let value = ocrCleanFieldValue(hit.value)
@@ -488,10 +503,11 @@ private struct OCRParser {
         return nil
     }
 
-    func valueAfterLabel(_ labels: [String], conf: Double = 0.9) -> OCRHit? {
+    func valueAfterLabel(_ labels: [String]) -> OCRHit? {
         guard let hit = rawAfterLabel(labels) else { return nil }
         let value = ocrCleanFieldValue(hit.value)
-        return value.isEmpty ? nil : OCRHit(value: value, confidence: conf)
+        return value.isEmpty ? nil
+            : OCRHit(value: value, confidence: lineConfidence(at: hit.lineIndex))
     }
 
     /// 标签同行余文优先；标签独占一行时取下一非空行作值（Vision 常把标签与值拆成两行，
@@ -521,12 +537,13 @@ private struct OCRParser {
         return nil
     }
 
-    func firstMatchInLines(_ pattern: String, conf: Double = 0.9,
+    func firstMatchInLines(_ pattern: String,
                            caseInsensitive: Bool = false) -> OCRHit? {
-        for line in lines {
+        for (index, line) in lines.enumerated() {
             if let groups = ocrRegexGroups(pattern, in: line,
                                            caseInsensitive: caseInsensitive).first {
-                return OCRHit(value: groups[0], confidence: conf)
+                return OCRHit(value: groups[0],
+                              confidence: lineConfidence(at: index))
             }
         }
         return nil
@@ -547,24 +564,28 @@ private struct OCRParser {
         if let labels = labels {
             if let hit = rawAfterLabel(labels),
                let date = extractDates(hit.value).first {
-                return OCRHit(value: date, confidence: 0.9)
+                return OCRHit(value: date,
+                              confidence: lineConfidence(at: hit.lineIndex))
             }
             for label in labels {
                 guard let range = compact.range(of: label) else { continue }
                 let tail = String(compact[range.upperBound...].prefix(48))
                 if let date = extractDates(tail).first {
-                    return OCRHit(value: date, confidence: 0.85)
+                    return OCRHit(value: date,
+                                  confidence: crossLineConfidence(
+                                    matchedText: label + date))
                 }
             }
             return nil
         }
-        for line in lines {
+        for (index, line) in lines.enumerated() {
             if let date = extractDates(line).first {
-                return OCRHit(value: date, confidence: 0.55)
+                return OCRHit(value: date, confidence: lineConfidence(at: index))
             }
         }
         if let date = extractDates(compact).first {
-            return OCRHit(value: date, confidence: 0.55)
+            return OCRHit(value: date,
+                          confidence: crossLineConfidence(matchedText: date))
         }
         return nil
     }
@@ -573,34 +594,40 @@ private struct OCRParser {
     func findPeriod() -> OCRHit? {
         let pattern = ocrDatePattern + "\\s*(?:-|—|–|至|~)\\s*(?:"
             + ocrDatePattern + "|长期)"
-        for text in lines + [compact] {
+        for (index, text) in (lines + [compact]).enumerated() {
             guard let groups = ocrRegexGroups(pattern, in: text).first,
                   let start = isoFromGroups(groups, offset: 1) else { continue }
+            // 单行命中取该行置信度；去空白全文命中走跨行规则
+            let conf = index < lines.count
+                ? lineConfidence(at: index)
+                : crossLineConfidence(matchedText: groups[0])
             if groups[0].contains("长期") {
-                return OCRHit(value: "\(start) 至 长期", confidence: 0.9)
+                return OCRHit(value: "\(start) 至 长期", confidence: conf)
             }
             if let end = isoFromGroups(groups, offset: 4) {
-                return OCRHit(value: "\(start) 至 \(end)", confidence: 0.9)
+                return OCRHit(value: "\(start) 至 \(end)", confidence: conf)
             }
         }
         if let hit = rawAfterLabel(["有效期限", "有效期"]) {
+            let conf = lineConfidence(at: hit.lineIndex)
             if hit.value.contains("长期") {
                 let dates = extractDates(hit.value)
                 if let start = dates.first {
-                    return OCRHit(value: "\(start) 至 长期", confidence: 0.9)
+                    return OCRHit(value: "\(start) 至 长期", confidence: conf)
                 }
-                return OCRHit(value: "长期", confidence: 0.9)
+                return OCRHit(value: "长期", confidence: conf)
             }
             let dates = extractDates(hit.value)
             if dates.count >= 2 {
-                return OCRHit(value: "\(dates[0]) 至 \(dates[1])", confidence: 0.9)
+                return OCRHit(value: "\(dates[0]) 至 \(dates[1])", confidence: conf)
             }
             if let single = dates.first {
-                return OCRHit(value: single, confidence: 0.85)
+                return OCRHit(value: single, confidence: conf)
             }
         }
-        for line in lines where line.contains("长期") && line.count <= 24 {
-            return OCRHit(value: "长期", confidence: 0.55)
+        for (index, line) in lines.enumerated()
+        where line.contains("长期") && line.count <= 24 {
+            return OCRHit(value: "长期", confidence: lineConfidence(at: index))
         }
         return nil
     }
@@ -631,13 +658,16 @@ private struct OCRParser {
     func findName(labels: [String] = ["姓名"]) -> OCRHit? {
         if let hit = rawAfterLabel(labels),
            let name = nameFromText(hit.value) {
-            return OCRHit(value: name, confidence: 0.9)
+            return OCRHit(value: name,
+                          confidence: lineConfidence(at: hit.lineIndex))
         }
         for label in labels {
             guard let range = compact.range(of: label) else { continue }
             let tail = String(compact[range.upperBound...].prefix(12))
             if let name = nameFromText(tail) {
-                return OCRHit(value: name, confidence: 0.85)
+                return OCRHit(value: name,
+                              confidence: crossLineConfidence(
+                                matchedText: label + name))
             }
         }
         for (index, line) in lines.enumerated() {
@@ -646,9 +676,11 @@ private struct OCRParser {
                     && ocrCleanFieldValue(String(line.dropFirst(label.count))).isEmpty)
             }
             if isLabelOnly {
-                for next in lines.dropFirst(index + 1).prefix(2) {
-                    if let name = bareName(next) {
-                        return OCRHit(value: name, confidence: 0.85)
+                for offset in 1...2 where index + offset < lines.count {
+                    if let name = bareName(lines[index + offset]) {
+                        return OCRHit(
+                            value: name,
+                            confidence: lineConfidence(at: index + offset))
                     }
                 }
             }
@@ -660,7 +692,8 @@ private struct OCRParser {
                 let target = index + offset
                 guard lines.indices.contains(target),
                       let name = bareName(lines[target]) else { continue }
-                return OCRHit(value: name, confidence: 0.55)
+                return OCRHit(value: name,
+                              confidence: lineConfidence(at: target))
             }
         }
         return nil
@@ -694,16 +727,21 @@ private struct OCRParser {
     func findGender() -> OCRHit? {
         if let hit = rawAfterLabel(["性别"]),
            let groups = ocrRegexGroups("[男女]", in: hit.value).first {
-            return OCRHit(value: groups[0], confidence: 0.9)
+            return OCRHit(value: groups[0],
+                          confidence: lineConfidence(at: hit.lineIndex))
         }
         if let groups = ocrRegexGroups("性别\\s*[男女]", in: compact).first,
            let gender = groups[0].last {
-            return OCRHit(value: String(gender), confidence: 0.85)
+            return OCRHit(value: String(gender),
+                          confidence: crossLineConfidence(
+                            matchedText: groups[0]))
         }
         // 护照英文 Sex/M/F 兜底
-        for line in lines where line.lowercased().contains("sex") {
+        for (index, line) in lines.enumerated()
+        where line.lowercased().contains("sex") {
             if let groups = ocrRegexGroups("\\b([MF])\\b", in: line.uppercased()).first {
-                return OCRHit(value: groups[1] == "M" ? "男" : "女", confidence: 0.55)
+                return OCRHit(value: groups[1] == "M" ? "男" : "女",
+                              confidence: lineConfidence(at: index))
             }
         }
         return nil
@@ -716,7 +754,7 @@ private struct OCRParser {
         else { return nil }
         var value = groups[0]
         if value.count >= 2, value.hasSuffix("族") { value = String(value.dropLast()) }
-        return OCRHit(value: value, confidence: 0.9)
+        return OCRHit(value: value, confidence: lineConfidence(at: hit.lineIndex))
     }
 
     func findAuthority(labels: [String]) -> OCRHit? {
@@ -737,7 +775,7 @@ private struct OCRParser {
                 value += next
             }
         }
-        return OCRHit(value: value, confidence: 0.9)
+        return OCRHit(value: value, confidence: lineConfidence(at: hit.lineIndex))
     }
 
     func findPlace(labels: [String]) -> OCRHit? {
@@ -746,7 +784,8 @@ private struct OCRParser {
                                    ["签发地点", "签发地", "出生地点", "出生地",
                                     "有效期", "签发日期", "出生日期"])
         value = ocrCleanFieldValue(value)
-        return value.isEmpty ? nil : OCRHit(value: value, confidence: 0.9)
+        return value.isEmpty ? nil
+            : OCRHit(value: value, confidence: lineConfidence(at: hit.lineIndex))
     }
 
     // 住址：标签行余文 + 向后续行（最多 3 行、总长 80、遇下一字段标签/号码行停），删全部空白
@@ -782,24 +821,30 @@ private struct OCRParser {
                 index += 1
             }
             if value.count > 80 { value = String(value.prefix(80)) }
-            if !value.isEmpty { return OCRHit(value: value, confidence: 0.9) }
+            if !value.isEmpty {
+                return OCRHit(value: value,
+                              confidence: lineConfidence(at: hit.lineIndex))
+            }
         }
         return nil
     }
 
     func findIdNumber() -> OCRHit? {
         let pattern = "(?<!\\d)(\\d{17}[\\dXx])(?![\\dXx])|(?<!\\d)(\\d{15})(?!\\d)"
-        for text in lines + [compact] {
+        for (index, text) in (lines + [compact]).enumerated() {
             guard let groups = ocrRegexGroups(pattern, in: text).first else { continue }
             let value = groups[1].isEmpty ? groups[2] : groups[1]
             if !value.isEmpty {
-                return OCRHit(value: value.uppercased(), confidence: 0.9)
+                let conf = index < lines.count
+                    ? lineConfidence(at: index)
+                    : crossLineConfidence(matchedText: value)
+                return OCRHit(value: value.uppercased(), confidence: conf)
             }
         }
         // 易混字母纠错兜底（O→0、l→1 等）：纠正后必须通过 GB11643 校验码+出生日期才产出，不猜号
         let stripped = lines.map { $0.filter { !$0.isWhitespace } } + [compact]
         let confusionPattern = "(?<![0-9A-Za-z])([0-9lLIOoSsBbGgZzTtAaEeQq]{17}[0-9lLIOoSsBbGgZzTtAaEeQqXx])(?![0-9A-Za-z])"
-        for text in stripped {
+        for (index, text) in stripped.enumerated() {
             for groups in ocrRegexGroups(confusionPattern, in: text) {
                 let raw = groups[1]
                 guard raw.contains(where: { !$0.isNumber }),
@@ -823,7 +868,11 @@ private struct OCRParser {
                 guard valid, corrections <= 3,
                       Validators.issue(typeId: "id_card", key: "id_number",
                                        value: corrected) == nil else { continue }
-                return OCRHit(value: corrected, confidence: 0.8)
+                // 纠错命中：来源行置信度 ×0.9（与银行卡低置信度纠错档同口径）
+                let baseConf = index < lines.count
+                    ? lineConfidence(at: index)
+                    : crossLineConfidence(matchedText: corrected)
+                return OCRHit(value: corrected, confidence: baseConf * 0.9)
             }
         }
         return nil
@@ -831,9 +880,13 @@ private struct OCRParser {
 
     func findPassportNumber() -> OCRHit? {
         let pattern = "(?<![A-Z0-9])([A-Z]{1,2}\\d{7,8})(?![A-Z0-9])"
-        for text in lines.map({ $0.uppercased() }) + [upperCompact] {
+        for (index, text) in (lines.map({ $0.uppercased() }) + [upperCompact])
+            .enumerated() {
             if let groups = ocrRegexGroups(pattern, in: text).first {
-                return OCRHit(value: groups[1], confidence: 0.9)
+                let conf = index < lines.count
+                    ? lineConfidence(at: index)
+                    : crossLineConfidence(matchedText: groups[1])
+                return OCRHit(value: groups[1], confidence: conf)
             }
         }
         return nil
@@ -847,7 +900,7 @@ private struct OCRParser {
         }
         var result = OCRPassportMRZ()
         let line2Pattern = "([A-Z0-9<]{9})[0-9<]CHN(\\d{2})(\\d{2})(\\d{2})[0-9<]([MF<])(\\d{2})(\\d{2})(\\d{2})"
-        for text in stripped + [upperCompact] {
+        for (index, text) in (stripped + [upperCompact]).enumerated() {
             guard let groups = ocrRegexGroups(line2Pattern, in: text).first,
                   let birthYY = Int(groups[2]), let birthMonth = Int(groups[3]),
                   let birthDay = Int(groups[4]),
@@ -864,11 +917,19 @@ private struct OCRParser {
             result.expiryDate = ocrIsoDate(2000 + expiryYY, expiryMonth, expiryDay)
             if groups[5] == "M" { result.gender = "男" }
             if groups[5] == "F" { result.gender = "女" }
+            result.confidence = index < lines.count
+                ? lineConfidence(at: index)
+                : crossLineConfidence(matchedText: groups[0])
             break
         }
-        for text in stripped + [upperCompact] {
+        for (index, text) in (stripped + [upperCompact]).enumerated() {
             guard let groups = ocrRegexGroups("P<CHN([A-Z<]{2,})", in: text).first
             else { continue }
+            if result.confidence == 0 {
+                result.confidence = index < lines.count
+                    ? lineConfidence(at: index)
+                    : crossLineConfidence(matchedText: groups[0])
+            }
             let parts = groups[1].components(separatedBy: "<<")
                 .map {
                     $0.replacingOccurrences(of: "<", with: " ")
@@ -927,7 +988,9 @@ private func ocrCardCandidate(_ raw: String, baseConfidence: Double,
     let knownBin = cardSchemeFromBin(corrected) != nil
     if corrections > 3 && !(luhn && knownBin) { return nil }  // 低置信度 4 档双门槛
     let tier = knownBin && luhn ? 0 : (luhn ? 1 : (knownBin ? 2 : 3))
-    var conf = corrections > 0 ? 0.8 : (tier <= 1 ? baseConfidence : 0.55)
+    // 真实分档（spec §11）：候选置信度 = 来源行/窗口最低置信度，
+    // 档位只决定选号顺序不改置信度；仅纠 4 个的低置信度档 ×0.9
+    var conf = baseConfidence
     if corrections > 3 { conf *= 0.9 }
     return OCRCardCandidate(value: corrected, confidence: conf, tier: tier)
 }
@@ -956,7 +1019,7 @@ extension OCRParser {
             let lineConf = lineConfidence(at: index)
             for groups in ocrRegexGroups("(?<!\\d)\\d{16,19}(?!\\d)", in: line) {
                 if let candidate = ocrCardCandidate(
-                    groups[0], baseConfidence: 0.9,
+                    groups[0], baseConfidence: lineConf,
                     strongContext: strongContext, lineConfidence: lineConf) {
                     candidates.append(candidate)
                 }
@@ -967,7 +1030,7 @@ extension OCRParser {
                 let digitCount = groups[0].filter { $0.isNumber }.count
                 guard digitCount >= 12,
                       let candidate = ocrCardCandidate(
-                        groups[0], baseConfidence: 0.9,
+                        groups[0], baseConfidence: lineConf,
                         strongContext: strongContext, lineConfidence: lineConf)
                 else { continue }
                 candidates.append(candidate)
@@ -986,7 +1049,7 @@ extension OCRParser {
                     let windowConf = (start...end)
                         .map { lineConfidence(at: $0) }.min() ?? 1.0
                     if let candidate = ocrCardCandidate(
-                        joined, baseConfidence: 0.85,
+                        joined, baseConfidence: windowConf,
                         strongContext: strongContext, lineConfidence: windowConf) {
                         candidates.append(candidate)
                     }
@@ -1191,14 +1254,14 @@ extension OCRParser {
         }
     }
 
-    /// 身份证号推导出生/性别（仅缺失时填，置信度 0.85；已有识别值不覆盖、只靠校验标橙）
+    /// 身份证号推导出生/性别（仅缺失时填，置信度取号码来源行；已有识别值不覆盖、只靠校验标橙）
     mutating func deriveFromIdNumber(_ idHit: OCRHit?) {
         guard let idHit = idHit else { return }
         if fields["birth_date"] == nil, let birth = ocrBirthDateFromId(idHit.value) {
-            setValue("birth_date", birth, 0.85)
+            setValue("birth_date", birth, idHit.confidence)
         }
         if fields["gender"] == nil, let gender = ocrGenderFromId(idHit.value) {
-            setValue("gender", gender, 0.85)
+            setValue("gender", gender, idHit.confidence)
         }
     }
 
@@ -1218,27 +1281,29 @@ extension OCRParser {
     mutating func parsePassport() {
         set("name", findName(labels: ["姓名", "Name"]))
         // 姓名拼音：整行大写字母+空格，排除 CHINA/PASSPORT 等卡面词
-        for line in lines {
+        for (index, line) in lines.enumerated() {
             let upperLine = line.uppercased()
             guard ocrMatchesEntirely("^[A-Z][A-Z\\s]{3,}$", upperLine),
                   !upperLine.contains("CHINA"), !upperLine.contains("PASSPORT"),
                   !upperLine.contains("REPUBLIC") else { continue }
-            setValue("name_pinyin", upperLine, 0.85)
+            setValue("name_pinyin", upperLine, lineConfidence(at: index))
             break
         }
         let mrz = passportMRZ()
         set("passport_number", findPassportNumber())
         if fields["passport_number"] == nil {
-            setValue("passport_number", mrz?.number, 0.85)
+            setValue("passport_number", mrz?.number, mrz?.confidence ?? 0)
         }
         if fields["name_pinyin"] == nil {
-            setValue("name_pinyin", mrz?.namePinyin, 0.8)
+            setValue("name_pinyin", mrz?.namePinyin, mrz?.confidence ?? 0)
         }
         set("gender", findGender())
-        if fields["gender"] == nil { setValue("gender", mrz?.gender, 0.85) }
+        if fields["gender"] == nil {
+            setValue("gender", mrz?.gender, mrz?.confidence ?? 0)
+        }
         set("birth_date", findDate(afterLabels: ["出生日期", "出生"]))
         if fields["birth_date"] == nil {
-            setValue("birth_date", mrz?.birthDate, 0.85)
+            setValue("birth_date", mrz?.birthDate, mrz?.confidence ?? 0)
         }
         if fields["birth_date"] == nil { set("birth_date", findDate()) }
         set("birth_place", findPlace(labels: ["出生地点", "出生地", "Place of birth"]))
@@ -1246,7 +1311,7 @@ extension OCRParser {
         let start = findDate(afterLabels: ["签发日期"])
         var end = findDate(afterLabels: ["有效期至", "有效期"])
         if end == nil, let expiry = mrz?.expiryDate {
-            end = OCRHit(value: expiry, confidence: 0.85)
+            end = OCRHit(value: expiry, confidence: mrz?.confidence ?? 0)
         }
         set("valid_period", buildPeriod(start: start, end: end) ?? findPeriod())
     }
@@ -1261,9 +1326,11 @@ extension OCRParser {
         set("address", findAddress())
         if let hit = rawAfterLabel(["准驾车型"]),
            let groups = ocrRegexGroups("[A-Z][0-9]?", in: hit.value.uppercased()).first {
-            setValue("vehicle_class", groups[0], 0.9)
+            setValue("vehicle_class", groups[0],
+                     lineConfidence(at: hit.lineIndex))
         } else if let groups = ocrRegexGroups("准驾车型([A-Z][0-9]?)", in: upperCompact).first {
-            setValue("vehicle_class", groups[1], 0.85)
+            setValue("vehicle_class", groups[1],
+                     crossLineConfidence(matchedText: groups[0]))
         }
         set("first_issue_date", findDate(afterLabels: ["初次领证日期", "初次领证"]))
         // 新版驾驶证为「有效起始日期/有效期限至」分开两栏，旧版「有效期限 起-止」
@@ -1278,9 +1345,9 @@ extension OCRParser {
         let cardHit = findBankCardNumber()
         set("card_number", cardHit)
 
-        // 卡组织：BIN 优先，对不上看卡面文字
+        // 卡组织：BIN 优先（置信度取卡号，spec §9.4），对不上看卡面文字（取标志行）
         if let cardHit = cardHit, let scheme = cardSchemeFromBin(cardHit.value) {
-            setValue("card_scheme", scheme, 0.85)
+            setValue("card_scheme", scheme, cardHit.confidence)
         } else {
             let schemeWords: [(String, String)] = [
                 ("银联", "银联"), ("UNIONPAY", "银联"), ("VISA", "Visa"),
@@ -1289,55 +1356,68 @@ extension OCRParser {
                 ("美国运通", "美国运通"), ("DISCOVER", "Discover"),
                 ("DINERS", "大来"), ("大来", "大来"),
             ]
-            outer: for line in lines {
+            outer: for (index, line) in lines.enumerated() {
                 let upperLine = line.uppercased()
                 for (word, scheme) in schemeWords
                 where upperLine.contains(word) || line.contains(word) {
-                    setValue("card_scheme", scheme, 0.9)
+                    setValue("card_scheme", scheme, lineConfidence(at: index))
                     break outer
                 }
             }
         }
 
-        // 卡类：只看卡面文字，不猜
-        for line in lines {
+        // 卡类：只看卡面文字，不猜；置信度取首个含关键词行（spec §9.4）
+        for (index, line) in lines.enumerated() {
             let upperLine = line.uppercased()
             if line.contains("借记卡") || line.contains("储蓄卡")
                 || upperLine.contains("DEBIT") {
-                setValue("card_type", "储蓄卡", 0.9)
+                setValue("card_type", "储蓄卡", lineConfidence(at: index))
                 break
             }
             if line.contains("贷记卡") || line.contains("信用卡")
                 || upperLine.contains("CREDIT") {
-                setValue("card_type", "信用卡", 0.9)
+                setValue("card_type", "信用卡", lineConfidence(at: index))
                 break
             }
         }
 
-        // 发卡银行：全称 → 短名映射 → BIN 前 6 位
+        // 发卡银行：全称 → 短名映射 → BIN 前 6 位；卡面文字路取含行名行置信度，
+        // 跨行拼出的行名走跨行规则，BIN 路取卡号置信度（spec §11）
         var bankName: String?
+        var bankMatchedText = ""
         for name in ocrBankFullNames where compact.contains(name) {
             bankName = name
+            bankMatchedText = name
             break
         }
         if bankName == nil {
             for (short, full) in ocrBankShortNames where compact.contains(short) {
                 bankName = full
+                bankMatchedText = short
                 break
             }
         }
         if let bankName = bankName {
-            setValue("bank_name", bankName, 0.9)
+            let conf: Double
+            if let index = lines.firstIndex(where: {
+                $0.filter { !$0.isWhitespace }.contains(bankMatchedText)
+            }) {
+                conf = lineConfidence(at: index)
+            } else {
+                conf = crossLineConfidence(matchedText: bankMatchedText)
+            }
+            setValue("bank_name", bankName, conf)
         } else if let cardHit = cardHit,
                   let name = ocrBankBin6[String(cardHit.value.prefix(6))] {
-            setValue("bank_name", name, 0.85)
+            setValue("bank_name", name, cardHit.confidence)
         }
 
         // 有效期 MM/YY（或含「有效」行的 yyyy年M月 → MM/YY）
-        for line in lines {
+        for (index, line) in lines.enumerated() {
             if let groups = ocrRegexGroups("\\b(0[1-9]|1[0-2])[/\\-](\\d{2})\\b",
                                            in: line).first {
-                setValue("expiry_date", "\(groups[1])/\(groups[2])", 0.9)
+                setValue("expiry_date", "\(groups[1])/\(groups[2])",
+                         lineConfidence(at: index))
                 break
             }
             if line.contains("有效"),
@@ -1345,7 +1425,8 @@ extension OCRParser {
                let year = Int(groups[1]), let month = Int(groups[2]),
                (1...12).contains(month) {
                 setValue("expiry_date",
-                         String(format: "%02d/%02d", month, year % 100), 0.85)
+                         String(format: "%02d/%02d", month, year % 100),
+                         lineConfidence(at: index))
                 break
             }
         }
@@ -1364,22 +1445,25 @@ extension OCRParser {
             for target in [index, index + 1, index - 1] where lines.indices.contains(target) {
                 let groups = ocrRegexGroups("(?<!\\d)(\\d{3,4})(?!\\d)", in: lines[target])
                 if let last = groups.last {
-                    return OCRHit(value: last[1], confidence: 0.9)
+                    return OCRHit(value: last[1],
+                                  confidence: lineConfidence(at: target))
                 }
             }
         }
         // 无标签兜底仅在没认出卡号时启用，防正面 3 位数误认
         guard allowUnlabeled else { return nil }
-        for line in lines {
+        for (index, line) in lines.enumerated() {
             let stripped = line.filter { !$0.isWhitespace && $0 != "-" }
             if ocrMatchesEntirely("^\\d{7}$", stripped) {
-                return OCRHit(value: String(stripped.suffix(3)), confidence: 0.55)
+                return OCRHit(value: String(stripped.suffix(3)),
+                              confidence: lineConfidence(at: index))
             }
         }
-        for line in lines {
+        for (index, line) in lines.enumerated() {
             let stripped = line.filter { !$0.isWhitespace && $0 != "-" }
             if ocrMatchesEntirely("^\\d{3}$", stripped) {
-                return OCRHit(value: stripped, confidence: 0.55)
+                return OCRHit(value: stripped,
+                              confidence: lineConfidence(at: index))
             }
         }
         return nil
@@ -1388,12 +1472,14 @@ extension OCRParser {
     func findHolderName() -> OCRHit? {
         if let hit = rawAfterLabel(["持卡人"]) {
             if let name = nameFromText(hit.value) {
-                return OCRHit(value: name, confidence: 0.9)
+                return OCRHit(value: name,
+                              confidence: lineConfidence(at: hit.lineIndex))
             }
             let pinyin = hit.value.uppercased()
                 .trimmingCharacters(in: .whitespaces)
             if ocrMatchesEntirely("^[A-Z][A-Z\\s]{1,19}$", pinyin) {
-                return OCRHit(value: pinyin, confidence: 0.9)
+                return OCRHit(value: pinyin,
+                              confidence: lineConfidence(at: hit.lineIndex))
             }
         }
         let abbreviations: Set<String> = [
@@ -1405,7 +1491,7 @@ extension OCRParser {
             "SIGNATURE", "AUTHORIZED", "VALID", "THRU", "MONTH", "YEAR", "MEMBER",
             "SINCE", "EXPIRES", "EXPIRY", "BANK", "CARD",
         ]
-        for line in lines {
+        for (index, line) in lines.enumerated() {
             let upperLine = line.uppercased().trimmingCharacters(in: .whitespaces)
             guard ocrMatchesEntirely("^[A-Z]+ [A-Z\\s]{2,}$", upperLine) else { continue }
             let noSpace = upperLine.filter { !$0.isWhitespace }
@@ -1414,7 +1500,8 @@ extension OCRParser {
             if words.contains(where: { labelWords.contains($0) }) { continue }
             if Validators.issue(typeId: "bank_card", key: "holder_name",
                                 value: upperLine) == nil {
-                return OCRHit(value: upperLine, confidence: 0.85)
+                return OCRHit(value: upperLine,
+                              confidence: lineConfidence(at: index))
             }
         }
         return nil
@@ -1428,6 +1515,7 @@ extension OCRParser {
         var start: OCRHit?
         var end: OCRHit?
         if let hit = rawAfterLabel(["有效期限", "有效期"]) {
+            let labelConf = lineConfidence(at: hit.lineIndex)
             // 年月区间：起始月 1 日 — 截止月最后一天
             if let groups = ocrRegexGroups(
                 "(\\d{4})年(\\d{1,2})月\\s*(?:至|-|—|~)\\s*(\\d{4})年(\\d{1,2})月",
@@ -1435,19 +1523,20 @@ extension OCRParser {
                let startYear = Int(groups[1]), let startMonth = Int(groups[2]),
                let endYear = Int(groups[3]), let endMonth = Int(groups[4]),
                (1...12).contains(startMonth), (1...12).contains(endMonth) {
-                start = OCRHit(value: ocrIsoDate(startYear, startMonth, 1), confidence: 0.9)
+                start = OCRHit(value: ocrIsoDate(startYear, startMonth, 1),
+                               confidence: labelConf)
                 end = OCRHit(value: ocrIsoDate(endYear, endMonth,
                                                ocrDaysInMonth(year: endYear, month: endMonth)),
-                             confidence: 0.9)
+                             confidence: labelConf)
             } else if let groups = ocrRegexGroups("(\\d{4})年(\\d{1,2})月",
                                                   in: hit.value).first,
                       let year = Int(groups[1]), let month = Int(groups[2]),
                       (1...12).contains(month) {
                 end = OCRHit(value: ocrIsoDate(year, month,
                                                ocrDaysInMonth(year: year, month: month)),
-                             confidence: 0.9)
+                             confidence: labelConf)
             } else if let date = extractDates(hit.value).first {
-                end = OCRHit(value: date, confidence: 0.9)
+                end = OCRHit(value: date, confidence: labelConf)
             }
         }
         if end == nil { end = findDate(afterLabels: ["有效期", "有效期限"]) }
@@ -1459,7 +1548,8 @@ extension OCRParser {
         var householdNumber: OCRHit?
         if let hit = rawAfterLabel(["户号"]),
            let groups = ocrRegexGroups("(?<!\\d)(\\d{6,18})(?!\\d)", in: hit.value).first {
-            householdNumber = OCRHit(value: groups[1], confidence: 0.9)
+            householdNumber = OCRHit(value: groups[1],
+                                     confidence: lineConfidence(at: hit.lineIndex))
         }
         set("household_number", householdNumber)
         var holder = findName(labels: ["户主姓名", "户主"])
@@ -1473,7 +1563,8 @@ extension OCRParser {
         if let hit = rawAfterLabel(["户别"]),
            let groups = ocrRegexGroups("^[\\u4e00-\\u9fa5]{2,10}户?",
                                        in: hit.value.filter { !$0.isWhitespace }).first {
-            setValue("household_type", groups[0], 0.9)
+            setValue("household_type", groups[0],
+                     lineConfidence(at: hit.lineIndex))
         }
         // 成员姓名仅内页（无户号）产出，首页不填成员
         if householdNumber == nil {
@@ -1482,110 +1573,225 @@ extension OCRParser {
         if let hit = rawAfterLabel(["与户主关系", "与户主的关系"]),
            let groups = ocrRegexGroups("^[\\u4e00-\\u9fa5]{1,6}",
                                        in: hit.value.filter { !$0.isWhitespace }).first {
-            setValue("member_relation", groups[0], 0.9)
+            setValue("member_relation", groups[0],
+                     lineConfidence(at: hit.lineIndex))
         }
     }
 
     mutating func parseInsurance() {
+        // 条款行判定照 spec §9.7 全表（含「投保人」「义务」）
         let clauseWords = ["鉴于", "提出投保申请", "承担赔偿责任", "责任免除",
-                           "被保险人义务", "赔偿处理", "通用条款"]
+                           "投保人", "被保险人义务", "义务", "赔偿处理", "通用条款"]
         func isClause(_ line: String) -> Bool {
             clauseWords.contains { line.contains($0) }
         }
+        let companySuffixes = ["股份有限公司", "有限责任公司", "有限公司",
+                               "分公司", "支公司", "营业部", "保险公司"]
+        let branchSuffixes = ["分公司", "支公司", "营业部"]
+        let insurerCutLabels = ["证件号码", "证件类型", "联系方式", "住所",
+                                "公司地址", "客服", "投诉热线", "邮政编码",
+                                "签单日期", "电话", "传真", "网址", "保险期间",
+                                "保险车辆", "号牌号码", "保险费", "保险金额"]
+        func cleanCompanyCandidate(_ raw: String) -> String {
+            ocrCleanFieldValue(ocrCutAtLabels(raw, insurerCutLabels))
+                .filter { !$0.isWhitespace }
+        }
+        func looksLikeCompany(_ value: String) -> Bool {
+            value.count >= 4 && value.contains("保险") && !isClause(value)
+                && companySuffixes.contains { value.hasSuffix($0) }
+        }
 
-        // 保单名称：标签优先，否则标题行（≤40 字、含「保险单」、以保险单/（电子保单）结尾）
+        // 保单名称：标签优先，否则标题行（≤40 字、含「保险单」、不含条款/合同/组成、
+        // 以保险单/（电子保单）结尾），置信度取来源行
         if let hit = valueAfterLabel(["保单名称", "保险单名称", "产品名称",
                                       "险种名称", "保险名称"]) {
             set("policy_name", hit)
         } else {
-            for line in lines where line.count <= 40 && line.contains("保险单")
-                && !line.contains("条款") && !line.contains("合同") && !isClause(line) {
+            for (index, line) in lines.enumerated()
+            where line.count <= 40 && line.contains("保险单")
+                && !line.contains("条款") && !line.contains("合同")
+                && !line.contains("组成") && !isClause(line) {
                 let trimmed = line.trimmingCharacters(in: .whitespaces)
                 if trimmed.hasSuffix("保险单") || trimmed.hasSuffix("（电子保单）")
                     || trimmed.hasSuffix("(电子保单)") {
                     setValue("policy_name",
                              trimmed.replacingOccurrences(of: "(电子保单)",
-                                                          with: "（电子保单）"), 0.85)
+                                                          with: "（电子保单）"),
+                             lineConfidence(at: index))
                     break
                 }
             }
         }
 
-        // 保单号：标签后纯数字长串优先，字母数字串兜底
-        if let hit = rawAfterLabel(["保险单号码", "保险单号", "保单号码", "保单号"]) {
+        // 保单号：标签后纯数字长串（spec §9.7；投保确认码/流水号等字母数字串不认）
+        if let hit = rawAfterLabel(["保险单号", "保单号"]) {
             let noSpace = hit.value.filter { !$0.isWhitespace }
             if let groups = ocrRegexGroups("(?<!\\d)(\\d{10,})(?!\\d)",
                                            in: noSpace).first {
-                setValue("policy_number", groups[1], 0.9)
-            } else if let groups = ocrRegexGroups("[A-Za-z0-9]{10,}",
-                                                  in: noSpace).first {
-                setValue("policy_number", groups[0], 0.55)
+                setValue("policy_number", groups[1],
+                         lineConfidence(at: hit.lineIndex))
             }
         }
 
-        // 保险方：标签 → 公司名称字段 → 公司名正则兜底（条款行不作候选）
+        // 「公司名称」字段（insurer 第二级，spec §9.7）：同行余文 + 向后看 4 行、
+        // 最多拼 2 次续行（分支机构后缀续接等），结果须像公司名才返回
+        func companyNameField() -> OCRHit? {
+            for (index, line) in lines.enumerated() {
+                guard let range = line.range(of: "公司名称") else { continue }
+                var rest = String(line[range.upperBound...])
+                    .trimmingCharacters(in: .whitespaces)
+                while let first = rest.first, ":：·•-".contains(first) {
+                    rest = String(rest.dropFirst())
+                        .trimmingCharacters(in: .whitespaces)
+                }
+                var value = cleanCompanyCandidate(rest)
+                var conf = lineConfidence(at: index)
+                var joins = 0
+                var examined = 0
+                var nextIndex = index + 1
+                while examined < 4, joins < 2, nextIndex < lines.count {
+                    let rawNext = lines[nextIndex]
+                    nextIndex += 1
+                    if rawNext.trimmingCharacters(in: .whitespaces).isEmpty {
+                        continue   // 空行跳过不计次
+                    }
+                    examined += 1
+                    let candidate = cleanCompanyCandidate(rawNext)
+                    if candidate.isEmpty || isClause(candidate) { continue }
+                    if value.isEmpty {
+                        // 初值空：续行须像公司名或其前半段才作初值
+                        let looksLikeHead = candidate.contains("保险")
+                            && candidate.count >= 4
+                            && !candidate.contains("章")
+                            && !candidate.contains("签")
+                        if looksLikeCompany(candidate) || looksLikeHead {
+                            value = candidate
+                            conf = min(conf, lineConfidence(at: nextIndex - 1))
+                        }
+                        continue
+                    }
+                    if companySuffixes.contains(where: { value.hasSuffix($0) }),
+                       !branchSuffixes.contains(where: {
+                           candidate.hasSuffix($0)
+                       }) {
+                        break   // 已完整且续行非分支后缀，不再拼
+                    }
+                    guard (2...12).contains(candidate.count),
+                          ocrMatchesEntirely("^[\\u4e00-\\u9fa5]+$", candidate),
+                          !candidate.contains("章") else { break }
+                    value += candidate
+                    conf = min(conf, lineConfidence(at: nextIndex - 1))
+                    joins += 1
+                }
+                if looksLikeCompany(value) {
+                    return OCRHit(value: value, confidence: conf)
+                }
+                return nil
+            }
+            return nil
+        }
+
+        // 保险方四级（spec §9.7）：标签 → 公司名称字段 → 「保险人」行 → 公司名正则兜底
         var insurer: OCRHit?
         if let hit = rawAfterLabel(["保险公司", "承保公司", "保险方"]),
            !isClause(hit.value) {
-            let value = ocrCleanFieldValue(
-                ocrCutAtLabels(hit.value, ["证件号码", "联系方式", "公司地址", "客服", "电话"]))
-            if value.contains("保险") { insurer = OCRHit(value: value, confidence: 0.9) }
+            let value = cleanCompanyCandidate(hit.value)
+            if looksLikeCompany(value) {
+                insurer = OCRHit(value: value,
+                                 confidence: lineConfidence(at: hit.lineIndex))
+            }
         }
-        if insurer == nil, let hit = rawAfterLabel(["公司名称"]), !isClause(hit.value) {
-            let value = ocrCleanFieldValue(
-                ocrCutAtLabels(hit.value, ["证件号码", "联系方式", "公司地址", "客服", "电话"]))
-            if value.contains("保险") { insurer = OCRHit(value: value, confidence: 0.85) }
+        if insurer == nil { insurer = companyNameField() }
+        if insurer == nil {
+            for (index, line) in lines.enumerated()
+            where line.contains("保险人") && !line.contains("被保险人")
+                && !isClause(line) {
+                guard let range = line.range(of: "保险人") else { continue }
+                var rest = String(line[range.upperBound...])
+                    .trimmingCharacters(in: .whitespaces)
+                while let first = rest.first, ":：·•-".contains(first) {
+                    rest = String(rest.dropFirst())
+                        .trimmingCharacters(in: .whitespaces)
+                }
+                let value = cleanCompanyCandidate(rest)
+                if looksLikeCompany(value) {
+                    insurer = OCRHit(value: value,
+                                     confidence: lineConfidence(at: index))
+                    break
+                }
+            }
         }
         if insurer == nil {
             let pattern = "[\\u4e00-\\u9fa5]{2,}保险[\\u4e00-\\u9fa5]{0,12}"
                 + "(?:股份有限公司|有限公司|分公司|支公司)"
-            if let groups = ocrRegexGroups(pattern, in: compact).first {
-                var value = groups[0]
-                for prefix in ["被保险人", "保险人"] where value.hasPrefix(prefix) {
-                    value = String(value.dropFirst(prefix.count))
-                }
-                if value.count >= 4 {
-                    insurer = OCRHit(value: value, confidence: 0.55)
+            outer: for (index, line) in lines.enumerated() where !isClause(line) {
+                let noSpace = line.filter { !$0.isWhitespace }
+                for groups in ocrRegexGroups(pattern, in: noSpace) {
+                    var value = groups[0]
+                    for prefix in ["被保险人", "保险人"]
+                    where value.hasPrefix(prefix) {
+                        value = String(value.dropFirst(prefix.count))
+                    }
+                    if value.count >= 4 {
+                        insurer = OCRHit(value: value,
+                                         confidence: lineConfidence(at: index))
+                        break outer
+                    }
                 }
             }
         }
         set("insurer", insurer)
 
-        // 被保险方：同行余文首段 → 其后 3 行裸姓名/姓名子标签
+        // 被保险方：同行余文首段 → 其后 3 行 → 其上 2 行子标签（findInsured）
         set("insured", findInsured(isClause: isClause))
 
-        // 保险期：标签值两日期 → findPeriod → 跨行「日期…至…日期/长期」
+        // 保险期四级（spec §9.7）：标签值两日期 → findPeriod → 跨行「至」正则
+        // （固定 0.8）→ 标签单日期作截止。单日期不抢先定案，避免把起始日误作整段。
         var period: OCRHit?
+        var singleDateHit: OCRHit?
         if let hit = rawAfterLabel(["保险期间", "保险期限", "保险期", "保险有效期"]) {
             let dates = extractDates(hit.value)
+            let conf = lineConfidence(at: hit.lineIndex)
             if dates.count >= 2 {
-                period = OCRHit(value: "\(dates[0]) 至 \(dates[1])", confidence: 0.9)
-            } else if hit.value.contains("长期"), let start = dates.first {
-                period = OCRHit(value: "\(start) 至 长期", confidence: 0.9)
+                period = OCRHit(value: "\(dates[0]) 至 \(dates[1])",
+                                confidence: conf)
             } else if let single = dates.first {
-                period = OCRHit(value: single, confidence: 0.85)
+                singleDateHit = OCRHit(value: single, confidence: conf)
             }
         }
-        if period == nil { period = findPeriod() }
+        if period == nil, let found = findPeriod() {
+            let dates = extractDates(found.value)
+            if dates.count >= 2 {
+                period = OCRHit(value: "\(dates[0]) 至 \(dates[1])",
+                                confidence: found.confidence)
+            } else if found.value.contains("长期"),
+                      !dates.isEmpty || singleDateHit == nil {
+                // 「起始 至 长期」直接用；只有「长期」且标签已有单日期时不抢先，
+                // 留给跨行正则/单日期兜底，免得丢掉起始日
+                period = found
+            }
+        }
         if period == nil {
             let pattern = ocrDatePattern + "(?:\\d{1,2}时\\d{1,2}分)?[^0-9]{0,16}?至"
                 + "[^0-9]{0,10}?(?:" + ocrDatePattern + "|长期)"
+                + "(?:\\d{1,2}时\\d{1,2}分)?"
             if let groups = ocrRegexGroups(pattern, in: compact).first,
                let start = isoFromGroups(groups, offset: 1) {
                 if groups[0].contains("长期") {
-                    period = OCRHit(value: "\(start) 至 长期", confidence: 0.85)
+                    period = OCRHit(value: "\(start) 至 长期", confidence: 0.8)
                 } else if let end = isoFromGroups(groups, offset: 4) {
-                    period = OCRHit(value: "\(start) 至 \(end)", confidence: 0.85)
+                    period = OCRHit(value: "\(start) 至 \(end)", confidence: 0.8)
                 }
             }
         }
+        if period == nil { period = singleDateHit }
         set("insurance_period", period)
 
         set("premium", findPremium(isClause: isClause))
 
-        // 车牌仅车险产出（全文含车险关键词或有车牌标签）
-        let vehicleWords = ["交强险", "商业险", "机动车", "车牌", "号牌号码",
-                            "车架号", "发动机号", "车辆识别代号"]
+        // 车牌仅车险产出（全文含车险关键词，spec §4.6/§9.7）
+        let vehicleWords = ["交强险", "商业险", "机动车", "车牌", "车牌号",
+                            "号牌号码", "车架号", "发动机号", "车辆识别代号"]
         if vehicleWords.contains(where: { compact.contains($0) })
             || upperCompact.contains("VIN") {
             let platePattern = "[\\u4e00-\\u9fa5][A-Z][A-Z0-9]{5,6}"
@@ -1593,9 +1799,17 @@ extension OCRParser {
                let groups = ocrRegexGroups(platePattern,
                                            in: hit.value.filter { !$0.isWhitespace }
                                                .uppercased()).first {
-                setValue("plate_number", groups[0], 0.9)
-            } else if let groups = ocrRegexGroups(platePattern, in: upperCompact).first {
-                setValue("plate_number", groups[0], 0.55)
+                setValue("plate_number", groups[0],
+                         lineConfidence(at: hit.lineIndex))
+            } else {
+                for (index, line) in lines.enumerated() {
+                    let noSpace = line.filter { !$0.isWhitespace }.uppercased()
+                    if let groups = ocrRegexGroups(platePattern, in: noSpace).first {
+                        setValue("plate_number", groups[0],
+                                 lineConfidence(at: index))
+                        break
+                    }
+                }
             }
         }
     }
@@ -1603,9 +1817,12 @@ extension OCRParser {
     func findInsured(isClause: (String) -> Bool) -> OCRHit? {
         let guardWords: Set<String> = [
             "住所", "电话", "传真", "邮编", "邮政编码", "联系方式", "证件类型", "证件号码",
-            "姓名", "名称", "性别", "民族", "出生日期", "车主", "行驶证车主", "被保险人",
-            "被保险方", "投保人", "保险人", "号牌号码", "车牌号", "车牌", "发动机号",
-            "保险费", "保险金额", "公司名称", "公司地址", "条款名称", "条款", "保险条款",
+            "姓名", "名称", "姓名/名称", "性别", "民族", "出生日期", "车主", "行驶证车主",
+            "被保险人", "被保险方", "投保人", "保险人", "号牌号码", "车牌号", "车牌",
+            "发动机号", "保险费", "保险金额", "公司名称", "公司地址", "条款名称", "条款",
+            "保险条款", "保障内容", "保险责任", "保障责任", "险种名称", "产品名称",
+            "合同名称", "保单名称", "保险名称", "责任名称", "保险项目", "承保险种",
+            "保险种类", "条款内容", "保障项目",
         ]
         func looksLikeInsured(_ raw: String) -> String? {
             var value = ocrCutAtLabels(raw, ["证件号码", "证件类型", "住所", "电话",
@@ -1614,25 +1831,40 @@ extension OCRParser {
             for prefix in ["姓名/名称", "姓名", "名称"] where value.hasPrefix(prefix) {
                 value = ocrCleanFieldValue(String(value.dropFirst(prefix.count)))
             }
-            let firstToken = value.split(whereSeparator: { $0.isWhitespace }).first
-                .map(String.init) ?? ""
-            let noSpace = firstToken.filter { !$0.isWhitespace }
-            guard noSpace.count >= 2, !guardWords.contains(noSpace),
-                  !isClause(noSpace) else { return nil }
             let labelWords = ["条款", "名称", "保险", "保单", "合同", "责任", "保障",
                               "险种", "产品"]
-            if ocrMatchesEntirely("^[\\u4e00-\\u9fa5·•]{2,4}$", noSpace),
-               !labelWords.contains(where: { noSpace.contains($0) }) {
-                return noSpace
-            }
             let unitSuffixes = ["局", "中心", "学校", "医院", "银行", "厂", "店"]
-            if noSpace.count <= 30,
-               ocrMatchesEntirely("^[\\u4e00-\\u9fa5A-Za-z·•]+$", noSpace),
-               noSpace.contains("公司") || noSpace.contains("单位")
-                || unitSuffixes.contains(where: { noSpace.hasSuffix($0) }) {
-                return noSpace
+            func check(_ candidate: String) -> String? {
+                guard candidate.count >= 2, !guardWords.contains(candidate),
+                      !isClause(candidate) else { return nil }
+                if ocrMatchesEntirely("^[\\u4e00-\\u9fa5·•]{2,4}$", candidate),
+                   !labelWords.contains(where: { candidate.contains($0) }) {
+                    return candidate
+                }
+                if candidate.count <= 30,
+                   ocrMatchesEntirely("^[\\u4e00-\\u9fa5A-Za-z·•]+$", candidate),
+                   candidate.contains("公司") || candidate.contains("单位")
+                    || unitSuffixes.contains(where: { candidate.hasSuffix($0) }) {
+                    return candidate
+                }
+                return nil
             }
-            return nil
+            // 同行余文取首段；单位名被空格拆开时再试整段去空白
+            let firstToken = value.split(whereSeparator: { $0.isWhitespace }).first
+                .map(String.init) ?? ""
+            if let hit = check(firstToken.filter { !$0.isWhitespace }) {
+                return hit
+            }
+            return check(value.filter { !$0.isWhitespace })
+        }
+        func restAfter(_ label: String, in line: String) -> String? {
+            guard let range = line.range(of: label) else { return nil }
+            var rest = String(line[range.upperBound...])
+                .trimmingCharacters(in: .whitespaces)
+            while let first = rest.first, ":：·•-".contains(first) {
+                rest = String(rest.dropFirst()).trimmingCharacters(in: .whitespaces)
+            }
+            return rest.isEmpty ? nil : rest
         }
 
         let nextSectionWords = ["保险人", "保险期间", "保险车辆", "保险费", "特别约定",
@@ -1640,15 +1872,34 @@ extension OCRParser {
                                 "保险单号", "保单号"]
         for (index, line) in lines.enumerated()
         where (line.contains("被保险人") || line.contains("被保险方")) && !isClause(line) {
-            if let hit = rawAfterLabel(["被保险人", "被保险方"]),
-               hit.lineIndex == index, let value = looksLikeInsured(hit.value) {
-                return OCRHit(value: value, confidence: 0.9)
+            // ① 同行余文首段
+            for label in ["被保险人", "被保险方"] {
+                if let rest = restAfter(label, in: line),
+                   let value = looksLikeInsured(rest) {
+                    return OCRHit(value: value,
+                                  confidence: lineConfidence(at: index))
+                }
             }
-            for next in lines.dropFirst(index + 1).prefix(3) {
+            // ② 其后 3 行：子标签行取其后首段，或裸姓名/单位行
+            for offset in 1...3 where index + offset < lines.count {
+                let next = lines[index + offset]
                 if nextSectionWords.contains(where: { next.hasPrefix($0) }) { break }
                 if next.isEmpty || isClause(next) { continue }
                 if let value = looksLikeInsured(next) {
-                    return OCRHit(value: value, confidence: 0.85)
+                    return OCRHit(value: value,
+                                  confidence: lineConfidence(at: index + offset))
+                }
+            }
+            // ③ 其上 2 行只认「姓名/名称」子标签行（表格首行在上、标签居中时）
+            for offset in 1...2 where index - offset >= 0 {
+                let above = lines[index - offset]
+                if nextSectionWords.contains(where: { above.hasPrefix($0) }) { break }
+                let trimmed = above.trimmingCharacters(in: .whitespaces)
+                guard trimmed.hasPrefix("姓名") || trimmed.hasPrefix("名称")
+                else { continue }
+                if let value = looksLikeInsured(trimmed) {
+                    return OCRHit(value: value,
+                                  confidence: lineConfidence(at: index - offset))
                 }
             }
         }
@@ -1657,10 +1908,16 @@ extension OCRParser {
 
     func findPremium(isClause: (String) -> Bool) -> OCRHit? {
         let labels = ["总保险费", "保险费合计", "保费合计", "实收保费", "保险费", "保费"]
+        let totalLabels = Array(labels.prefix(4))
+        let nextSectionWords = ["保险人", "保险期间", "保险车辆", "特别约定",
+                                "重要提示", "投保人", "保险金额", "承保险种",
+                                "保险合同", "保险单号", "保单号"]
         func moneyAmount(_ text: String) -> String? {
             let head = text.components(separatedBy: "其中").first ?? text
-            let pattern = "([¥￥])?\\s*([\\d,]+(?:\\.\\d{1,2})?)\\s*(元)?"
+            // 末组捕获紧跟的 %：百分比（如费率 0.5%）不是保费，跳过（spec §9.7）
+            let pattern = "([¥￥])?\\s*([\\d,]+(?:\\.\\d{1,2})?)\\s*(元)?(\\s*%)?"
             for groups in ocrRegexGroups(pattern, in: head) {
+                if !groups[4].isEmpty { continue }
                 let hasSymbol = !groups[1].isEmpty
                 let hasYuan = !groups[3].isEmpty
                 let hasDecimal = groups[2].contains(".")
@@ -1671,26 +1928,56 @@ extension OCRParser {
             }
             return nil
         }
-        // 总额标签候选优先，其余按文档序
+        // 总额标签候选优先（文档序），其余按文档序；跳过条款行与「交付保险费」行
         var candidateIndices: [Int] = []
-        for label in labels {
-            for (index, line) in lines.enumerated()
-            where line.contains(label) && !isClause(line)
-                && !line.contains("交付保险费") && !candidateIndices.contains(index) {
-                candidateIndices.append(index)
-            }
+        for (index, line) in lines.enumerated()
+        where totalLabels.contains(where: { line.contains($0) })
+            && !isClause(line) && !line.contains("交付保险费") {
+            candidateIndices.append(index)
+        }
+        for (index, line) in lines.enumerated()
+        where labels.contains(where: { line.contains($0) })
+            && !isClause(line) && !line.contains("交付保险费")
+            && !candidateIndices.contains(index) {
+            candidateIndices.append(index)
         }
         for index in candidateIndices {
             let line = lines[index]
-            guard let label = labels.first(where: { line.contains($0) }),
-                  let range = line.range(of: label) else { continue }
-            if let amount = moneyAmount(String(line[range.upperBound...])) {
-                return OCRHit(value: amount, confidence: 0.9)
+            // 行内最早出现的标签（同位置取更长者，如「总保险费」压过「保险费」）
+            var bestLabel: String?
+            var bestRange: Range<String.Index>?
+            for label in labels {
+                guard let range = line.range(of: label) else { continue }
+                if let current = bestRange {
+                    if range.lowerBound < current.lowerBound
+                        || (range.lowerBound == current.lowerBound
+                            && label.count > (bestLabel?.count ?? 0)) {
+                        bestLabel = label
+                        bestRange = range
+                    }
+                } else {
+                    bestLabel = label
+                    bestRange = range
+                }
             }
-            for next in lines.dropFirst(index + 1).prefix(2) where !next.isEmpty {
+            guard let range = bestRange else { continue }
+            _ = bestLabel
+            if let amount = moneyAmount(String(line[range.upperBound...])) {
+                return OCRHit(value: amount, confidence: lineConfidence(at: index))
+            }
+            // 向下找金额：跳空行，遇下一栏开头或另一保费标签行停
+            var examined = 0
+            var nextIndex = index + 1
+            while examined < 2, nextIndex < lines.count {
+                let next = lines[nextIndex]
+                nextIndex += 1
+                if next.trimmingCharacters(in: .whitespaces).isEmpty { continue }
+                examined += 1
+                if nextSectionWords.contains(where: { next.hasPrefix($0) }) { break }
                 if labels.contains(where: { next.contains($0) }) { break }
                 if let amount = moneyAmount(next) {
-                    return OCRHit(value: amount, confidence: 0.85)
+                    return OCRHit(value: amount,
+                                  confidence: lineConfidence(at: nextIndex - 1))
                 }
             }
         }
@@ -1703,7 +1990,7 @@ extension OCRParser {
             set("number", idHit)
         } else if let cardHit = findBankCardNumber() {
             set("number", cardHit)
-        } else if let hit = firstMatchInLines("(?<!\\d)\\d{6,}(?!\\d)", conf: 0.55) {
+        } else if let hit = firstMatchInLines("(?<!\\d)\\d{6,}(?!\\d)") {
             set("number", hit)
         }
         set("date", findDate())
@@ -1719,11 +2006,13 @@ extension OCRParser {
 
 private struct OCRLine: Sendable, Equatable {
     var text: String
-    var confidence: Double
+    var confidence: Double   // Vision observation 置信度（spec §1.1）
     var minX: Double
     var minY: Double
     var width: Double
     var height: Double
+    var source: String = "raw"   // "raw" 原图 / "enhanced" 增强图胜出行（spec §5）
+    var hasBox: Bool { width > 0 && height > 0 }
 }
 
 private struct OCROrientationTrial: Sendable {
@@ -1780,23 +2069,22 @@ enum OCRService {
         }
 
         // 保存图始终为转正后的全尺寸图（0° 时即 EXIF 烘焙图），不存缩小/增强图。
-        let corrected = best.angle == 0
+        // 180° 校验驱动重认采用时 corrected 再转 180°（见下方），故为 var。
+        var corrected = best.angle == 0
             ? base : ocrRotateClockwise(base, degrees: best.angle)
 
-        // 双路精认：原图 + 增强图（放大/灰度/对比度/锐化）；第三路关语言纠正补号码类字段，
+        // 双路精认：原图 + 增强图（长边≤2000/灰度/对比度1.4/3×3锐化，spec §5）；
+        // 第三路关语言纠正补号码类字段，
         // 语言纠正会把号码串「纠」成词，关掉后数字更原样。
         let ocrInput = ocrDownscaled(corrected, maxLongEdge: 2800)
         let enhanced = ocrEnhancedImage(ocrInput)
         var passImages: [UIImage] = [ocrInput]
-        var passNames: [String] = ["原图"]
         var passCorrection: [Bool] = [true]
         if let enhanced = enhanced {
             passImages.append(enhanced)
-            passNames.append("增强")
             passCorrection.append(true)
         }
         passImages.append(enhanced ?? ocrInput)
-        passNames.append("无纠正")
         passCorrection.append(false)
 
         let passResults = await withTaskGroup(of: OCRPassResult.self) { group in
@@ -1827,10 +2115,10 @@ enum OCRService {
         let enhancedLines = enhanced != nil && passLines.count > 1
             ? passLines[1] : []
         let noCorrectionLines = passLines.last ?? []
-        let mergedLines = ocrMergedLines(originalLines, enhancedLines)
+        var mergedLines = ocrMergedLines(originalLines, enhancedLines)
 
         let hint = hintTypeId?.trimmingCharacters(in: .whitespaces)
-        let typeId = (hint != nil && !hint!.isEmpty)
+        var typeId = (hint != nil && !hint!.isEmpty)
             ? hint : ocrDetectType(lines: mergedLines)
 
         // 字段合并：各路分别解析后按 key 选最佳候选（校验通过 > 置信度 > 路序）；
@@ -1849,24 +2137,93 @@ enum OCRService {
         if enhanced != nil { fieldPasses.append((enhancedLines, nil)) }
         fieldPasses.append((mergedLines, nil))
         fieldPasses.append((noCorrectionLines, numberKeys))
-        let merged = ocrMergedFields(passes: fieldPasses, typeId: typeId)
+        var merged = ocrMergedFields(passes: fieldPasses, typeId: typeId)
+
+        // 180° 校验驱动重认（spec §6.4 ocr_flow._parseWithUpsideDownRetry）：
+        // 仅 bank_card 卡号 / id_card 身份证号已认出但校验失败时触发——倒置
+        // 6/9 互换使 Luhn/校验码失败，是比方向分数可靠的信号。四方向试认
+        // 已含 180°，此路是选向误判倒置图时的兜底。重认走普通识别不走增强，
+        // 银行卡候选追加首认行（extraAttempts）；新关键号码存在且校验通过
+        // 才采用（照片同步转正），否则保留原结果、原图不动。
+        var upsideDownRetryAdopted = false
+        let retryKey: String? = typeId == "id_card" ? "id_number"
+            : (typeId == "bank_card" ? "card_number" : nil)
+        if let retryKey = retryKey,
+           let keyValue = merged.fields[retryKey],
+           Validators.issue(typeId: typeId ?? "", key: retryKey,
+                            value: keyValue) != nil {
+            let flipped = ocrRotateClockwise(corrected, degrees: 180)
+            let flippedInput = ocrDownscaled(flipped, maxLongEdge: 2800)
+            let flippedRaw = await ocrRecognizeLines(
+                flippedInput, usesLanguageCorrection: true,
+                minimumTextHeight: 0.012)
+            let flippedLines: [OCRLine] = flippedRaw.compactMap { line in
+                let text = ocrNormalizeLine(line.text)
+                guard !text.isEmpty else { return nil }
+                var normalized = line
+                normalized.text = text
+                return normalized
+            }
+            if !flippedLines.isEmpty {
+                // 自动型重认后重新判型（spec §6.5），判不出沿用原类型
+                let retryTypeId = (hint != nil && !hint!.isEmpty)
+                    ? hint : (ocrDetectType(lines: flippedLines) ?? typeId)
+                let retryMerged = ocrMergedFields(
+                    passes: [(flippedLines, nil),
+                             (mergedLines, ["card_number"])],
+                    typeId: retryTypeId)
+                let adoptedKey: String? = retryTypeId == "id_card"
+                    ? "id_number"
+                    : (retryTypeId == "bank_card" ? "card_number" : retryKey)
+                if let adoptedKey = adoptedKey,
+                   let adoptedValue = retryMerged.fields[adoptedKey],
+                   Validators.issue(typeId: retryTypeId ?? "",
+                                    key: adoptedKey,
+                                    value: adoptedValue) == nil {
+                    typeId = retryTypeId
+                    merged = retryMerged
+                    mergedLines = flippedLines
+                    corrected = flipped
+                    upsideDownRetryAdopted = true
+                }
+            }
+        }
 
         let scoreText = trials.map { trial in
             "\(trial.angle)°=\(String(format: "%.0f", trial.score))"
                 + "(字\(trial.charCount)/词\(trial.keywordHits)"
                 + "/横\(String(format: "%.2f", trial.horizontalRatio)))"
         }.joined(separator: "，")
-        var debugLines = ["方向：旋转 \(best.angle)° 后识别（各方向得分 \(scoreText)）"]
-        for (index, lines) in passLines.enumerated() {
-            let name = index < passNames.count ? passNames[index] : "路\(index)"
-            if lines.isEmpty {
-                debugLines.append("[\(name)] （无识别行）")
-            } else {
-                debugLines += lines.map {
-                    "[\(name) \(String(format: "%.2f", $0.confidence))] \($0.text)"
-                }
+        // 识别原文照 spec §12：标题 + 合并后逐行 [原图|增强 置信度] + 方向行。
+        // 第三路无纠正不在 Flutter 形态内，但其号码可能被采用，附在后面标明来源，
+        // 免得核对时找不到字段出处。
+        var debugLines: [String]
+        if upsideDownRetryAdopted {
+            debugLines = ["180° 重认后采用（原识别关键号码校验失败）"]
+        } else if enhanced == nil {
+            debugLines = ["增强失败，未做合并"]
+        } else if originalLines.isEmpty && enhancedLines.isEmpty {
+            debugLines = ["识别未成功（empty），未做增强合并"]
+        } else {
+            debugLines = ["合并后 \(mergedLines.count) 行"
+                + "（原图 \(originalLines.count) 行，增强图 \(enhancedLines.count) 行）"]
+        }
+        if mergedLines.isEmpty {
+            debugLines.append("（无识别行）")
+        } else {
+            debugLines += mergedLines.map {
+                "[\($0.source == "enhanced" ? "增强" : "原图") "
+                    + "\(String(format: "%.2f", $0.confidence))] \($0.text)"
             }
         }
+        if !upsideDownRetryAdopted, !noCorrectionLines.isEmpty {
+            debugLines += noCorrectionLines.map {
+                "[无纠正 \(String(format: "%.2f", $0.confidence))] \($0.text)"
+            }
+        }
+        debugLines.append(
+            "方向：旋转 \(best.angle)° 后识别（各方向得分 \(scoreText)）"
+                + (upsideDownRetryAdopted ? "，后经 180° 重认采用" : ""))
 
         return OCRResult(
             typeId: typeId,
@@ -1948,36 +2305,47 @@ private func ocrOrientationTrial(angle: Int, lines: [OCRLine]) -> OCROrientation
         horizontalRatio: horizontalRatio)
 }
 
-/// 两路行合并去重：保留原图行序，增强路独有行追加；互为子串时保留更长的一行
-/// （地址更全）。行置信度随保留的那一行走，供纠错预算与识别原文标注。
+/// 双路行合并照 spec §5 mergeOcrLines：原图行是底线一行不少；逐增强行找
+/// 位置最近的原图行（包围盒中心欧氏距离 < 0.04 算同一位置，任一无盒时按
+/// normalize 文字相等算距离 0、否则 ∞）；同位置且增强置信度 > 原图 + 0.05
+/// 才替换（source 标 enhanced），否则丢弃；无同位置的新行置信度 ≥ 0.5 才补入。
+/// 合并后按 §1.2 规则重排（minY 差 > 0.02 从上到下，否则 minX 从左到右）。
 private func ocrMergedLines(_ primary: [OCRLine], _ secondary: [OCRLine]) -> [OCRLine] {
-    func key(_ line: OCRLine) -> String {
-        line.text.uppercased().filter { $0.isLetter || $0.isNumber }
-    }
     var result = primary
-    var keys = primary.map(key)
+    func distance(_ a: OCRLine, _ b: OCRLine) -> Double {
+        if a.hasBox, b.hasBox {
+            let dx = (a.minX + a.width / 2) - (b.minX + b.width / 2)
+            let dy = (a.minY + a.height / 2) - (b.minY + b.height / 2)
+            return (dx * dx + dy * dy).squareRoot()
+        }
+        return ocrNormalizeLine(a.text) == ocrNormalizeLine(b.text)
+            ? 0 : Double.infinity
+    }
     for line in secondary {
-        let lineKey = key(line)
-        guard lineKey.count >= 2 else {
-            if !result.contains(line) {
-                result.append(line)
-                keys.append(lineKey)
+        var nearestIndex: Int?
+        var nearestDistance = Double.infinity
+        for index in primary.indices {
+            let d = distance(line, primary[index])
+            if d < nearestDistance {
+                nearestDistance = d
+                nearestIndex = index
             }
-            continue
         }
-        if keys.contains(lineKey) { continue }
-        if let index = keys.firstIndex(where: {
-            $0.count >= 4 && lineKey.contains($0)
-        }) {
-            result[index] = line
-            keys[index] = lineKey
-            continue
+        if let index = nearestIndex, nearestDistance < 0.04 {
+            if line.confidence > result[index].confidence + 0.05 {
+                var replaced = line
+                replaced.source = "enhanced"
+                result[index] = replaced
+            }
+        } else if line.confidence >= 0.5 {
+            var inserted = line
+            inserted.source = "enhanced"
+            result.append(inserted)
         }
-        if keys.contains(where: { $0.count >= 4 && $0.contains(lineKey) }) {
-            continue
-        }
-        result.append(line)
-        keys.append(lineKey)
+    }
+    result.sort {
+        if abs($0.minY - $1.minY) > 0.02 { return $0.minY > $1.minY }
+        return $0.minX < $1.minX
     }
     return result
 }
@@ -2004,7 +2372,7 @@ private func ocrMergedFields(
             if let allowed = pass.allowedKeys, !allowed.contains(key) { continue }
             candidates[key, default: []].append(OCRFieldCandidate(
                 value: value,
-                confidence: parser.confidence[key] ?? 0.55,
+                confidence: parser.confidence[key] ?? 0,
                 passIndex: passIndex))
         }
     }
@@ -2058,30 +2426,33 @@ private func ocrMergedFields(
         }
     }
 
-    // 跨路推导补空：号码只在无纠正路认出时，卡组织/发卡银行/出生/性别仍可推导
+    // 跨路推导补空：号码只在无纠正路认出时，卡组织/发卡银行/出生/性别仍可推导，
+    // 置信度取号码字段置信度（BIN 路口径，spec §11）
     if typeId == "bank_card", let cardNumber = fields["card_number"] {
+        let cardConf = confidence["card_number"] ?? 0
         if fields["card_scheme"] == nil,
            let scheme = cardSchemeFromBin(cardNumber) {
             fields["card_scheme"] = scheme
-            confidence["card_scheme"] = 0.85
+            confidence["card_scheme"] = cardConf
         }
         if fields["bank_name"] == nil,
            let bank = ocrBankBin6[String(cardNumber.prefix(6))] {
             fields["bank_name"] = bank
-            confidence["bank_name"] = 0.85
+            confidence["bank_name"] = cardConf
         }
     }
     if typeId == "id_card" || typeId == "driver_license" {
-        let number = fields["id_number"] ?? fields["license_number"]
-        if let number = number {
+        let numberKey = fields["id_number"] != nil ? "id_number" : "license_number"
+        if let number = fields[numberKey] {
+            let numberConf = confidence[numberKey] ?? 0
             if fields["birth_date"] == nil,
                let birth = ocrBirthDateFromId(number) {
                 fields["birth_date"] = birth
-                confidence["birth_date"] = 0.85
+                confidence["birth_date"] = numberConf
             }
             if fields["gender"] == nil, let gender = ocrGenderFromId(number) {
                 fields["gender"] = gender
-                confidence["gender"] = 0.85
+                confidence["gender"] = numberConf
             }
         }
     }
@@ -2131,14 +2502,14 @@ private func ocrRecognizeLines(_ image: UIImage,
                 let box = observation.boundingBox
                 lines.append(OCRLine(
                     text: candidate.string,
-                    confidence: Double(candidate.confidence),
+                    // spec §1.1：置信度用 observation 级，不是 candidate 的
+                    confidence: Double(observation.confidence),
                     minX: Double(box.minX), minY: Double(box.minY),
                     width: Double(box.width), height: Double(box.height)))
             }
+            // 行排序照 spec §1.2：minY 差 > 0.02 从上到下，否则 minX 从左到右
             lines.sort {
-                let centerY0 = $0.minY + $0.height / 2
-                let centerY1 = $1.minY + $1.height / 2
-                if abs(centerY0 - centerY1) > 0.015 { return centerY0 > centerY1 }
+                if abs($0.minY - $1.minY) > 0.02 { return $0.minY > $1.minY }
                 return $0.minX < $1.minX
             }
             resumeOnce(lines)
@@ -2181,32 +2552,33 @@ private func ocrDownscaled(_ image: UIImage, maxLongEdge: CGFloat) -> UIImage {
 
 private let ocrCIContext = CIContext(options: [.useSoftwareRenderer: false])
 
-/// 增强图：长边不足 2200 时 Lanczos 放大，再灰度+对比度+锐化。失败返回 nil（只跑原图路）。
-/// 增强可能伤彩色卡面/浅色字，所以只作第二路与原图合并，不替代原图。
+/// 增强图照 spec §5 image_enhance：长边 > 2000 缩到 2000 → 转灰度 →
+/// 对比度 ×1.4 → 3×3 锐化卷积 [0,-1,0,-1,5,-1,0,-1,0]（内存图等价实现，
+/// 省去 Flutter 的 JPEG quality 90 落盘）。失败返回 nil（只跑原图路）。
+/// 增强可能伤彩色卡面/浅色字，所以只作第二路按 §5 规则合并，不替代原图。
 private func ocrEnhancedImage(_ image: UIImage) -> UIImage? {
     guard let cgImage = image.cgImage else { return nil }
     var ciImage = CIImage(cgImage: cgImage)
     let longEdge = max(ciImage.extent.width, ciImage.extent.height)
-    if longEdge > 0, longEdge < 2200 {
-        let scale = min(2.0, 2200 / longEdge)
-        if scale > 1.05, let filter = CIFilter(name: "CILanczosScaleTransform") {
-            filter.setValue(ciImage, forKey: kCIInputImageKey)
-            filter.setValue(scale, forKey: "inputScale")
-            filter.setValue(1.0, forKey: "inputAspectRatio")
-            if let output = filter.outputImage { ciImage = output }
-        }
+    if longEdge > 2000, let filter = CIFilter(name: "CILanczosScaleTransform") {
+        filter.setValue(ciImage, forKey: kCIInputImageKey)
+        filter.setValue(2000 / longEdge, forKey: "inputScale")
+        filter.setValue(1.0, forKey: "inputAspectRatio")
+        if let output = filter.outputImage { ciImage = output }
     }
     if let filter = CIFilter(name: "CIColorControls") {
         filter.setValue(ciImage, forKey: kCIInputImageKey)
         filter.setValue(0.0, forKey: "inputSaturation")
         filter.setValue(0.0, forKey: "inputBrightness")
-        filter.setValue(1.18, forKey: "inputContrast")
+        filter.setValue(1.4, forKey: "inputContrast")
         if let output = filter.outputImage { ciImage = output }
     }
-    if let filter = CIFilter(name: "CISharpenLuminance") {
+    if let filter = CIFilter(name: "CIConvolution3X3") {
         filter.setValue(ciImage, forKey: kCIInputImageKey)
-        filter.setValue(1.6, forKey: "inputRadius")
-        filter.setValue(0.55, forKey: "inputSharpness")
+        filter.setValue(
+            CIVector(values: [0, -1, 0, -1, 5, -1, 0, -1, 0], count: 9),
+            forKey: "inputWeights")
+        filter.setValue(0.0, forKey: "inputBias")
         if let output = filter.outputImage { ciImage = output }
     }
     let extent = ciImage.extent.integral

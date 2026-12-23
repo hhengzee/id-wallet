@@ -16,13 +16,23 @@ import UIKit
 ///   拖动 onEnded 一律不抑制，绝不吞点按。另以 lockedDragID/draggingID
 ///   状态守卫兜底「拖动后静止再松手」时 Button 先于拖动 onEnded 触发。
 /// - 方向锁定：卡堆态拖动首次越过阈值即锁定横/纵。横=左滑露隐藏/删除，
-///   纵=卡堆滚动（stackScrollOffset，橡皮筋+松手惯性回弹到 clamp 区间），
+///   纵=Wallet 轮播（stackScrollOffset，参数对齐 Flutter wallet_stack.dart：
+///   peek 56 刚性间距、1:1 跟手、边界橡皮筋常数 0.55/维度 1 张、松手按
+///   0.99 衰减动量投射就近吸附到整张卡、吸附弹簧 response 0.35/阻尼 0.8
+///   并继承限幅 ±2.7 张/秒的松手速度，见 WalletCarousel），
 ///   锁定后不串扰；滚动/左滑中长按排序不进入（lockedDragID 守卫），
 ///   长按排序中普通拖动不识别（draggingID 守卫）。
+/// - 全页右滑返回：详情/编辑/添加/设置 sheet 外包 SwipeBackPage（文件末尾，
+///   参数对齐 Flutter apple_design.dart：当前页 1:1 跟手、松手只看是否过
+///   屏宽 1/3、弹簧 response 0.35/阻尼 0.8 继承松手速度；首页作底层
+///   左移 60×(1-进度) + 黑色遮罩 0.2×(1-进度) 视差回位）。sheet 下滑
+///   关闭保留作兜底；横向滚动区/文本框/开关等内层横向手势优先，不抢。
 /// - 展开态：禁用滚动/左滑/排序，拖动只做上滑/右滑收起；点展开卡收起，
-///   顶栏「返回」按钮收起；点底部露边卡切换展开。
-/// - 筛选叠加：成员（左胶囊，默认「证件夹夹」=全部）× 类型（右胶囊，
-///   0 张类型不进菜单）× 只看即将到期（点到期横幅切换）× 搜索，互不清除。
+///   点面板右上「收起」收起；点底部露边卡切换展开。
+/// - 筛选语义（对齐 Flutter）：成员（左胶囊，默认「证件夹夹」=全部）与
+///   搜索叠加；类型（右胶囊，0 张类型不进菜单）与「只看即将到期」互斥——
+///   选类型/「全部」取消只看，进只看清类型筛选；只看列表按到期日升序，
+///   横幅张数是全库即将到期数（不按成员筛选）。
 /// - 搜索退出：未输入时点卡片/空白或右滑卡片退出搜索且不展开；有词时
 ///   点卡照常展开、不退出。右滑退出只在卡堆态且操作未打开时生效，
 ///   展开态右滑仍是收起（不改已修好的手势）。
@@ -42,12 +52,16 @@ struct WalletPrototypeView: View {
     @State private var reorderTranslation: CGFloat = 0
     /// 按卡抑制点按的截止时间；只在真拖动/真排序时写入（见 suppressTap）。
     @State private var suppressTapUntilByID: [String: Date] = [:]
-    /// 卡堆纵向滚动偏移，<= 0 为向上滚；下限见 minScrollOffset。
+    /// 卡堆纵向滚动偏移，<= 0 为向上滚；静止时恒为 -index×peek（吸附点），
+    /// 下限见 minScrollOffset（末卡顶到堆顶，与 Flutter 轮播偏移 s∈[0,count-1] 同义）。
     @State private var stackScrollOffset: CGFloat = 0
+    /// 本次纵向拖动开始时的轮播偏移（单位：张，未橡皮筋）；松手算越界量用。
+    @State private var carouselDragStartPosition: CGFloat?
+    /// 全页右滑返回进度（0=页面完全盖住首页，1=已滑出）；驱动首页视差底层。
+    @State private var pageSwipeProgress: CGFloat = 0
     /// 当前普通拖动锁定的卡与方向；nil 表示没有进行中的拖动。
     @State private var lockedDragID: String?
     @State private var lockedAxis: DragAxis?
-    @State private var lastDragTranslation: CGSize = .zero
     @State private var viewportHeight: CGFloat = 0
 
     private enum DragAxis {
@@ -89,7 +103,7 @@ struct WalletPrototypeView: View {
         .spring(response: 0.42, dampingFraction: 0.86)
     }
 
-    /// 首页基数：未隐藏、未删除（成员/类型菜单的张数都以此为口径）。
+    /// 首页基数：未隐藏、未删除（到期横幅全库张数以此为口径）。
     private var baseDocs: [DocumentRecord] {
         store.documents.filter { !$0.hidden && $0.deletedAt == nil }
     }
@@ -99,20 +113,11 @@ struct WalletPrototypeView: View {
         doc.memberId ?? store.members.first(where: { $0.isPrimary })?.id
     }
 
-    private func memberCount(_ memberID: String) -> Int {
-        baseDocs.filter { effectiveMemberID($0) == memberID }.count
-    }
-
-    /// 成员筛选后（类型菜单张数的基数再叠加到期筛选，见 typeBasisDocs）。
+    /// 成员筛选后；类型菜单张数以此为基数（选类型会取消只看，
+    /// 故不叠加到期筛选，菜单张数即点下去能看到的张数）。
     private var memberDocs: [DocumentRecord] {
         guard let memberFilterID else { return baseDocs }
         return baseDocs.filter { effectiveMemberID($0) == memberFilterID }
-    }
-
-    /// 类型筛选的计数基数：成员 × 只看即将到期（不含类型自身与搜索，
-    /// 这样菜单里每项张数就是点下去能看到的张数）。
-    private var typeBasisDocs: [DocumentRecord] {
-        onlyExpiring ? memberDocs.filter { $0.isExpiringSoon } : memberDocs
     }
 
     private struct TypeFilterOption: Identifiable {
@@ -125,7 +130,7 @@ struct WalletPrototypeView: View {
     /// 类型表里没有的遗留 typeId 追加在后，名字走 Schemas 兜底。
     private var typeFilterOptions: [TypeFilterOption] {
         var counts: [String: Int] = [:]
-        for doc in typeBasisDocs { counts[doc.typeId, default: 0] += 1 }
+        for doc in memberDocs { counts[doc.typeId, default: 0] += 1 }
         var options: [TypeFilterOption] = []
         for type in store.types {
             if let count = counts[type.id], count > 0 {
@@ -144,15 +149,36 @@ struct WalletPrototypeView: View {
     }
 
     private var visibleDocs: [DocumentRecord] {
-        var docs = typeBasisDocs
+        var docs = memberDocs
+        if onlyExpiring {
+            // 只看即将到期：按到期日升序（已过期在最前）。
+            docs = docs.filter { $0.isExpiringSoon }
+                .sorted { ($0.expiryDate ?? .distantFuture) < ($1.expiryDate ?? .distantFuture) }
+        }
         if let typeFilterID {
             docs = docs.filter { $0.typeId == typeFilterID }
         }
         let q = searchText.trimmingCharacters(in: .whitespaces)
         if !q.isEmpty {
-            docs = docs.filter { $0.label.contains(q) || $0.number.contains(q) }
+            // 只搜 label + number 子串，ASCII 大小写不敏感（对齐 SQL LIKE）。
+            let needle = Self.asciiLowercased(q)
+            docs = docs.filter {
+                Self.asciiLowercased($0.label).contains(needle)
+                    || Self.asciiLowercased($0.number).contains(needle)
+            }
         }
         return docs
+    }
+
+    /// 只折叠 ASCII A–Z，其余字符原样（LIKE 的大小写不敏感只及 ASCII）。
+    private static func asciiLowercased(_ text: String) -> String {
+        String(text.unicodeScalars.map { scalar in
+            if scalar.value >= 65, scalar.value <= 90,
+               let lowered = UnicodeScalar(scalar.value + 32) {
+                return Character(lowered)
+            }
+            return Character(scalar)
+        })
     }
 
     private var expandedDoc: DocumentRecord? {
@@ -170,14 +196,24 @@ struct WalletPrototypeView: View {
         expandedID == nil && (!expiringDocs.isEmpty || onlyExpiring)
     }
 
-    private var hasActiveFilter: Bool {
-        memberFilterID != nil || typeFilterID != nil || onlyExpiring
-            || !searchText.trimmingCharacters(in: .whitespaces).isEmpty
-    }
-
     /// 搜索已打开且未输入：点卡片/空白、右滑卡片都退出搜索且不展开。
     private var searchExitArmed: Bool {
         showSearch && searchText.trimmingCharacters(in: .whitespaces).isEmpty
+    }
+
+    /// 是否有全页页面盖在首页上（详情/编辑/添加/设置走 SwipeBackPage
+    /// 右滑返回；照片全屏查看有自己的拖动关闭，只借底层视差、不报进度）。
+    private var pagePresented: Bool {
+        showSettings || showAdd || editingDoc != nil || detailDocID != nil
+            || viewerSelection != nil
+    }
+
+    /// 首页被盖住的程度：1=完全盖住（左移 60、最暗），0=完全露出回位。
+    /// 对齐 Flutter SwipeBackUnderlay：maxParallax 60、maxDim 0.2，
+    /// covered = 1 - 右滑进度，与手指严格同步。
+    private var underlayCovered: CGFloat {
+        guard pagePresented else { return 0 }
+        return min(1, max(0, 1 - pageSwipeProgress))
     }
 
     var body: some View {
@@ -188,7 +224,10 @@ struct WalletPrototypeView: View {
                 // 卡片在它之上、点卡走 handleTap，互不遮挡。
                 background
 
-                if visibleDocs.isEmpty {
+                if let databaseError = store.databaseError {
+                    // 库打开失败：明示错误，不呈「钱包还是空的」误导用户。
+                    databaseErrorState(databaseError)
+                } else if visibleDocs.isEmpty {
                     emptyState
                 } else {
                     ForEach(Array(visibleDocs.enumerated()), id: \.element.id) { index, doc in
@@ -241,6 +280,18 @@ struct WalletPrototypeView: View {
                 clampStackScroll()
             }
         }
+        // 视差底层：页面盖上来时首页左移 60 并变暗 0.2，右滑返回时随
+        // pageSwipeProgress 同步回位变亮。遮罩不吃触摸；页面呈现/关闭
+        // 的 covered 变化用临界阻尼弹簧（response 0.35，对齐 Flutter
+        // 进场弹簧），拖动中的进度变化由 SwipeBackPage 的事务驱动、不在此动画。
+        .overlay {
+            Color.black
+                .opacity(0.2 * underlayCovered)
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
+        }
+        .offset(x: -60 * underlayCovered)
+        .animation(.spring(response: 0.35, dampingFraction: 1.0), value: pagePresented)
         .preferredColorScheme(.light)
         .onReceive(NotificationCenter.default.publisher(for: .openDocument)) { note in
             if let id = note.userInfo?["documentId"] as? String,
@@ -254,33 +305,53 @@ struct WalletPrototypeView: View {
                 detailDocID = id
             }
         }
+        // 四个全页页面统一外包 SwipeBackPage：任意位置右滑跟手返回 +
+        // 首页视差；sheet 下滑关闭仍保留（设置/详情没有关闭按钮，靠它兜底）。
         .sheet(isPresented: $showSettings) {
-            SettingsView(store: store, lock: lock)
+            SwipeBackPage(progress: $pageSwipeProgress,
+                          onDismiss: { showSettings = false }) {
+                SettingsView(store: store, lock: lock)
+            }
         }
         .sheet(isPresented: $showAdd) {
-            DocumentEditView(document: nil, store: store)
+            SwipeBackPage(progress: $pageSwipeProgress,
+                          onDismiss: { showAdd = false }) {
+                DocumentEditView(document: nil, store: store)
+            }
         }
         .sheet(item: $editingDoc) { doc in
-            DocumentEditView(document: doc, store: store)
+            SwipeBackPage(progress: $pageSwipeProgress,
+                          onDismiss: { editingDoc = nil }) {
+                DocumentEditView(document: doc, store: store)
+            }
         }
         .sheet(item: Binding(
             get: { detailDocID.map { IdentifiedID(id: $0) } },
             set: { detailDocID = $0?.id }
         )) { item in
-            NavigationStack {
-                DocumentDetailView(documentId: item.id, store: store)
+            SwipeBackPage(progress: $pageSwipeProgress,
+                          onDismiss: { detailDocID = nil }) {
+                NavigationStack {
+                    DocumentDetailView(documentId: item.id, store: store)
+                }
             }
         }
         .fullScreenCover(item: $viewerSelection) { selection in
             PhotoViewer(
                 photos: store.photos(for: selection.docID),
                 index: selection.index,
-                store: store
+                store: store,
+                // ID-1 四类裁剪框固定卡片比例（spec §4.2，与详情页同口径）。
+                cropFixedAspect: ["id_card", "bank_card", "driver_license",
+                                  "social_security"].contains(
+                                    store.documents.first { $0.id == selection.docID }?.typeId ?? ""),
+                // 首页入口无裁剪（spec §4.1，裁剪仅编辑页入口）。
+                allowCrop: false
             ) {
                 store.reload()
             }
         }
-        .alert("删除这张证件？", isPresented: Binding(
+        .alert("删除「\(pendingDeleteDoc.map { Schemas.typeName($0.typeId, types: store.types) } ?? "")」？", isPresented: Binding(
             get: { pendingDeleteDoc != nil },
             set: { if !$0 { pendingDeleteDoc = nil } }
         ), presenting: pendingDeleteDoc) { doc in
@@ -289,7 +360,7 @@ struct WalletPrototypeView: View {
                 confirmDelete(doc)
             }
         } message: { doc in
-            Text("「\(displayName(for: doc))」删除后不会立即销毁，可在 30 天内在设置-最近删除中恢复。")
+            Text("删除后不会立即销毁，可在 30 天内在设置－最近删除中恢复。")
         }
         .alert("添加成员", isPresented: $showAddMember) {
             TextField("如：宝宝、妈妈", text: $newMemberName)
@@ -348,18 +419,19 @@ struct WalletPrototypeView: View {
         return stackTop
     }
 
-    /// 滚动偏移下限（<= 0）：最后一张卡底边恰好停在底栏上方。
+    /// 滚动偏移下限（<= 0）：末卡顶到堆顶，即轮播偏移 s = count-1。
+    /// 对齐 Flutter：s 的合法区间恒为 [0, count-1]（与屏高无关），
+    /// 每张卡的顶边都是吸附点；不再按「末卡底边停在底栏上方」自由滚动。
+    /// height 参数保留给旧调用点，轮播模型下不再参与计算。
     private func minScrollOffset(height: CGFloat) -> CGFloat {
         let count = visibleDocs.count
-        guard count > 0, height > 0 else { return 0 }
-        let contentBottom = stackTopInset
-            + CGFloat(count - 1) * CardMetrics.peekHeight
-            + CardMetrics.height
-        return min(0, (height - bottomReserved) - contentBottom)
+        guard count > 1 else { return 0 }
+        return -CGFloat(count - 1) * CardMetrics.peekHeight
     }
 
     private func clampStackScroll() {
-        guard expandedID == nil, viewportHeight > 0 else { return }
+        // 拖动中不夹：橡皮筋越界是合法的跟手状态，松手吸附自己收尾。
+        guard expandedID == nil, lockedDragID == nil, viewportHeight > 0 else { return }
         stackScrollOffset = min(0, max(minScrollOffset(height: viewportHeight), stackScrollOffset))
     }
 
@@ -466,7 +538,7 @@ struct WalletPrototypeView: View {
             Button {
                 store.setHidden(id: doc.id, hidden: true)
                 closeSwipe()
-                showToast("已隐藏，可在设置-已隐藏中恢复")
+                showToast("已隐藏，可在设置－已隐藏中恢复")
             } label: {
                 VStack(spacing: 6) {
                     Image(systemName: "eye.slash")
@@ -538,9 +610,13 @@ struct WalletPrototypeView: View {
                     ? .horizontal : .vertical
             }
             lockedDragID = doc.id
-            lastDragTranslation = .zero
-            if lockedAxis == .vertical, openSwipeID != nil {
-                closeSwipe(animated: false)
+            if lockedAxis == .vertical {
+                // 轮播拖动以锁定瞬间的位置为起点（单位：张），之后按
+                // 累计位移 1:1 换算，与 Flutter _dragStartOffset 同义。
+                carouselDragStartPosition = -stackScrollOffset / CardMetrics.peekHeight
+                if openSwipeID != nil {
+                    closeSwipe(animated: false)
+                }
             }
         }
         guard lockedDragID == doc.id, let axis = lockedAxis else { return }
@@ -563,10 +639,8 @@ struct WalletPrototypeView: View {
                 swipeOffsets[doc.id] = min(0, max(-actionWidth, base + translation.width))
             }
         } else {
-            let delta = translation.height - lastDragTranslation.height
-            applyScroll(delta: delta, height: size.height)
+            applyCarouselDrag(translationY: translation.height)
         }
-        lastDragTranslation = translation
     }
 
     private func handlePanEnded(doc: DocumentRecord, translation: CGSize,
@@ -574,7 +648,8 @@ struct WalletPrototypeView: View {
         guard lockedDragID == doc.id, let axis = lockedAxis else { return }
         lockedDragID = nil
         lockedAxis = nil
-        lastDragTranslation = .zero
+        let carouselStart = carouselDragStartPosition
+        carouselDragStartPosition = nil
         suppressTap(for: doc, seconds: 0.3)
         // 预测终点：当前位置 + 速度×0.22s，代替 SwiftUI predictedEndTranslation。
         let predicted = CGSize(
@@ -613,11 +688,9 @@ struct WalletPrototypeView: View {
                 }
             }
         } else if expandedID == nil, axis == .vertical {
-            // 惯性：预测位移打五折后夹回合法区间，橡皮筋越界一并回弹。
-            let inertia = (predicted.height - translation.height) * 0.5
-            let target = min(0, max(minScrollOffset(height: size.height),
-                                    stackScrollOffset + inertia))
-            withAnimation(spring) { stackScrollOffset = target }
+            snapCarousel(translationY: translation.height,
+                         velocityY: velocity.height,
+                         dragStartPosition: carouselStart)
         }
     }
 
@@ -655,15 +728,62 @@ struct WalletPrototypeView: View {
         haptic(.light)
     }
 
-    private func applyScroll(delta: CGFloat, height: CGFloat) {
-        let minOffset = minScrollOffset(height: height)
-        var effective = delta
-        // 越界橡皮筋：已在边界外继续拖只跟手 35%。
-        if (stackScrollOffset >= 0 && delta > 0)
-            || (stackScrollOffset <= minOffset && delta < 0) {
-            effective = delta * 0.35
+    /// 轮播跟手（对齐 Flutter _onVerticalDragUpdate）：上滑 dy 为负 →
+    /// 下一张顶上来，s 增大，1:1 跟手（间距恒为 peek、卡堆刚性平移）；
+    /// 越过 [0, count-1] 的部分走橡皮筋（常数 0.55、维度 1 张，
+    /// 视觉越界渐近 1 张=56pt，阻力渐增而非硬停）。
+    private func applyCarouselDrag(translationY: CGFloat) {
+        let peek = CardMetrics.peekHeight
+        let start = carouselDragStartPosition ?? (-stackScrollOffset / peek)
+        let preRubberband = start - translationY / peek
+        let maxPosition = CGFloat(max(0, visibleDocs.count - 1))
+        var position = preRubberband
+        if position < 0 {
+            position = -WalletCarousel.rubberband(overshoot: -position, dimension: 1)
+        } else if position > maxPosition {
+            position = maxPosition
+                + WalletCarousel.rubberband(overshoot: position - maxPosition, dimension: 1)
         }
-        stackScrollOffset = min(80, max(minOffset - 80, stackScrollOffset + effective))
+        stackScrollOffset = -position * peek
+    }
+
+    /// 松手吸附（对齐 Flutter _onVerticalDragEnd 轮播分支）：按释放速度
+    /// 动量投射（衰减率 0.99）就近吸附到整张卡；吸附弹簧 response 0.35 /
+    /// 阻尼 0.8，初速度继承手指速度（橡皮筋区按斜率衰减、限幅 ±2.7 张/秒）。
+    /// 顶上换了张卡时给一次 selection 触感（换挡感）。
+    /// 取消手势时 CardTouchLayer 以速度 0 回调到这里，吸附到最近一张。
+    private func snapCarousel(translationY: CGFloat, velocityY: CGFloat,
+                              dragStartPosition: CGFloat?) {
+        let peek = CardMetrics.peekHeight
+        let count = visibleDocs.count
+        let position = -stackScrollOffset / peek
+        let targetIndex = WalletCarousel.snapIndex(
+            position: position,
+            velocityPxPerSecond: velocityY,
+            peekHeight: peek,
+            count: count
+        )
+        if targetIndex != Int(position.rounded()) {
+            UISelectionFeedbackGenerator().selectionChanged()
+        }
+        let preRubberband = (dragStartPosition ?? position) - translationY / peek
+        let velocityUnits = WalletCarousel.clampSpringVelocity(
+            WalletCarousel.releaseVelocityUnits(
+                velocityPxPerSecond: velocityY,
+                peekHeight: peek,
+                preRubberband: preRubberband,
+                maxIndex: CGFloat(max(0, count - 1))
+            )
+        )
+        // 偏移的视觉速度（pt/秒）：s 增大 = 偏移减小，故取负。
+        let offsetVelocity = -velocityUnits * peek
+        let target = -CGFloat(targetIndex) * peek
+        withAnimation(WalletCarousel.springAnimation(
+            velocity: offsetVelocity,
+            travel: target - stackScrollOffset
+        )) {
+            stackScrollOffset = target
+        }
     }
 
     private func updateReorder(doc: DocumentRecord, peek: CGFloat) {
@@ -707,6 +827,7 @@ struct WalletPrototypeView: View {
             reorderTranslation = 0
             lockedDragID = nil
             lockedAxis = nil
+            carouselDragStartPosition = nil
             showNumber = false
             showSecurityCode = false
             photoPage = 0
@@ -724,6 +845,7 @@ struct WalletPrototypeView: View {
             reorderTranslation = 0
             lockedDragID = nil
             lockedAxis = nil
+            carouselDragStartPosition = nil
         }
         haptic(.light)
     }
@@ -742,12 +864,6 @@ struct WalletPrototypeView: View {
 
     private func showToast(_ text: String) {
         withAnimation { toast = text }
-    }
-
-    /// 提示/确认文案里的证件名：label 为空退到类型名。
-    private func displayName(for doc: DocumentRecord) -> String {
-        let label = doc.label.trimmingCharacters(in: .whitespacesAndNewlines)
-        return label.isEmpty ? Schemas.typeName(doc.typeId, types: store.types) : label
     }
 
     /// 确认删除：软删除 + 2 秒提示条（无撤销）+ 取消到期提醒。
@@ -786,7 +902,9 @@ struct WalletPrototypeView: View {
     }
 
     private func selectType(_ typeID: String?) {
+        // 选类型或「全部」都取消只看即将到期（与 Flutter 一致）。
         typeFilterID = typeID
+        onlyExpiring = false
         resetStackForFilterChange()
     }
 
@@ -802,14 +920,6 @@ struct WalletPrototypeView: View {
         exitSearch(clear: true)
         resetStackForFilterChange()
         showToast("已添加成员「\(member.name)」")
-    }
-
-    private func clearAllFilters() {
-        memberFilterID = nil
-        typeFilterID = nil
-        onlyExpiring = false
-        exitSearch(clear: true)
-        resetStackForFilterChange()
     }
 
     // MARK: - Chrome
@@ -829,44 +939,28 @@ struct WalletPrototypeView: View {
         .allowsHitTesting(searchExitArmed)
     }
 
-    /// 顶栏：左成员胶囊（默认「证件夹夹」=全部成员，点开选成员/添加成员，
-    /// 胶囊与菜单都显示张数）；右证件类型筛选（0 张类型不进菜单、显示张数、
-    /// 与成员筛选叠加）挨着设置。展开态左胶囊换成「返回」，筛选仍可点
-    /// （点选会收起展开，见 resetStackForFilterChange）。
+    /// 顶栏：左成员胶囊（人物图标 + 成员名，未筛选「证件夹夹」）；
+    /// 右类型筛选胶囊（分类图标 + 类型名，未筛选「全部」，0 张类型不进
+    /// 菜单、菜单项带张数）挨着设置齿轮。展开态顶栏不变，收起走面板
+    /// 右上「收起」；筛选点选会收起展开（见 resetStackForFilterChange）。
     private var topBar: some View {
         HStack(spacing: 8) {
-            if expandedID != nil {
-                Button {
-                    collapse()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "chevron.left")
-                            .font(.system(size: 14, weight: .semibold))
-                        Text("返回")
-                            .font(.system(size: 15, weight: .semibold))
-                    }
-                    .padding(.horizontal, 16)
-                    .frame(height: 56)
-                    .glassCapsule()
-                }
-                .foregroundStyle(.primary)
-            } else {
-                memberMenu
-            }
+            memberMenu
 
             Spacer(minLength: 4)
 
-            if !typeFilterOptions.isEmpty || typeFilterID != nil {
-                typeMenu
-            }
+            typeMenu
 
-            Button("设置") { showSettings = true }
-                .font(.system(size: 15, weight: .medium))
-                .foregroundStyle(.primary)
-                .padding(.horizontal, 14)
-                .frame(height: 56)
-                .glassCapsule()
-                .fixedSize()
+            Button {
+                showSettings = true
+            } label: {
+                Image(systemName: "gearshape")
+                    .font(.system(size: 19, weight: .medium))
+                    .frame(width: 56, height: 56)
+                    .glassCapsule()
+            }
+            .foregroundStyle(.primary)
+            .accessibilityLabel("设置")
         }
         .padding(.horizontal, 16)
         .padding(.top, 8)
@@ -875,23 +969,49 @@ struct WalletPrototypeView: View {
     private var memberCapsuleText: String {
         if let memberFilterID,
            let member = store.members.first(where: { $0.id == memberFilterID }) {
-            return "\(member.name) · \(memberCount(member.id))张"
+            return member.name
         }
-        return "证件夹夹 · \(baseDocs.count)张"
+        return "证件夹夹"
     }
 
+    /// 成员菜单：证件夹夹（副标题「全部成员」）→ 各成员（主成员带
+    /// 「主成员」徽标胶囊）→ 添加成员；不显示张数，选中加粗 + 对勾。
     private var memberMenu: some View {
         Menu {
             Button {
                 selectMember(nil)
             } label: {
-                Text("\(memberFilterID == nil ? "✓ " : "")证件夹夹（全部） · \(baseDocs.count)张")
+                HStack(spacing: 6) {
+                    if memberFilterID == nil {
+                        Image(systemName: "checkmark")
+                    }
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("证件夹夹")
+                            .fontWeight(memberFilterID == nil ? .bold : .regular)
+                        Text("全部成员")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
             }
             ForEach(store.members) { member in
                 Button {
                     selectMember(member.id)
                 } label: {
-                    Text("\(memberFilterID == member.id ? "✓ " : "")\(member.name) · \(memberCount(member.id))张")
+                    HStack(spacing: 6) {
+                        if memberFilterID == member.id {
+                            Image(systemName: "checkmark")
+                        }
+                        Text(member.name)
+                            .fontWeight(memberFilterID == member.id ? .bold : .regular)
+                        if member.isPrimary {
+                            Text("主成员")
+                                .font(.caption2)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.secondary.opacity(0.18), in: Capsule())
+                        }
+                    }
                 }
             }
             Divider()
@@ -903,6 +1023,8 @@ struct WalletPrototypeView: View {
             }
         } label: {
             HStack(spacing: 5) {
+                Image(systemName: "person.crop.circle")
+                    .font(.system(size: 16, weight: .medium))
                 Text(memberCapsuleText)
                     .font(.system(size: 15, weight: .semibold))
                     .lineLimit(1)
@@ -917,33 +1039,59 @@ struct WalletPrototypeView: View {
             .frame(maxWidth: 168)
             .glassCapsule()
         }
-        .accessibilityLabel("成员筛选，当前\(memberCapsuleText)")
+        .accessibilityLabel("选择成员，当前\(memberCapsuleText)")
     }
 
     private var typeCapsuleText: String {
         if let typeFilterID {
-            let count = typeBasisDocs.filter { $0.typeId == typeFilterID }.count
-            return "\(Schemas.typeName(typeFilterID, types: store.types)) · \(count)张"
+            return Schemas.typeName(typeFilterID, types: store.types)
         }
-        return "全部类型 · \(typeBasisDocs.count)张"
+        return "全部"
     }
 
+    /// 类型菜单：「全部」→ 当前成员筛选下有证件的类型，每项副标题
+    /// 「{n} 张」（按成员筛选计数）；选中加粗 + 对勾。选任一项都会
+    /// 取消只看即将到期（见 selectType）。
     private var typeMenu: some View {
         Menu {
             Button {
                 selectType(nil)
             } label: {
-                Text("\(typeFilterID == nil ? "✓ " : "")全部类型 · \(typeBasisDocs.count)张")
+                HStack(spacing: 6) {
+                    if typeFilterID == nil {
+                        Image(systemName: "checkmark")
+                    }
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("全部")
+                            .fontWeight(typeFilterID == nil ? .bold : .regular)
+                        Text("\(memberDocs.count) 张")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
             }
             ForEach(typeFilterOptions) { option in
                 Button {
                     selectType(option.id)
                 } label: {
-                    Text("\(typeFilterID == option.id ? "✓ " : "")\(option.name) · \(option.count)张")
+                    HStack(spacing: 6) {
+                        if typeFilterID == option.id {
+                            Image(systemName: "checkmark")
+                        }
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(option.name)
+                                .fontWeight(typeFilterID == option.id ? .bold : .regular)
+                            Text("\(option.count) 张")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                 }
             }
         } label: {
             HStack(spacing: 5) {
+                Image(systemName: "square.grid.2x2")
+                    .font(.system(size: 14, weight: .medium))
                 Text(typeCapsuleText)
                     .font(.system(size: 14, weight: .medium))
                     .lineLimit(1)
@@ -958,14 +1106,14 @@ struct WalletPrototypeView: View {
             .frame(maxWidth: 132)
             .glassCapsule()
         }
-        .accessibilityLabel("证件类型筛选，当前\(typeCapsuleText)")
+        .accessibilityLabel("筛选类型，当前\(typeCapsuleText)")
     }
 
     private var searchBar: some View {
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass")
                 .foregroundStyle(.secondary)
-            TextField("搜索名称或号码", text: $searchText)
+            TextField("搜索证件或号码", text: $searchText)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .focused($searchFocused)
@@ -991,16 +1139,17 @@ struct WalletPrototypeView: View {
         .padding(.horizontal, 16)
     }
 
-    /// 到期横幅：点按切换「只看即将到期」筛选（与成员/类型叠加），
-    /// 再点恢复全部（只关这一项，不动其他筛选）。
+    /// 到期横幅：文案「{n} 张证件即将到期」，n 为全库即将到期数
+    /// （不按成员筛选，与 Flutter 一致）；点按进只看模式并清除类型
+    /// 筛选（成员筛选保留），文案变「正在只看…」，再点恢复全部。
     private var expiryBanner: some View {
-        let first = expiringDocs.sorted { ($0.daysUntilExpiry ?? 999) < ($1.daysUntilExpiry ?? 999) }.first
-        // 开启状态下显示的是当前成员/类型筛选内能看到的即将到期张数。
-        let filteredCount = memberDocs.filter {
-            $0.isExpiringSoon && (typeFilterID == nil || $0.typeId == typeFilterID)
-        }.count
-        return Button {
-            onlyExpiring.toggle()
+        Button {
+            if onlyExpiring {
+                onlyExpiring = false
+            } else {
+                onlyExpiring = true
+                typeFilterID = nil
+            }
             stackScrollOffset = 0
             closeSwipe(animated: false)
             haptic(.light)
@@ -1009,8 +1158,8 @@ struct WalletPrototypeView: View {
                 Image(systemName: onlyExpiring ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
                     .foregroundStyle(.orange)
                 Text(onlyExpiring
-                     ? "只看即将到期 · \(filteredCount)张，点按恢复全部"
-                     : (first.map(expiryBannerText) ?? "有证件即将到期"))
+                     ? "正在只看即将到期的证件，点一下恢复全部"
+                     : "\(expiringDocs.count) 张证件即将到期")
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
@@ -1027,15 +1176,7 @@ struct WalletPrototypeView: View {
             .glassCapsule()
         }
         .padding(.horizontal, 16)
-        .accessibilityLabel(onlyExpiring ? "只看即将到期已开启，点按恢复全部" : "点按只看即将到期证件")
-    }
-
-    private func expiryBannerText(_ doc: DocumentRecord) -> String {
-        let days = doc.daysUntilExpiry ?? 0
-        let name = displayName(for: doc)
-        if days < 0 { return "\(name)已过期 \(-days) 天，请及时办理" }
-        if days == 0 { return "\(name)今天到期，请及时办理" }
-        return "\(name)还有 \(days) 天到期，请及时办理"
+        .accessibilityLabel(onlyExpiring ? "正在只看即将到期的证件，点一下恢复全部" : "\(expiringDocs.count) 张证件即将到期，点按只看")
     }
 
     /// 底栏：左添加、右搜索。
@@ -1056,7 +1197,8 @@ struct WalletPrototypeView: View {
 
             Button {
                 if showSearch {
-                    exitSearch(clear: true)
+                    // 搜索已打开时点底栏搜索钮只聚焦，不关闭。
+                    searchFocused = true
                 } else {
                     openSearch()
                 }
@@ -1087,6 +1229,23 @@ struct WalletPrototypeView: View {
         let rows = panelRows(doc: doc)
         let photos = store.photos(for: doc.id)
         return VStack(spacing: 0) {
+            // 面板头：类型名标题 + 右上「收起」（对齐 Flutter 展开面板）。
+            HStack(spacing: 8) {
+                Text(Schemas.typeName(doc.typeId, types: store.types))
+                    .font(.system(size: 17, weight: .semibold))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 8)
+                Button("收起") { collapse() }
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .frame(height: 34)
+                    .contentShape(Rectangle())
+            }
+            .padding(.horizontal, 18)
+            .padding(.top, 12)
+            .padding(.bottom, 4)
+
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
                     if !photos.isEmpty {
@@ -1097,12 +1256,6 @@ struct WalletPrototypeView: View {
                         panelRowView(row)
                         Divider()
                     }
-                    if rows.isEmpty && photos.isEmpty {
-                        Text("还没有填写信息，点「修改」补充。")
-                            .font(.system(size: 14))
-                            .foregroundStyle(.secondary)
-                            .padding(.vertical, 16)
-                    }
                 }
                 .padding(.horizontal, 18)
                 .padding(.top, 8)
@@ -1110,8 +1263,11 @@ struct WalletPrototypeView: View {
 
             HStack(spacing: 10) {
                 Button("复制信息") {
-                    UIPasteboard.general.string = copyKeyInfoText(for: doc)
-                    showToast("已复制重要信息")
+                    // 全部为空不复制、无提示；成功提示「已复制」。
+                    let text = copyKeyInfoText(for: doc)
+                    guard !text.isEmpty else { return }
+                    UIPasteboard.general.string = text
+                    showToast("已复制")
                 }
                 .font(.system(size: 15, weight: .semibold))
                 .frame(maxWidth: .infinity)
@@ -1120,15 +1276,7 @@ struct WalletPrototypeView: View {
                 .foregroundStyle(.primary)
                 .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
 
-                Button("详情") { detailDocID = doc.id }
-                    .font(.system(size: 15, weight: .semibold))
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 50)
-                    .background(Color(hex: 0xEEF1F6))
-                    .foregroundStyle(.primary)
-                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-
-                Button("修改") { editingDoc = doc }
+                Button("查看详情") { detailDocID = doc.id }
                     .font(.system(size: 15, weight: .semibold))
                     .frame(maxWidth: .infinity)
                     .frame(height: 50)
@@ -1152,7 +1300,7 @@ struct WalletPrototypeView: View {
     }
 
     /// 照片横滑条带：每页两张并排、等比缩放不裁切；只有 1 张时居中；
-    /// 多于一页显示页码点；点照片全屏查看（复用 PhotoViewer）。
+    /// 底部圆点 +「1–2 / 4」编号；点照片全屏查看（复用 PhotoViewer）。
     private func photoStrip(doc: DocumentRecord, photos: [DocPhoto], panelWidth: CGFloat) -> some View {
         let contentWidth = panelWidth - 36
         let cellWidth = (contentWidth - 10) / 2
@@ -1163,16 +1311,13 @@ struct WalletPrototypeView: View {
             get: { min(photoPage, pageCount - 1) },
             set: { photoPage = $0 }
         )
+        let currentPage = pageBinding.wrappedValue
+        let rangeStart = currentPage * 2 + 1
+        let rangeEnd = min(rangeStart + 1, photos.count)
+        let rangeText = rangeStart == rangeEnd
+            ? "\(rangeStart) / \(photos.count)"
+            : "\(rangeStart)–\(rangeEnd) / \(photos.count)"
         return VStack(spacing: 8) {
-            HStack {
-                Text("证件照片")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Text("\(photos.count)张")
-                    .font(.system(size: 13))
-                    .foregroundStyle(.secondary)
-            }
             TabView(selection: pageBinding) {
                 ForEach(0..<pageCount, id: \.self) { page in
                     let pagePhotos = Array(photos.dropFirst(page * 2).prefix(2))
@@ -1196,18 +1341,22 @@ struct WalletPrototypeView: View {
             .tabViewStyle(.page(indexDisplayMode: .never))
             .frame(width: contentWidth, height: cellHeight)
 
-            if pageCount > 1 {
+            // 底部圆点指示 +「1–2 / 4」式编号（单页也显示）。
+            HStack(spacing: 8) {
                 HStack(spacing: 6) {
                     ForEach(0..<pageCount, id: \.self) { page in
                         Circle()
-                            .fill(page == pageBinding.wrappedValue
+                            .fill(page == currentPage
                                   ? Color.primary.opacity(0.75)
                                   : Color.primary.opacity(0.22))
                             .frame(width: 7, height: 7)
                     }
                 }
-                .accessibilityLabel("照片第\(pageBinding.wrappedValue + 1)页，共\(pageCount)页")
+                Text(rangeText)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
             }
+            .accessibilityLabel("照片\(rangeText)")
         }
         .padding(.top, 6)
         .padding(.bottom, 12)
@@ -1301,20 +1450,22 @@ struct WalletPrototypeView: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel(eyeIsOpen(row.eye) ? "隐藏\(row.label)" : "显示\(row.label)")
+                    .accessibilityLabel(eyeAccessibilityLabel(row))
                 }
-                Button {
-                    UIPasteboard.general.string = row.copyValue
-                    showToast("已复制\(row.label)")
-                } label: {
-                    Image(systemName: "doc.on.doc")
-                        .font(.system(size: 14))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 34, height: 34)
-                        .contentShape(Rectangle())
+                if !row.copyValue.isEmpty {
+                    Button {
+                        UIPasteboard.general.string = row.copyValue
+                        showToast("已复制")
+                    } label: {
+                        Image(systemName: "doc.on.doc")
+                            .font(.system(size: 14))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 34, height: 34)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("复制\(row.label)")
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("复制\(row.label)")
             }
             .padding(.vertical, 6)
             if let issue = row.issue {
@@ -1327,6 +1478,12 @@ struct WalletPrototypeView: View {
         }
     }
 
+    /// 眼睛 tooltip 文案：号码「显示号码/隐藏号码」，安全码同理。
+    private func eyeAccessibilityLabel(_ row: PanelRow) -> String {
+        let name = row.eye == .number ? "号码" : row.label
+        return eyeIsOpen(row.eye) ? "隐藏\(name)" : "显示\(name)"
+    }
+
     private func eyeIsOpen(_ eye: PanelEye) -> Bool {
         switch eye {
         case .number: return showNumber
@@ -1335,41 +1492,83 @@ struct WalletPrototypeView: View {
         }
     }
 
+    /// 面板字段橙标：出生/性别先与身份证号（驾驶证证号）内嵌信息
+    /// 交叉校验，命中优先于格式校验（与详情页同口径，规则在
+    /// Validators.crossIssue；号码本身不通过时不叠加误报）。
+    private func panelIssue(doc: DocumentRecord, key: String, value: String) -> String? {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if key == "birth_date" || key == "gender" {
+            let idNumber = !doc.number
+                .trimmingCharacters(in: .whitespaces).isEmpty
+                ? doc.number
+                : (Schemas.numberKey(for: doc.typeId)
+                    .flatMap { doc.fields[$0] } ?? "")
+            if let cross = Validators.crossIssue(
+                typeId: doc.typeId, key: key, value: trimmed,
+                idNumber: idNumber) {
+                return cross
+            }
+        }
+        return Validators.issue(typeId: doc.typeId, key: key, value: trimmed)
+    }
+
+    /// 展开面板字段列表，与详情页完全一致（规格 §3.2），区别仅期限行
+    /// 不标红、无到期状态小字：主姓名（有值才显示，自定义类型无主
+    /// 姓名行、姓名走结构化字段）→ 证件号码（恒显示，空「未填写」且
+    /// 无眼睛/复制）→ 期限（恒显示，签发—到期范围，签发取 issueDate、
+    /// 老记录从期限文本取起始日兜底，两边都缺「未填写」且无复制）→
+    /// 其余结构化字段（去重核心覆盖键与主姓名、通用号码与核心号码
+    /// 同值去重，只显示有值的）→ schema 外遗留字段以 key 为标签追加
+    /// → 备注。
     private func panelRows(doc: DocumentRecord) -> [PanelRow] {
         var rows: [PanelRow] = []
         let schema = Schemas.fields(for: doc.typeId)
         let covered = Schemas.coreCoveredKeys(for: doc.typeId)
-        if let nameKey = Schemas.primaryNameKey(for: doc.typeId),
-           let name = doc.fields[nameKey], !name.isEmpty,
-           let def = schema.first(where: { $0.key == nameKey }) {
-            rows.append(PanelRow(id: nameKey, label: def.label, value: name, copyValue: name,
-                                 issue: Validators.issue(typeId: doc.typeId, key: nameKey, value: name)))
+        let primaryKey = Schemas.isBuiltin(doc.typeId)
+            ? Schemas.primaryNameKey(for: doc.typeId) : nil
+        if let primaryKey,
+           let name = doc.fields[primaryKey], !name.isEmpty,
+           let def = schema.first(where: { $0.key == primaryKey }) {
+            rows.append(PanelRow(id: primaryKey, label: def.label, value: name, copyValue: name,
+                                 issue: panelIssue(doc: doc, key: primaryKey, value: name)))
         }
-        if !doc.number.isEmpty {
-            let numberKey = Schemas.numberKey(for: doc.typeId) ?? "number"
-            rows.append(PanelRow(
-                id: "core_number",
-                label: "证件号码",
-                value: showNumber ? doc.number : maskNumber(doc.number),
-                copyValue: doc.number,
-                eye: .number,
-                issue: Validators.issue(typeId: doc.typeId, key: numberKey, value: doc.number)
-            ))
+        let numberKey = Schemas.numberKey(for: doc.typeId) ?? "number"
+        let hasNumber = !doc.number
+            .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        rows.append(PanelRow(
+            id: "core_number",
+            label: "证件号码",
+            value: hasNumber
+                ? (showNumber ? doc.number : maskNumber(doc.number))
+                : "未填写",
+            copyValue: hasNumber ? doc.number : "",
+            eye: hasNumber ? .number : .none,
+            issue: hasNumber
+                ? Validators.issue(typeId: doc.typeId, key: numberKey, value: doc.number)
+                : nil
+        ))
+        let periodText = Schemas.periodKey(for: doc.typeId)
+            .flatMap { doc.fields[$0] }
+        let periodStart = validityStartOf(issueDate: doc.issueDate, periodText: periodText)
+        let periodShown: String
+        if let periodText, periodText.contains("长期"), doc.expiryDate == nil {
+            periodShown = periodStart.map { "\(formatDateCN($0)) — 长期" } ?? "长期"
+        } else {
+            periodShown = formatPeriodRange(start: periodStart, end: doc.expiryDate)
         }
-        if let periodKey = Schemas.periodKey(for: doc.typeId),
-           let period = doc.fields[periodKey], !period.isEmpty,
-           let def = schema.first(where: { $0.key == periodKey }) {
-            let shown = formatDateText(period)
-            rows.append(PanelRow(id: periodKey, label: def.label, value: shown, copyValue: shown,
-                                 issue: Validators.issue(typeId: doc.typeId, key: periodKey, value: period)))
-        } else if doc.expiryDate != nil {
-            let shown = expiryText(for: doc)
-            rows.append(PanelRow(id: "core_expiry", label: "有效期至", value: shown, copyValue: shown))
-        }
+        rows.append(PanelRow(
+            id: "core_period",
+            label: doc.typeId == "insurance" ? "保险期" : "有效期限",
+            value: periodShown,
+            // 两边都缺（显示「未填写」）无复制按钮。
+            copyValue: periodShown == "未填写" ? "" : periodShown
+        ))
         for def in schema {
             if covered.contains(def.key) { continue }
-            if def.key == Schemas.primaryNameKey(for: doc.typeId) { continue }
+            if def.key == primaryKey { continue }
             guard let value = doc.fields[def.key], !value.isEmpty else { continue }
+            if def.key == "number", value == doc.number { continue }
             let isSecurityCode = def.key == "security_code"
             let shown = isSecurityCode && !showSecurityCode
                 ? String(repeating: "•", count: value.count)
@@ -1377,7 +1576,14 @@ struct WalletPrototypeView: View {
             rows.append(PanelRow(id: def.key, label: def.label, value: shown,
                                  copyValue: isSecurityCode ? value : shown,
                                  eye: isSecurityCode ? .securityCode : .none,
-                                 issue: Validators.issue(typeId: doc.typeId, key: def.key, value: value)))
+                                 issue: panelIssue(doc: doc, key: def.key, value: value)))
+        }
+        let knownKeys = Set(schema.map(\.key))
+        for key in doc.fields.keys.filter({ !knownKeys.contains($0) }).sorted() {
+            guard let value = doc.fields[key], !value.isEmpty else { continue }
+            rows.append(PanelRow(id: "legacy_\(key)", label: key, value: value,
+                                 copyValue: value,
+                                 issue: panelIssue(doc: doc, key: key, value: value)))
         }
         if !doc.notes.isEmpty {
             rows.append(PanelRow(id: "notes", label: "备注", value: doc.notes, copyValue: doc.notes))
@@ -1385,37 +1591,38 @@ struct WalletPrototypeView: View {
         return rows
     }
 
+    /// 空状态两套（对齐 Flutter）：搜索/只看到期无结果用「没有找到
+    /// 相关证件」套；其余（含成员/类型筛选无结果）用「钱包还是空的」套。
+    /// 数据库打开失败提示（store.databaseError）：数据未被删除，
+    /// 引导重启/备份导入恢复，与设置页同文案来源。
+    private func databaseErrorState(_ message: String) -> some View {
+        VStack(spacing: 16) {
+            Image(systemName: "exclamationmark.triangle")
+                .font(.system(size: 40))
+                .foregroundStyle(.orange)
+            Text("证件数据打开失败")
+                .font(.system(size: 17, weight: .semibold))
+            Text(message)
+                .font(.system(size: 14))
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+        }
+        .padding(.horizontal, 32)
+    }
+
     private var emptyState: some View {
-        let searching = !searchText.trimmingCharacters(in: .whitespaces).isEmpty
+        let noResult = !searchText.trimmingCharacters(in: .whitespaces).isEmpty
+            || onlyExpiring
         return VStack(spacing: 16) {
             Image(systemName: "tray")
                 .font(.system(size: 40))
                 .foregroundStyle(.secondary)
-            Text(searching ? "没有找到匹配的证件"
-                 : (hasActiveFilter ? "当前筛选下没有证件" : "还没有证件"))
+            Text(noResult ? "没有找到相关证件" : "钱包还是空的")
                 .font(.system(size: 17, weight: .semibold))
-            Text(searching ? "换个关键词试试，或清除搜索。"
-                 : (hasActiveFilter ? "可以清除筛选查看全部，或点左下角 + 添加。"
-                    : "点左下角 + 添加，或在设置里导入旧版备份。"))
+            Text(noResult ? "换个条件试试" : "点左下角 + 添加你的第一张证件")
                 .font(.system(size: 14))
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
-            HStack(spacing: 12) {
-                if hasActiveFilter {
-                    Button("清除筛选") { clearAllFilters() }
-                        .font(.system(size: 16, weight: .semibold))
-                        .padding(.horizontal, 22)
-                        .frame(height: 50)
-                        .glassCapsule()
-                        .foregroundStyle(.primary)
-                }
-                Button("添加证件") { showAdd = true }
-                    .font(.system(size: 16, weight: .semibold))
-                    .padding(.horizontal, 22)
-                    .frame(height: 50)
-                    .glassCapsule()
-                    .foregroundStyle(.primary)
-            }
         }
         .padding(.horizontal, 32)
     }
@@ -1423,11 +1630,12 @@ struct WalletPrototypeView: View {
     /// 删除后 2 秒提示条：无撤销按钮，点提示本身立即消失
     /// （恢复入口在设置-最近删除，确认框里已说明）。
     private func deletedToast(_ doc: DocumentRecord) -> some View {
+        _ = doc
         Button {
             withAnimation(spring) { removedDoc = nil }
         } label: {
             HStack(spacing: 10) {
-                Text("已删除「\(displayName(for: doc))」")
+                Text("已移入最近删除，30 天内可在设置里恢复")
                     .font(.system(size: 14))
                     .lineLimit(1)
                 Image(systemName: "xmark")
@@ -1442,7 +1650,7 @@ struct WalletPrototypeView: View {
         }
         .buttonStyle(.plain)
         .padding(.horizontal, 16)
-        .accessibilityLabel("已删除\(displayName(for: doc))，点按关闭提示")
+        .accessibilityLabel("已移入最近删除，30 天内可在设置里恢复，点按关闭提示")
     }
 
     private func haptic(_ style: UIImpactFeedbackGenerator.FeedbackStyle) {
@@ -1634,6 +1842,384 @@ struct CardTouchLayer: UIViewRepresentable {
                 }
                 longPressStartLocation = nil
                 touchClaimed = false
+            default:
+                break
+            }
+        }
+    }
+}
+
+// MARK: - Wallet 轮播参数（对齐 Flutter wallet_stack.dart / apple_design.dart）
+
+/// 卡堆轮播的纯函数参数层，与 Flutter 版逐项同名同义，便于对照测试：
+/// - peek 56 恒定、卡堆刚性平移（间距不呼吸，v1.0.26 抖动根因）；
+/// - 吸附：动量投射衰减率 0.99（0.998 是长列表手感，轮播一次只走一两张）；
+/// - 橡皮筋常数 0.55、维度 1 张；
+/// - 吸附弹簧 response 0.35 / 阻尼比 0.8，松手速度限幅 ±2.7 张/秒，
+///   橡皮筋区按斜率 0.55/(1+0.55×越界量)² 衰减视觉速度。
+enum WalletCarousel {
+    static let decelerationRate: CGFloat = 0.99
+    static let rubberbandConstant: CGFloat = 0.55
+    static let maxSpringVelocity: CGFloat = 2.7
+    static let springResponse: Double = 0.35
+    static let springDampingRatio: Double = 0.8
+
+    /// 动量投射（Apple 指数衰减公式）：velocity 单位 pt/秒，返回投射距离 pt。
+    static func projectMomentum(velocity: CGFloat,
+                                decelerationRate: CGFloat = decelerationRate) -> CGFloat {
+        (velocity / 1000) * decelerationRate / (1 - decelerationRate)
+    }
+
+    /// 橡皮筋：越界后阻力渐增。overshoot 与 dimension 同单位（这里用「张」）。
+    static func rubberband(overshoot: CGFloat, dimension: CGFloat,
+                           constant: CGFloat = rubberbandConstant) -> CGFloat {
+        (overshoot * dimension * constant) / (dimension + constant * abs(overshoot))
+    }
+
+    /// 松手吸附到哪张卡：当前位置（张）按释放速度投射后就近取整、夹到合法区间。
+    /// velocityPxPerSecond 向下为正（与手势速度同号）。
+    static func snapIndex(position: CGFloat, velocityPxPerSecond: CGFloat,
+                          peekHeight: CGFloat, count: Int) -> Int {
+        guard count > 1, peekHeight > 0 else { return 0 }
+        let projectedPx = position * peekHeight
+            + projectMomentum(velocity: -velocityPxPerSecond)
+        let target = Int((projectedPx / peekHeight).rounded())
+        return min(count - 1, max(0, target))
+    }
+
+    /// 松手回弹初速度（张/秒）：手指速度换算成轮播单位，越界时按橡皮筋
+    /// 斜率衰减成视觉速度，否则弹簧会从橡皮筋位一头扎过头再弹回。
+    static func releaseVelocityUnits(velocityPxPerSecond: CGFloat,
+                                     peekHeight: CGFloat,
+                                     preRubberband: CGFloat,
+                                     maxIndex: CGFloat) -> CGFloat {
+        guard peekHeight > 0 else { return 0 }
+        let raw = -velocityPxPerSecond / peekHeight
+        var overshoot: CGFloat = 0
+        if preRubberband < 0 {
+            overshoot = -preRubberband
+        } else if preRubberband > maxIndex {
+            overshoot = preRubberband - maxIndex
+        }
+        guard overshoot > 0 else { return raw }
+        let slope = rubberbandConstant
+            / ((1 + rubberbandConstant * overshoot) * (1 + rubberbandConstant * overshoot))
+        return raw * slope
+    }
+
+    /// 松手速度限幅：超过弹簧能吸收的部分只会多冲，不会更快落位。
+    static func clampSpringVelocity(_ velocity: CGFloat) -> CGFloat {
+        min(maxSpringVelocity, max(-maxSpringVelocity, velocity))
+    }
+
+    /// response 0.35 / 阻尼 0.8 的弹簧，带松手初速度。
+    /// interpolatingSpring 的 initialVelocity 是按剩余行程归一化的
+    /// （1.0 = 一秒走完剩余行程），故传 velocity/travel 而非 pt/秒原值；
+    /// 行程极小时归一化值会爆炸，夹到 ±40 做数值护栏（方向与大小感保留）。
+    static func springAnimation(velocity: CGFloat, travel: CGFloat) -> Animation {
+        let omega = 2 * Double.pi / springResponse
+        let initialVelocity = abs(travel) < 0.5
+            ? 0
+            : min(40, max(-40, Double(velocity / travel)))
+        return .interpolatingSpring(
+            mass: 1,
+            stiffness: omega * omega,
+            damping: 2 * springDampingRatio * omega,
+            initialVelocity: initialVelocity
+        )
+    }
+}
+
+// MARK: - 全页右滑返回 + 视差（对齐 Flutter ApplePageRoute/_SwipeBackPage）
+
+/// 给 sheet 页面套全页右滑返回：页面任意位置向右滑 1:1 跟手，
+/// progress 同步报给首页做视差底层（左移 60×(1-progress)、变暗
+/// 0.2×(1-progress)，见 WalletPrototypeView.underlayCovered）。
+/// 松手只按宽度判定（过屏宽 1/3 返回、否则弹回，不看速度——
+/// Flutter 第 5 条 v1.0.21 用户原话），但回弹/滑出弹簧继承松手速度
+/// （response 0.35 / 阻尼 0.8）。滑出到屏外后无动画地真正 dismiss，
+/// 不跳变。sheet 原有下滑关闭保留作兜底（设置/详情无关闭按钮）。
+///
+/// 内层横向手势优先（与 Flutter 手势竞技场同归属）：横向滚动区
+/// （照片条带翻页）、文本框光标、开关/滑杆/分段等不抢，见
+/// SwipeBackPanLayer 的 shouldReceive；纵向滚动靠 shouldBegin 的
+/// 方向判定让行。导航栈深度 >1（设置子页）时不认手势，子页走
+/// 系统边缘返回，不会误关整个 sheet。
+///
+/// 同模块其他文件给自己的子呈现套右滑返回时可直接复用本组件，
+/// progress 绑到各自的底层进度、onDismiss 关自己的呈现即可。
+struct SwipeBackPage<Content: View>: View {
+    @Binding var progress: CGFloat
+    var onDismiss: () -> Void
+    let content: Content
+
+    @State private var offsetX: CGFloat = 0
+    @State private var dragStartOffset: CGFloat = 0
+    @State private var isSettling = false
+    /// 页面实测宽度（background 里量，不参与布局）；量到前用屏宽兜底。
+    @State private var pageWidth: CGFloat = 0
+
+    private var effectiveWidth: CGFloat {
+        pageWidth > 0 ? pageWidth : UIScreen.main.bounds.width
+    }
+
+    init(progress: Binding<CGFloat>,
+         onDismiss: @escaping () -> Void,
+         @ViewBuilder content: () -> Content) {
+        self._progress = progress
+        self.onDismiss = onDismiss
+        self.content = content()
+    }
+
+    var body: some View {
+        // 不用 GeometryReader/ZStack 包内容（会改安全区、导航栏位置）：
+        // 底板、量宽、手势层全挂 background 修饰符，内容布局原样，
+        // offset 带着底板一起右移，露出区域透出首页视差底层
+        // （presentationBackground 已设为 clear）。
+        content
+            .background {
+                Rectangle()
+                    .fill(Color(.systemBackground))
+                    .shadow(color: .black.opacity(offsetX > 0 ? 0.18 : 0),
+                            radius: 16, x: -4, y: 0)
+                    .ignoresSafeArea()
+            }
+            .background {
+                GeometryReader { geo in
+                    Color.clear
+                        .onAppear { pageWidth = geo.size.width }
+                        .onChange(of: geo.size.width) { newWidth in
+                            pageWidth = newWidth
+                        }
+                }
+            }
+            .background {
+                SwipeBackPanLayer(
+                    isEnabled: !isSettling,
+                    onBegan: { dragStartOffset = offsetX },
+                    onChanged: { translationX in
+                        let width = effectiveWidth
+                        offsetX = min(width, max(0, dragStartOffset + translationX))
+                        progress = width > 0 ? offsetX / width : 0
+                    },
+                    onEnded: { velocityX in
+                        settle(width: effectiveWidth, velocityX: velocityX, forceReturn: false)
+                    },
+                    onCancelled: {
+                        settle(width: effectiveWidth, velocityX: 0, forceReturn: true)
+                    }
+                )
+                .frame(width: 1, height: 1)
+            }
+            .offset(x: offsetX)
+            .presentationBackground(.clear)
+            .onAppear {
+                // 每次呈现从零开始，清掉上次可能残留的进度/偏移。
+                offsetX = 0
+                dragStartOffset = 0
+                isSettling = false
+                progress = 0
+            }
+            .onDisappear {
+                offsetX = 0
+                dragStartOffset = 0
+                isSettling = false
+            }
+            .accessibilityAction(.escape) { onDismiss() }
+    }
+
+    /// 松手收尾：过 1/3 屏宽滑出后 dismiss，否则弹簧弹回。
+    /// 判定不看速度，弹簧初速度继承手指速度（顺势继续、不停顿）。
+    private func settle(width: CGFloat, velocityX: CGFloat, forceReturn: Bool) {
+        guard !isSettling, width > 0 else { return }
+        let target: CGFloat = (!forceReturn && offsetX > width / 3) ? width : 0
+        if target == 0, offsetX == 0 {
+            // 手势被内层滚动抢走而失败时也会走到这里：原地不动、不锁状态。
+            progress = 0
+            return
+        }
+        isSettling = true
+        withAnimation(
+            WalletCarousel.springAnimation(velocity: velocityX, travel: target - offsetX),
+            completionCriteria: .logicallyComplete
+        ) {
+            offsetX = target
+            progress = target / width
+        } completion: {
+            isSettling = false
+            if target > 0 {
+                // 页面已在屏外、首页视差已回位：无动画 dismiss 不跳变，
+                // 同时清进度供下次呈现（covered 两侧同为 0，无闪动）。
+                var transaction = Transaction()
+                transaction.disablesAnimations = true
+                withTransaction(transaction) {
+                    onDismiss()
+                    progress = 0
+                    offsetX = 0
+                }
+            }
+        }
+    }
+}
+
+/// 全页右滑的 UIKit pan 层：识别器挂在 sheet 容器祖先视图上，
+/// 这样页面任意位置的触摸都能收到，又不遮挡内容本身的触摸
+/// （本层视图不吃触摸）。协调规则见 SwipeBackPage 注释。
+struct SwipeBackPanLayer: UIViewRepresentable {
+    var isEnabled: Bool
+    var onBegan: () -> Void
+    var onChanged: (CGFloat) -> Void
+    var onEnded: (CGFloat) -> Void
+    var onCancelled: () -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.backgroundColor = .clear
+        view.isUserInteractionEnabled = false
+        context.coordinator.update(from: self)
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        context.coordinator.update(from: self)
+        context.coordinator.attachIfNeeded(from: uiView)
+    }
+
+    static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
+        coordinator.detach()
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        private var isEnabled = true
+        private var onBegan: () -> Void = {}
+        private var onChanged: (CGFloat) -> Void = { _ in }
+        private var onEnded: (CGFloat) -> Void = { _ in }
+        private var onCancelled: () -> Void = {}
+
+        private weak var panRecognizer: UIPanGestureRecognizer?
+        private weak var attachedView: UIView?
+
+        func update(from layer: SwipeBackPanLayer) {
+            isEnabled = layer.isEnabled
+            onBegan = layer.onBegan
+            onChanged = layer.onChanged
+            onEnded = layer.onEnded
+            onCancelled = layer.onCancelled
+            panRecognizer?.isEnabled = layer.isEnabled
+        }
+
+        /// 把识别器挂到 sheet 容器（window 之下的最高祖先）上：
+        /// 只收到本 sheet 内的触摸，首页触摸不在这条祖先链里。
+        func attachIfNeeded(from view: UIView) {
+            guard panRecognizer == nil else { return }
+            var top = view
+            while let superview = top.superview, !(superview is UIWindow) {
+                top = superview
+            }
+            guard top !== view, top.window != nil else {
+                // 呈现过渡中可能还没进 window：下一轮再试；
+                // 已被移除（无 superview）则停，不空转重试。
+                if view.superview != nil {
+                    DispatchQueue.main.async { [weak self, weak view] in
+                        if let view { self?.attachIfNeeded(from: view) }
+                    }
+                }
+                return
+            }
+            let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
+            pan.delegate = self
+            pan.maximumNumberOfTouches = 1
+            pan.cancelsTouchesInView = true
+            pan.isEnabled = isEnabled
+            top.addGestureRecognizer(pan)
+            panRecognizer = pan
+            attachedView = top
+        }
+
+        func detach() {
+            if let panRecognizer {
+                panRecognizer.view?.removeGestureRecognizer(panRecognizer)
+            }
+            panRecognizer = nil
+            attachedView = nil
+        }
+
+        // MARK: UIGestureRecognizerDelegate
+
+        /// 内层横向手势优先：横向滚动区（照片翻页）、文本框、开关/
+        /// 滑杆/分段/步进/滚轮上起手的触摸不认，交给它们自己。
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldReceive touch: UITouch) -> Bool {
+            guard isEnabled else { return false }
+            var current = touch.view
+            while let view = current {
+                if view is UITextField || view is UITextView
+                    || view is UISlider || view is UISegmentedControl
+                    || view is UISwitch || view is UIStepper
+                    || view is UIPickerView {
+                    return false
+                }
+                if let scrollView = view as? UIScrollView,
+                   scrollView.isScrollEnabled,
+                   scrollView.contentSize.width > scrollView.bounds.width + 1 {
+                    return false
+                }
+                if view === attachedView { break }
+                current = view.superview
+            }
+            return true
+        }
+
+        /// 只认向右且横向占优的拖动：纵向滚动、左滑（列表删行等）
+        /// 一律让行。导航栈深度 >1（设置子页）不认，避免误关整个
+        /// sheet，子页保留系统边缘返回。
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard isEnabled, let pan = gestureRecognizer as? UIPanGestureRecognizer else {
+                return false
+            }
+            let velocity = pan.velocity(in: nil)
+            guard velocity.x > 0, velocity.x > abs(velocity.y) else { return false }
+            if let attachedView, maxNavigationDepth(in: attachedView) > 1 {
+                return false
+            }
+            return true
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer
+        ) -> Bool {
+            false
+        }
+
+        /// 子树里最深的导航栈深度（view.next 为 UINavigationController
+        /// 的视图即其根视图）。只在右滑占优时查一次，开销可忽略。
+        private func maxNavigationDepth(in view: UIView) -> Int {
+            var depth = 0
+            if let navigation = view.next as? UINavigationController {
+                depth = navigation.viewControllers.count
+            }
+            for subview in view.subviews {
+                depth = max(depth, maxNavigationDepth(in: subview))
+            }
+            return depth
+        }
+
+        @objc private func handlePan(_ recognizer: UIPanGestureRecognizer) {
+            let translationX = recognizer.translation(in: nil).x
+            let velocityX = recognizer.velocity(in: nil).x
+            switch recognizer.state {
+            case .began:
+                onBegan()
+                onChanged(translationX)
+            case .changed:
+                onChanged(translationX)
+            case .ended:
+                onEnded(velocityX)
+            case .cancelled, .failed:
+                onCancelled()
             default:
                 break
             }

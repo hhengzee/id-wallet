@@ -6,7 +6,7 @@
 - 显示名：证件夹夹
 - Bundle ID：`com.home.idWallet.prototype`（与正式版 `com.home.idWallet` 不同，
   可共存，不覆盖正式版数据；目录名与分支名沿用 swiftui-prototype）
-- 版本：1.0.0 (105)
+- 版本：1.0.0 (106)
 - 部署目标：iOS 17，竖屏 iPhone
 - 数据完全本地：SQLite（与 Flutter 版同一 schema v7）+ 沙盒照片/PDF，
   无云端、无联网识别（Apple Vision 本地 OCR）

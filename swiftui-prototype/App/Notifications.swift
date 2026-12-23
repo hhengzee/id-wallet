@@ -11,16 +11,34 @@ extension Notification.Name {
 }
 
 /// 到期提醒：到期前 30 / 7 / 1 天上午 9 点本地通知。
-/// 开关存 UserDefaults key "expiry_reminder_enabled"，默认开。
+/// 开关存 UserDefaults key "reminders_enabled"（与 Flutter 版
+/// SharedPreferences 键一致），默认开。旧原型键
+/// "expiry_reminder_enabled" 首次读取时迁移到新键并删除旧键。
 enum ReminderService {
-    static let enabledKey = "expiry_reminder_enabled"
+    static let enabledKey = "reminders_enabled"
+    private static let legacyEnabledKey = "expiry_reminder_enabled"
 
     /// 冷启动/未解锁时点通知暂存的证件 id，首页出现后消费。
     private(set) static var pendingDocumentId: String?
 
     static var isEnabled: Bool {
-        if UserDefaults.standard.object(forKey: enabledKey) == nil { return true }
-        return UserDefaults.standard.bool(forKey: enabledKey)
+        let defaults = UserDefaults.standard
+        if defaults.object(forKey: enabledKey) == nil,
+           defaults.object(forKey: legacyEnabledKey) != nil {
+            // 迁移旧键值到新键，迁移后删旧键，避免两键不一致。
+            defaults.set(defaults.bool(forKey: legacyEnabledKey),
+                         forKey: enabledKey)
+            defaults.removeObject(forKey: legacyEnabledKey)
+        }
+        if defaults.object(forKey: enabledKey) == nil { return true }
+        return defaults.bool(forKey: enabledKey)
+    }
+
+    /// 写开关：只写新键，并清掉可能残留的旧键。
+    static func setEnabled(_ enabled: Bool) {
+        let defaults = UserDefaults.standard
+        defaults.set(enabled, forKey: enabledKey)
+        defaults.removeObject(forKey: legacyEnabledKey)
     }
 
     /// 安装通知点击代理。requestAuthorization/rescheduleAll 都会调，
