@@ -1,7 +1,12 @@
 import SwiftUI
 import UIKit
 
-/// 首页卡堆。手势状态机（真机反馈 build101：上下左右全滑不动、卡片点不了）：
+/// 首页卡堆。卡片手势层为 UIKit UIGestureRecognizer（CardTouchLayer，见文件末尾）：
+/// tap/pan/longPress 三识别器由 delegate 协调、互斥不串扰。build103 真机录屏
+/// 根因：SwiftUI Button(.plain)+simultaneous DragGesture+LongPress sequenced 互相
+/// 取消——慢速左滑时长按先成功进入排序并抑制点按 10 秒、挡住左滑拖动，卡不
+/// 跟手；Button 按下变透明又让卡后操作按钮透出。故整层换 UIKit，不再堆手势。
+/// 手势状态机（真机反馈 build101：上下左右全滑不动、卡片点不了）：
 /// - 遮挡：顶栏/底栏/删除提示/toast 全部用 overlay(alignment:) 只占自身高度，
 ///   不再有 VStack+Spacer / frame(maxHeight:.infinity) 全屏层盖住卡片；
 ///   toast allowsHitTesting(false)，背景平时不吃触摸（仅搜索未输入时
@@ -22,7 +27,7 @@ import UIKit
 ///   点卡照常展开、不退出。右滑退出只在卡堆态且操作未打开时生效，
 ///   展开态右滑仍是收起（不改已修好的手势）。
 /// - 排序写全量顺序：预览在 store.documents 全量数组里换位，松手把全部
-///   id 写回 sort_order，筛选子集排序不冲全局（见 reorderGesture）。
+///   id 写回 sort_order，筛选子集排序不冲全局（见 handleLongPressEnded）。
 struct WalletPrototypeView: View {
     @ObservedObject var store: Store
     @ObservedObject var lock: LockManager
@@ -408,28 +413,45 @@ struct WalletPrototypeView: View {
 
     private func cardLayer(doc: DocumentRecord, index: Int, peek: CGFloat, size: CGSize) -> some View {
         let y = cardY(doc: doc, index: index, peek: peek, size: size)
-        let reorderEnabled = expandedID == nil && openSwipeID == nil && searchText.isEmpty
+        // 长按排序只在卡堆态、操作未打开、非搜索时启用；展开态只留点按+收起拖动。
+        let longPressEnabled = expandedID == nil && openSwipeID == nil && searchText.isEmpty
+        // 展开态只有展开卡可拖（上滑/右滑收起），底部露边卡只点按切换。
+        let panEnabled = expandedID == nil || expandedID == doc.id
         return ZStack(alignment: .trailing) {
+            // 操作按钮恒在卡片后方（zIndex 0），卡片左移才露出；未左移时被不透明卡面完全盖住。
             swipeActions(doc: doc)
+                .zIndex(0)
                 .opacity(expandedID == nil ? 1 : 0)
                 .allowsHitTesting(openSwipeID == doc.id && expandedID == nil)
 
-            Button {
-                handleTap(doc: doc)
-            } label: {
+            // 卡面 + UIKit 触摸层为一体（zIndex 1），offset 一起移动：
+            // 左滑打开后触摸层随卡左移，露出的操作按钮区域不被触摸层覆盖、可点。
+            ZStack {
                 DocumentCardView(
                     document: doc,
                     typeName: Schemas.typeName(doc.typeId, types: store.types),
                     isDragging: draggingID == doc.id
                 )
+                CardTouchLayer(
+                    panEnabled: panEnabled,
+                    longPressEnabled: longPressEnabled,
+                    onTap: { handleTap(doc: doc) },
+                    onPanChanged: { translation, velocity in
+                        handlePanChanged(doc: doc, translation: translation,
+                                         velocity: velocity, size: size)
+                    },
+                    onPanEnded: { translation, velocity in
+                        handlePanEnded(doc: doc, translation: translation,
+                                       velocity: velocity, size: size)
+                    },
+                    onLongPressBegan: { handleLongPressBegan(doc: doc, index: index) },
+                    onLongPressChanged: { translation in
+                        handleLongPressChanged(doc: doc, translation: translation, peek: peek)
+                    },
+                    onLongPressEnded: { handleLongPressEnded(doc: doc) }
+                )
             }
-            .buttonStyle(.plain)
-            .contentShape(RoundedRectangle(cornerRadius: CardMetrics.cornerRadius, style: .continuous))
-            .simultaneousGesture(dragGesture(doc: doc, size: size))
-            .simultaneousGesture(
-                reorderGesture(doc: doc, index: index, peek: peek),
-                including: reorderEnabled ? .all : .none
-            )
+            .zIndex(1)
             .offset(cardOffset(doc: doc, index: index, peek: peek))
         }
         .frame(width: size.width - CardMetrics.horizontalInset * 2, height: CardMetrics.height)
@@ -477,9 +499,9 @@ struct WalletPrototypeView: View {
     }
 
     private func handleTap(doc: DocumentRecord) {
-        // lockedDragID/draggingID 守卫：拖动/排序后静止再松手时，
-        // Button 可能先于拖动 onEnded 触发，此时抑制时间可能已过期，靠状态挡住。
-        guard draggingID == nil, lockedDragID == nil else { return }
+        // 排序/拖动刚结束的松手不算点按：draggingID 守卫 + 短抑制兜底。
+        // UIKit tap 识别器在 pan/longPress 已识别时不会触发，这里只是双保险。
+        guard draggingID == nil else { return }
         guard Date() >= (suppressTapUntilByID[doc.id] ?? .distantPast) else { return }
         if openSwipeID != nil {
             closeSwipe()
@@ -497,111 +519,140 @@ struct WalletPrototypeView: View {
         }
     }
 
-    /// 普通拖动：首次越过 10pt 阈值即方向锁定，之后只走一条路。
-    /// - 展开卡：上滑/右滑收起（双轴合成为位移，不滚动不左滑）。
-    /// - 卡堆横向：左滑露隐藏/删除，已打开时右滑关回；纵拖则滚动并关回。
+    /// UIKit pan 回调：首次越过方向阈值即锁定横/纵，之后只走一条路。
+    /// - 展开卡：上滑/右滑收起（双轴合成位移，不滚动不左滑）。
+    /// - 卡堆横向：左滑跟手露隐藏/删除，已打开时右滑关回。
     /// - 卡堆纵向：整堆滚动 stackScrollOffset，橡皮筋越界，松手惯性+回弹。
-    /// 未锁定（快速点按/未达阈值）时 onEnded 直接返回，绝不抑制点按。
-    private func dragGesture(doc: DocumentRecord, size: CGSize) -> some Gesture {
-        // .global：滚动时卡片 layout 位置随 stackScrollOffset 移动，
-        // local 坐标的 translation 会被自身位移污染造成回弹/卡死。
-        DragGesture(minimumDistance: 10, coordinateSpace: .global)
-            .onChanged { value in
-                // 长按排序进行中：普通拖动完全不识别。
-                guard draggingID == nil else { return }
-                // 展开态只允许拖展开卡本身；底部露边卡只能点按切换。
-                guard expandedID == nil || expandedID == doc.id else { return }
+    /// translation 为相对触摸起点的累计位移（窗口坐标，不受卡片自身 offset 污染）。
+    private func handlePanChanged(doc: DocumentRecord, translation: CGSize,
+                                  velocity: CGSize, size: CGSize) {
+        // 长按排序进行中：pan 识别器已被 delegate 挡下，这里再兜底。
+        guard draggingID == nil else { return }
+        guard expandedID == nil || expandedID == doc.id else { return }
 
-                if lockedDragID == nil {
-                    let tx = value.translation.width
-                    let ty = value.translation.height
-                    if expandedID == doc.id {
-                        // 展开态双轴合成收起位移，轴向仅作锁定标记。
-                        lockedAxis = .horizontal
-                    } else {
-                        // 已左滑打开的卡也按主导方向锁：横拖关回/保持，纵拖滚动并关回操作。
-                        lockedAxis = abs(tx) > abs(ty) ? .horizontal : .vertical
-                    }
-                    lockedDragID = doc.id
-                    lastDragTranslation = .zero
-                    if lockedAxis == .vertical, openSwipeID != nil {
-                        closeSwipe(animated: false)
-                    }
-                }
-                guard lockedDragID == doc.id, let axis = lockedAxis else { return }
-                suppressTap(for: doc, seconds: 0.4)
+        if lockedDragID == nil {
+            if expandedID == doc.id {
+                lockedAxis = .horizontal
+            } else {
+                lockedAxis = abs(translation.width) > abs(translation.height)
+                    ? .horizontal : .vertical
+            }
+            lockedDragID = doc.id
+            lastDragTranslation = .zero
+            if lockedAxis == .vertical, openSwipeID != nil {
+                closeSwipe(animated: false)
+            }
+        }
+        guard lockedDragID == doc.id, let axis = lockedAxis else { return }
+        suppressTap(for: doc, seconds: 0.4)
 
-                if expandedID == doc.id {
-                    let x = min(130, max(0, value.translation.width) * 0.72)
-                    let y = max(-95, min(0, value.translation.height) * 0.55)
-                    expandedDragOffset = CGSize(width: x, height: y)
-                } else if axis == .horizontal {
-                    if openSwipeID != nil, openSwipeID != doc.id {
-                        closeSwipe(animated: false)
-                    }
-                    if searchExitArmed, openSwipeID == nil, value.translation.width > 0 {
-                        // 搜索未输入右滑退出：卡片只橡皮筋跟手一小段作反馈，
-                        // 松手越过阈值才真正退出（见 onEnded）；左滑仍露操作。
-                        swipeOffsets[doc.id] = min(32, value.translation.width * 0.4)
-                    } else {
-                        let base: CGFloat = openSwipeID == doc.id ? -actionWidth : 0
-                        swipeOffsets[doc.id] = min(0, max(-actionWidth, base + value.translation.width))
-                    }
+        if expandedID == doc.id {
+            let x = min(130, max(0, translation.width) * 0.72)
+            let y = max(-95, min(0, translation.height) * 0.55)
+            expandedDragOffset = CGSize(width: x, height: y)
+        } else if axis == .horizontal {
+            if openSwipeID != nil, openSwipeID != doc.id {
+                closeSwipe(animated: false)
+            }
+            if searchExitArmed, openSwipeID == nil, translation.width > 0 {
+                // 搜索未输入右滑退出：卡片只橡皮筋跟手一小段作反馈，
+                // 松手越过阈值才真正退出；左滑仍露操作。
+                swipeOffsets[doc.id] = min(32, translation.width * 0.4)
+            } else {
+                let base: CGFloat = openSwipeID == doc.id ? -actionWidth : 0
+                swipeOffsets[doc.id] = min(0, max(-actionWidth, base + translation.width))
+            }
+        } else {
+            let delta = translation.height - lastDragTranslation.height
+            applyScroll(delta: delta, height: size.height)
+        }
+        lastDragTranslation = translation
+    }
+
+    private func handlePanEnded(doc: DocumentRecord, translation: CGSize,
+                                velocity: CGSize, size: CGSize) {
+        guard lockedDragID == doc.id, let axis = lockedAxis else { return }
+        lockedDragID = nil
+        lockedAxis = nil
+        lastDragTranslation = .zero
+        suppressTap(for: doc, seconds: 0.3)
+        // 预测终点：当前位置 + 速度×0.22s，代替 SwiftUI predictedEndTranslation。
+        let predicted = CGSize(
+            width: translation.width + velocity.width * 0.22,
+            height: translation.height + velocity.height * 0.22
+        )
+
+        if expandedID == doc.id {
+            let shouldCollapse =
+                translation.height < -55
+                || predicted.height < -95
+                || translation.width > 72
+                || predicted.width > 125
+            if shouldCollapse {
+                collapse()
+            } else {
+                withAnimation(spring) { expandedDragOffset = .zero }
+            }
+        } else if expandedID == nil, axis == .horizontal {
+            // 搜索未输入右滑越过阈值：退出搜索，卡片回位，不露操作。
+            if searchExitArmed, openSwipeID == nil,
+               (translation.width > 72 || predicted.width > 125) {
+                withAnimation(spring) { swipeOffsets[doc.id] = 0 }
+                exitSearch()
+                return
+            }
+            let current = swipeOffsets[doc.id] ?? 0
+            let predictedOffset = current + (predicted.width - translation.width)
+            withAnimation(spring) {
+                if current < -70 || predictedOffset < -115 {
+                    openSwipeID = doc.id
+                    swipeOffsets[doc.id] = -actionWidth
                 } else {
-                    let delta = value.translation.height - lastDragTranslation.height
-                    applyScroll(delta: delta, height: size.height)
+                    if openSwipeID == doc.id { openSwipeID = nil }
+                    swipeOffsets[doc.id] = 0
                 }
-                lastDragTranslation = value.translation
             }
-            .onEnded { value in
-                // 从未锁定 = 不是真拖动（点按/长按排序接管）：不抑制、不改状态。
-                guard lockedDragID == doc.id, let axis = lockedAxis else { return }
-                lockedDragID = nil
-                lockedAxis = nil
-                lastDragTranslation = .zero
-                suppressTap(for: doc, seconds: 0.3)
+        } else if expandedID == nil, axis == .vertical {
+            // 惯性：预测位移打五折后夹回合法区间，橡皮筋越界一并回弹。
+            let inertia = (predicted.height - translation.height) * 0.5
+            let target = min(0, max(minScrollOffset(height: size.height),
+                                    stackScrollOffset + inertia))
+            withAnimation(spring) { stackScrollOffset = target }
+        }
+    }
 
-                if expandedID == doc.id {
-                    let shouldCollapse =
-                        value.translation.height < -55
-                        || value.predictedEndTranslation.height < -95
-                        || value.translation.width > 72
-                        || value.predictedEndTranslation.width > 125
-                    if shouldCollapse {
-                        collapse()
-                    } else {
-                        withAnimation(spring) { expandedDragOffset = .zero }
-                    }
-                } else if expandedID == nil, axis == .horizontal {
-                    // 搜索未输入右滑越过阈值：退出搜索，卡片回位，不露操作。
-                    if searchExitArmed, openSwipeID == nil,
-                       (value.translation.width > 72
-                        || value.predictedEndTranslation.width > 125) {
-                        withAnimation(spring) { swipeOffsets[doc.id] = 0 }
-                        exitSearch()
-                        return
-                    }
-                    let current = swipeOffsets[doc.id] ?? 0
-                    let predicted = current
-                        + (value.predictedEndTranslation.width - value.translation.width)
-                    withAnimation(spring) {
-                        if current < -70 || predicted < -115 {
-                            openSwipeID = doc.id
-                            swipeOffsets[doc.id] = -actionWidth
-                        } else {
-                            if openSwipeID == doc.id { openSwipeID = nil }
-                            swipeOffsets[doc.id] = 0
-                        }
-                    }
-                } else if expandedID == nil, axis == .vertical {
-                    // 惯性：预测位移打五折后夹回合法区间，橡皮筋越界一并回弹。
-                    let inertia = (value.predictedEndTranslation.height
-                        - value.translation.height) * 0.5
-                    let target = min(0, max(minScrollOffset(height: size.height),
-                                            stackScrollOffset + inertia))
-                    withAnimation(spring) { stackScrollOffset = target }
-                }
-            }
+    /// 长按排序（UIKit UILongPressGestureRecognizer，0.35s/容差 12pt）：
+    /// began 即进入排序并挡下 pan/tap；快速点按/左滑时识别器自行失败，不抑制点按。
+    private func handleLongPressBegan(doc: DocumentRecord, index: Int) {
+        guard expandedID == nil, openSwipeID == nil,
+              draggingID == nil, lockedDragID == nil else { return }
+        draggingID = doc.id
+        dragStartIndex = index
+        reorderTranslation = 0
+        suppressTap(for: doc, seconds: 0.4)
+        haptic(.medium)
+    }
+
+    private func handleLongPressChanged(doc: DocumentRecord, translation: CGSize, peek: CGFloat) {
+        guard draggingID == doc.id else { return }
+        suppressTap(for: doc, seconds: 0.4)
+        let minTranslation = -CGFloat(dragStartIndex) * peek
+        let maxTranslation = CGFloat(visibleDocs.count - 1 - dragStartIndex) * peek
+        reorderTranslation = min(maxTranslation, max(minTranslation, translation.height))
+        updateReorder(doc: doc, peek: peek)
+    }
+
+    private func handleLongPressEnded(doc: DocumentRecord) {
+        guard draggingID == doc.id else { return }
+        withAnimation(spring) {
+            draggingID = nil
+            reorderTranslation = 0
+        }
+        // 写全量顺序而非可见子集：updateReorder 已在 store.documents
+        // 全量数组里换位，松手把全部 id 依次写 sort_order，筛选下排序不冲全局。
+        store.reorder(ids: store.documents.map(\.id))
+        suppressTap(for: doc, seconds: 0.3)
+        haptic(.light)
     }
 
     private func applyScroll(delta: CGFloat, height: CGFloat) {
@@ -613,53 +664,6 @@ struct WalletPrototypeView: View {
             effective = delta * 0.35
         }
         stackScrollOffset = min(80, max(minOffset - 80, stackScrollOffset + effective))
-    }
-
-    /// 长按排序：只有真进入排序（.first(true) 且守卫全过）才抑制点按。
-    /// 快速点按时本手势失败结束也会触发 onEnded，但 wasDragging 为 false，
-    /// 直接返回、绝不抑制——这是 build101 点按无反应的根因之一。
-    private func reorderGesture(doc: DocumentRecord, index: Int, peek: CGFloat) -> some Gesture {
-        LongPressGesture(minimumDuration: 0.35, maximumDistance: 12)
-            // .global：排序换位时卡片 layout 位置跳变，local translation 会跳。
-            .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .global))
-            .onChanged { value in
-                switch value {
-                case .first(true):
-                    // 展开态/操作已打开/已在排序/普通拖动已锁定（滚动或左滑中）都不进入。
-                    guard expandedID == nil, openSwipeID == nil,
-                          draggingID == nil, lockedDragID == nil else { return }
-                    draggingID = doc.id
-                    dragStartIndex = index
-                    reorderTranslation = 0
-                    suppressTap(for: doc, seconds: 10)
-                    haptic(.medium)
-                case .second(true, let drag):
-                    guard draggingID == doc.id, let drag else { return }
-                    suppressTap(for: doc, seconds: 10)
-                    let minTranslation = -CGFloat(dragStartIndex) * peek
-                    let maxTranslation = CGFloat(visibleDocs.count - 1 - dragStartIndex) * peek
-                    reorderTranslation = min(maxTranslation, max(minTranslation, drag.translation.height))
-                    updateReorder(doc: doc, peek: peek)
-                default:
-                    break
-                }
-            }
-            .onEnded { _ in
-                // 失败的长按（快速点按）也走这里：没真排序就什么都不做。
-                guard draggingID == doc.id else { return }
-                withAnimation(spring) {
-                    draggingID = nil
-                    reorderTranslation = 0
-                }
-                // 写全量顺序而非可见子集：updateReorder 已在 store.documents
-                // 全量数组里换位（筛选外/隐藏/已删除的相对顺序不动），松手把
-                // 全部 id 依次写 sort_order。只写可见子集会与筛选外证件的
-                // sort_order 撞号、冲乱全局顺序；写全量则成员/类型/到期筛选
-                // 下都能安全排序，无需禁用。搜索中仍禁用（见 cardLayer）。
-                store.reorder(ids: store.documents.map(\.id))
-                suppressTap(for: doc, seconds: 0.3)
-                haptic(.light)
-            }
     }
 
     private func updateReorder(doc: DocumentRecord, peek: CGFloat) {
@@ -1455,4 +1459,175 @@ struct ExpandedPhotoSelection: Identifiable {
     let docID: String
     let index: Int
     var id: String { "\(docID)-\(index)" }
+}
+
+/// 卡片 UIKit 触摸层：tap / pan / longPress 三识别器 delegate 协调。
+///
+/// 为什么不用 SwiftUI 手势：Button(.plain) + simultaneousGesture(DragGesture)
+/// + LongPress sequenced 在真机互相取消（build103 录屏：慢速左滑时长按先
+/// 成功进排序、抑制点按 10 秒并挡住左滑，卡不跟手、点按无展开）。
+/// UIKit 识别器规则明确：
+/// - pan 已识别（先移动）→ longPress 不再开始（allowableMovement 超限自败
+///   + shouldBegin 守卫），左滑/滚动跟手；
+/// - longPress 已开始（先静止 0.35s）→ pan shouldBegin 返回 false，拖动只排序；
+/// - tap 只在 pan/longPress 都未识别时触发（delegate 标记 + 状态守卫），
+///   快速点按立即展开，不等长按失败、不被抑制。
+/// translation 以窗口为参照（recognizer.translation(in: nil)），
+/// 卡片自身 offset/滚动位移不污染累计位移。
+struct CardTouchLayer: UIViewRepresentable {
+    var panEnabled: Bool
+    var longPressEnabled: Bool
+    var onTap: () -> Void
+    var onPanChanged: (CGSize, CGSize) -> Void
+    var onPanEnded: (CGSize, CGSize) -> Void
+    var onLongPressBegan: () -> Void
+    var onLongPressChanged: (CGSize) -> Void
+    var onLongPressEnded: () -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.backgroundColor = .clear
+        view.isUserInteractionEnabled = true
+        let coordinator = context.coordinator
+        coordinator.attach(to: view)
+        coordinator.update(from: self)
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        context.coordinator.update(from: self)
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        private var onTap: () -> Void = {}
+        private var onPanChanged: (CGSize, CGSize) -> Void = { _, _ in }
+        private var onPanEnded: (CGSize, CGSize) -> Void = { _, _ in }
+        private var onLongPressBegan: () -> Void = {}
+        private var onLongPressChanged: (CGSize) -> Void = { _ in }
+        private var onLongPressEnded: () -> Void = {}
+
+        private weak var tapRecognizer: UITapGestureRecognizer?
+        private weak var panRecognizer: UIPanGestureRecognizer?
+        private weak var longPressRecognizer: UILongPressGestureRecognizer?
+
+        /// 本次触摸是否已被 pan/longPress 接管；接管后 tap 回调直接丢弃。
+        private var touchClaimed = false
+        private var panActive = false
+        private var longPressActive = false
+
+        func attach(to view: UIView) {
+            let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap))
+            tap.delegate = self
+            tap.cancelsTouchesInView = false
+            view.addGestureRecognizer(tap)
+            tapRecognizer = tap
+
+            let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
+            pan.delegate = self
+            pan.maximumNumberOfTouches = 1
+            view.addGestureRecognizer(pan)
+            panRecognizer = pan
+
+            let longPress = UILongPressGestureRecognizer(
+                target: self, action: #selector(handleLongPress(_:)))
+            longPress.delegate = self
+            longPress.minimumPressDuration = 0.35
+            longPress.allowableMovement = 12
+            view.addGestureRecognizer(longPress)
+            longPressRecognizer = longPress
+        }
+
+        func update(from layer: CardTouchLayer) {
+            onTap = layer.onTap
+            onPanChanged = layer.onPanChanged
+            onPanEnded = layer.onPanEnded
+            onLongPressBegan = layer.onLongPressBegan
+            onLongPressChanged = layer.onLongPressChanged
+            onLongPressEnded = layer.onLongPressEnded
+            panRecognizer?.isEnabled = layer.panEnabled
+            longPressRecognizer?.isEnabled = layer.longPressEnabled
+        }
+
+        // MARK: UIGestureRecognizerDelegate
+
+        func gestureRecognizerShouldBegin(_ recognizer: UIGestureRecognizer) -> Bool {
+            if recognizer === panRecognizer {
+                // 长按已接管（排序中）时 pan 不开始，拖动只走排序。
+                return !longPressActive
+            }
+            if recognizer === longPressRecognizer {
+                // pan 已接管（左滑/滚动中）时长按不开始。
+                return !panActive
+            }
+            return true
+        }
+
+        func gestureRecognizer(
+            _ recognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer
+        ) -> Bool {
+            // 三者互斥：任一识别后其余不并行，避免状态串扰。
+            false
+        }
+
+        // MARK: Handlers
+
+        @objc private func handleTap() {
+            guard !touchClaimed else { return }
+            onTap()
+        }
+
+        @objc private func handlePan(_ recognizer: UIPanGestureRecognizer) {
+            let translation = recognizer.translation(in: nil)
+            let velocity = recognizer.velocity(in: nil)
+            let size = CGSize(width: translation.x, height: translation.y)
+            let vel = CGSize(width: velocity.x, height: velocity.y)
+            switch recognizer.state {
+            case .began:
+                touchClaimed = true
+                panActive = true
+                onPanChanged(size, vel)
+            case .changed:
+                onPanChanged(size, vel)
+            case .ended:
+                panActive = false
+                onPanEnded(size, vel)
+                touchClaimed = false
+            case .cancelled, .failed:
+                panActive = false
+                onPanEnded(size, .zero)
+                touchClaimed = false
+            default:
+                break
+            }
+        }
+
+        @objc private func handleLongPress(_ recognizer: UILongPressGestureRecognizer) {
+            let translation = recognizer.translation(in: nil)
+            let size = CGSize(width: translation.x, height: translation.y)
+            switch recognizer.state {
+            case .began:
+                touchClaimed = true
+                longPressActive = true
+                onLongPressBegan()
+            case .changed:
+                onLongPressChanged(size)
+            case .ended:
+                longPressActive = false
+                onLongPressEnded()
+                touchClaimed = false
+            case .cancelled, .failed:
+                // 未真正进入排序的失败长按：不回调、不抑制点按。
+                if longPressActive {
+                    longPressActive = false
+                    onLongPressEnded()
+                }
+                touchClaimed = false
+            default:
+                break
+            }
+        }
+    }
 }
