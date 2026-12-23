@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import PhotosUI
 
 // MARK: - 详情页
 
@@ -15,6 +16,12 @@ struct DocumentDetailView: View {
     @State private var showOCRText = false
     @State private var viewerIndex: Int?
     @State private var toast: String?
+    @State private var showAddPhotoOptions = false
+    @State private var showCamera = false
+    @State private var showPhotoPicker = false
+    @State private var pickerItems: [PhotosPickerItem] = []
+    @State private var showShareAllPhotos = false
+    @State private var isRecognizing = false
 
     private var doc: DocumentRecord? {
         store.documents.first { $0.id == documentId }
@@ -22,14 +29,6 @@ struct DocumentDetailView: View {
 
     private func typeName(_ doc: DocumentRecord) -> String {
         store.types.first { $0.id == doc.typeId }?.name ?? "其他"
-    }
-
-    private func memberName(_ doc: DocumentRecord) -> String {
-        if let memberId = doc.memberId,
-           let member = store.members.first(where: { $0.id == memberId }) {
-            return member.name
-        }
-        return store.members.first { $0.isPrimary }?.name ?? store.members.first?.name ?? "我"
     }
 
     var body: some View {
@@ -94,12 +93,6 @@ struct DocumentDetailView: View {
                     }
                 }
             }
-            Section("归属") {
-                infoRow("证件类型", typeName(doc))
-                infoRow("所属成员", memberName(doc))
-                infoRow("添加日期", formatDateCN(doc.createdAt))
-                infoRow("更新日期", formatDateCN(doc.updatedAt))
-            }
             Section {
                 Button {
                     showEdit = true
@@ -128,13 +121,79 @@ struct DocumentDetailView: View {
             }
         }
         .toolbar {
-            ToolbarItem(placement: .primaryAction) {
+            ToolbarItemGroup(placement: .primaryAction) {
+                Button {
+                    shareAllPhotos(doc)
+                } label: {
+                    Image(systemName: "square.and.arrow.up")
+                }
+                .disabled(store.photos(for: doc.id).isEmpty)
+                .accessibilityLabel("分享照片")
                 Button {
                     showEdit = true
                 } label: {
                     Image(systemName: "pencil")
                 }
+                .accessibilityLabel("编辑")
             }
+        }
+        .overlay {
+            if isRecognizing {
+                VStack(spacing: 10) {
+                    ProgressView()
+                    Text("正在识别照片…").font(.subheadline)
+                }
+                .padding(20)
+                .background(RoundedRectangle(cornerRadius: 14)
+                    .fill(Color(.systemBackground).opacity(0.92)))
+                .shadow(radius: 8)
+            }
+        }
+        .confirmationDialog("添加照片", isPresented: $showAddPhotoOptions,
+                            titleVisibility: .visible) {
+            // 延迟一拍再弹，避免与 confirmationDialog 的消失动画抢呈现。
+            Button("拍照") {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                    showCamera = true
+                }
+            }
+            Button("从相册选择") {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                    showPhotoPicker = true
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text(Schemas.shootingTip(for: doc.typeId))
+        }
+        .sheet(isPresented: $showCamera) {
+            CameraPicker { image in
+                showCamera = false
+                Task { await addPhotos([image], to: doc) }
+            }
+        }
+        .photosPicker(isPresented: $showPhotoPicker,
+                      selection: $pickerItems, matching: .images)
+        .onChange(of: pickerItems) { _, items in
+            guard !items.isEmpty else { return }
+            pickerItems = []
+            Task {
+                var images: [UIImage] = []
+                for item in items {
+                    if let data = try? await item.loadTransferable(type: Data.self),
+                       let image = UIImage(data: data) {
+                        images.append(image)
+                    }
+                }
+                if images.isEmpty {
+                    showToast("照片添加失败，请换一张照片试试")
+                } else {
+                    await addPhotos(images, to: doc)
+                }
+            }
+        }
+        .sheet(isPresented: $showShareAllPhotos) {
+            DetailActivitySheet(items: shareablePhotoURLs(doc))
         }
         .sheet(isPresented: $showEdit) {
             DocumentEditView(document: doc, store: store)
@@ -340,13 +399,6 @@ struct DocumentDetailView: View {
         return days <= 30
     }
 
-    private func infoRow(_ label: String, _ value: String) -> some View {
-        HStack(spacing: 12) {
-            Text(label).foregroundStyle(.secondary).frame(width: 84, alignment: .leading)
-            Text(value).frame(maxWidth: .infinity, alignment: .leading)
-        }
-    }
-
     private func copyButton(_ text: String) -> some View {
         Button {
             copy(text)
@@ -400,13 +452,144 @@ struct DocumentDetailView: View {
                 }
                 .listRowSeparator(.hidden)
             }
+            if !photos.isEmpty {
+                Button {
+                    shareAllPhotos(doc)
+                } label: {
+                    Label("分享全部照片", systemImage: "square.and.arrow.up")
+                }
+            }
         } header: {
             HStack {
                 Text("证件上传")
                 Spacer()
                 Text("已添加 \(photos.count) 张").foregroundStyle(.secondary)
+                Button("添加") {
+                    showAddPhotoOptions = true
+                }
+                .disabled(isRecognizing)
+                .textCase(nil)
             }
         }
+    }
+
+    // MARK: 直接添加照片（立即入库 + OCR 合并，只填空）
+
+    private func shareablePhotoURLs(_ doc: DocumentRecord) -> [URL] {
+        store.photos(for: doc.id)
+            .map { store.photoURL($0.path) }
+            .filter { FileManager.default.fileExists(atPath: $0.path) }
+    }
+
+    private func shareAllPhotos(_ doc: DocumentRecord) {
+        if shareablePhotoURLs(doc).isEmpty {
+            showToast("照片文件已丢失，无法分享，可删除后重新上传")
+        } else {
+            showShareAllPhotos = true
+        }
+    }
+
+    private func nextPhotoLabel(existingCount: Int) -> String {
+        if existingCount == 0 { return "正面" }
+        if existingCount == 1 { return "反面" }
+        return "照片 \(existingCount + 1)"
+    }
+
+    /// 拍照/相册选图后：逐张存盘入库，再逐张 OCR 合并回本条记录（只填空）。
+    @MainActor
+    private func addPhotos(_ images: [UIImage], to doc: DocumentRecord) async {
+        guard !images.isEmpty else { return }
+        isRecognizing = true
+        defer { isRecognizing = false }
+
+        var added: [(photo: DocPhoto, image: UIImage)] = []
+        var count = store.photos(for: doc.id).count
+        for image in images {
+            let normalized = normalizedImage(image)
+            let fileName = savePhotoImage(normalized, store: store)
+            let photo = DocPhoto(documentId: doc.id, path: fileName,
+                                 label: nextPhotoLabel(existingCount: count))
+            store.addPhoto(photo)
+            added.append((photo, normalized))
+            count += 1
+        }
+
+        for item in added {
+            let result = await OCRService.recognize(
+                image: item.image, hintTypeId: doc.typeId)
+            // 转正后的图片覆写回照片文件。
+            if let corrected = result.correctedImage,
+               let data = normalizedImage(corrected)
+                   .jpegData(compressionQuality: 0.9) {
+                try? data.write(to: store.photoURL(item.photo.path))
+            }
+            mergeOCRResult(result, into: doc.id)
+        }
+        store.reload()
+        ReminderService.rescheduleAll(store: store)
+        showToast("已添加 \(added.count) 张照片")
+    }
+
+    /// OCR 字段合并回记录：只填空、不覆盖已有值（口径同编辑页）。
+    private func mergeOCRResult(_ result: OCRResult, into documentId: String) {
+        guard var record = store.documents.first(where: { $0.id == documentId })
+        else { return }
+        let numberKey = Schemas.numberKey(for: record.typeId)
+        let periodKey = Schemas.periodKey(for: record.typeId)
+
+        for (key, rawValue) in result.fields {
+            let value = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !value.isEmpty else { continue }
+
+            if key == numberKey || key == "number" {
+                if record.number.trimmingCharacters(in: .whitespaces).isEmpty {
+                    record.number = value
+                }
+            }
+            if (record.fields[key] ?? "")
+                .trimmingCharacters(in: .whitespaces).isEmpty {
+                record.fields[key] = value
+                if let confidence = result.confidence[key] {
+                    record.fieldConfidence[key] = confidence
+                }
+            }
+            if key == periodKey || key == "valid_period"
+                || key == "insurance_period" {
+                let parsed = parseDateText(value)
+                if record.issueDate == nil { record.issueDate = parsed.start }
+                if !parsed.isLongTerm && record.expiryDate == nil {
+                    record.expiryDate = parsed.end
+                }
+            }
+            if key == "expiry_date" || key == periodKey {
+                if record.expiryDate == nil,
+                   let monthEnd = parseMonthYear(value) {
+                    record.expiryDate = monthEnd
+                }
+            }
+            if key == "issue_date", record.issueDate == nil {
+                let parsed = parseDateText(value)
+                record.issueDate = parsed.end ?? parsed.start
+            }
+        }
+
+        if record.typeId == "bank_card",
+           (record.fields["card_scheme"] ?? "").isEmpty,
+           !record.number.isEmpty,
+           let scheme = cardSchemeFromBin(record.number) {
+            record.fields["card_scheme"] = scheme
+        }
+
+        let raw = result.rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !raw.isEmpty {
+            if let existing = record.ocrText, !existing.isEmpty {
+                record.ocrText = existing + "\n" + raw
+            } else {
+                record.ocrText = raw
+            }
+        }
+        record.updatedAt = Date()
+        store.save(record)
     }
 
     // MARK: 复制全部（规格 6.2）
@@ -464,4 +647,13 @@ struct DocumentDetailView: View {
 private struct DetailViewerIndex: Identifiable {
     let value: Int
     var id: Int { value }
+}
+
+/// 系统分享菜单（文件内私有）。
+private struct DetailActivitySheet: UIViewControllerRepresentable {
+    let items: [Any]
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }

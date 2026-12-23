@@ -6,6 +6,9 @@ import UIKit
 // 添加 / 编辑证件表单。接口按已定约定使用（Models / Store / OCRService /
 // Validators / PhotoViews / ReminderService），不在此重定义。
 // 行为对照 Flutter document_edit_screen.dart 与 spec-features §5、§7。
+// 合并策略：多图/多路按置信度取优（校验通过优先于校验失败），手动改过
+// 的字段置信度记 1.0 不被识别覆盖；无「名称」输入框，label 新建存类型名、
+// 编辑保留旧 label。
 
 /// 表单内暂存的一张照片：已入库照片（existingId 非空）与本次新加照片统一展示，
 /// 保存时才真正入库 / 删除 / 改标注，取消则丢弃暂存。
@@ -28,10 +31,13 @@ struct DocumentEditView: View {
     // MARK: 表单状态
     @State private var typeId: String?          // nil = 未分类
     @State private var memberId: String?
-    @State private var label: String
     @State private var number: String
+    @State private var numberConfidence: Double
     @State private var issueDate: Date?
+    @State private var issueDateConfidence: Double
     @State private var expiryDate: Date?
+    @State private var expiryDateConfidence: Double
+    @State private var expiryIsLongTerm: Bool   // 期限为「长期」（无到期日）
     @State private var fieldValues: [String: String]
     @State private var fieldConfidence: [String: Double]
     @State private var notes: String
@@ -58,6 +64,11 @@ struct DocumentEditView: View {
     @State private var renameText = ""
     @State private var previewTargetId: String?
     @State private var cropTargetId: String?
+    // 上传逐张裁剪队列（拍照/选图）：逐张进裁剪，取消跳过用原图，全部裁完再识别
+    @State private var uploadCropQueue: [String] = []
+    @State private var uploadCropCurrentId: String?
+    @State private var uploadCropDoneIds: [String] = []
+    @State private var cropResultReceived = false
     @State private var showRawText = false
     @State private var alertTitle = ""
     @State private var alertMessage = ""
@@ -76,12 +87,38 @@ struct DocumentEditView: View {
             return t
         }())
         _memberId = State(initialValue: document?.memberId ?? primaryId)
-        _label = State(initialValue: document?.label ?? "")
         _number = State(initialValue: document?.number ?? "")
         _issueDate = State(initialValue: document?.issueDate)
         _expiryDate = State(initialValue: document?.expiryDate)
         _fieldValues = State(initialValue: document?.fields ?? [:])
-        _fieldConfidence = State(initialValue: document?.fieldConfidence ?? [:])
+        // 已有非空字段若无置信度记录（旧数据/手动填），按 1.0 保护不被新识别覆盖
+        var initialConfidence = document?.fieldConfidence ?? [:]
+        for (key, value) in document?.fields ?? [:] {
+            if !value.trimmingCharacters(in: .whitespaces).isEmpty,
+               initialConfidence[key] == nil {
+                initialConfidence[key] = 1.0
+            }
+        }
+        _fieldConfidence = State(initialValue: initialConfidence)
+        let docTypeKey = document?.typeId ?? ""
+        let numberKey = Schemas.numberKey(for: docTypeKey) ?? "number"
+        let initialNumberConfidence: Double = (document?.number ?? "").isEmpty
+            ? 0 : (initialConfidence[numberKey] ?? 1.0)
+        _numberConfidence = State(initialValue: initialNumberConfidence)
+        let periodKey = Schemas.periodKey(for: docTypeKey)
+        let periodConfidence = periodKey.flatMap { initialConfidence[$0] }
+        let initialIssueConfidence: Double = document?.issueDate == nil
+            ? 0 : (periodConfidence ?? initialConfidence["issue_date"] ?? 1.0)
+        _issueDateConfidence = State(initialValue: initialIssueConfidence)
+        let periodText = periodKey.flatMap { document?.fields[$0] } ?? ""
+        let initialLongTerm = document?.expiryDate == nil
+            && periodText.contains("长期")
+        let initialExpiryConfidence: Double =
+            document?.expiryDate == nil && !initialLongTerm
+                ? 0
+                : (periodConfidence ?? initialConfidence["expiry_date"] ?? 1.0)
+        _expiryDateConfidence = State(initialValue: initialExpiryConfidence)
+        _expiryIsLongTerm = State(initialValue: initialLongTerm)
         _notes = State(initialValue: document?.notes ?? "")
         _ocrText = State(initialValue: document?.ocrText ?? "")
         _sourcePdfPath = State(initialValue: document?.sourcePdfPath)
@@ -111,16 +148,65 @@ struct DocumentEditView: View {
         return store.types.first(where: { $0.id == typeId })?.name ?? "未分类"
     }
 
-    /// 结构化字段：去掉核心行已覆盖的号码键 / 期限键（及户口本签发日期），姓名最前。
+    /// 号码类字段键（按值去重范围，照 spec §11 并含保险单号）。
+    private var numberClassKeys: Set<String> {
+        ["number", "id_number", "passport_number", "license_number",
+         "card_number", "social_number", "household_number", "policy_number"]
+    }
+
+    private func normalizedNumberValue(_ value: String) -> String {
+        value.filter { !$0.isWhitespace }.uppercased()
+    }
+
+    /// 车牌行显示条件：已有值，或保单名/识别全文含车辆关键词（车险保单
+    /// 即使车牌没认出来也留行手填；非车险不出现该行）。
+    private var plateShouldShow: Bool {
+        if !(fieldValues["plate_number"] ?? "")
+            .trimmingCharacters(in: .whitespaces).isEmpty {
+            return true
+        }
+        let vehicleWords = ["交强险", "商业险", "机动车", "车牌", "号牌号码",
+                            "车架号", "发动机号", "车辆识别代号", "VIN"]
+        let fullText = [fieldValues["policy_name"] ?? "", ocrText, debugText]
+            .joined(separator: "\n").uppercased()
+        return vehicleWords.contains { fullText.contains($0) }
+    }
+
+    /// 结构化字段：去掉核心行已覆盖的号码键 / 期限键（及户口本签发日期），
+    /// 号码类字段按值去重（与核心号码同值不重复显示、两号码字段同值只留
+    /// 标签更长者），姓名最前。空值行保留供手动填写。
     private var structuredFields: [FieldDef] {
         var covered = Schemas.coreCoveredKeys(for: typeKey)
         covered.insert("number")  // 通用号码与核心号码重复，不再展示
         var list = Schemas.fields(for: typeKey).filter { !covered.contains($0.key) }
-        // 车牌仅在已有值时显示（非车险不出现该行）
-        list = list.filter { def in
-            def.key != "plate_number"
-                || !(fieldValues[def.key] ?? "").trimmingCharacters(in: .whitespaces).isEmpty
+        list = list.filter { $0.key != "plate_number" || plateShouldShow }
+        let coreNormalized = normalizedNumberValue(number)
+        var kept: [FieldDef] = []
+        for def in list {
+            guard numberClassKeys.contains(def.key) else {
+                kept.append(def)
+                continue
+            }
+            let value = normalizedNumberValue(fieldValues[def.key] ?? "")
+            guard !value.isEmpty else {
+                kept.append(def)
+                continue
+            }
+            if !coreNormalized.isEmpty && value == coreNormalized {
+                continue
+            }
+            if let idx = kept.firstIndex(where: {
+                numberClassKeys.contains($0.key)
+                    && normalizedNumberValue(fieldValues[$0.key] ?? "") == value
+            }) {
+                if def.label.count > kept[idx].label.count {
+                    kept[idx] = def
+                }
+                continue
+            }
+            kept.append(def)
         }
+        list = kept
         if let nameKey = Schemas.primaryNameKey(for: typeKey),
            let idx = list.firstIndex(where: { $0.key == nameKey }), idx > 0 {
             let nameDef = list.remove(at: idx)
@@ -132,6 +218,17 @@ struct DocumentEditView: View {
     private func issue(forKey key: String, value: String) -> String? {
         let v = value.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !v.isEmpty else { return nil }
+        // 出生/性别与身份证号（证号）内嵌信息交叉校验，橙色提示优先于格式校验
+        if key == "birth_date" || key == "gender" {
+            let idNumber = !number.trimmingCharacters(in: .whitespaces).isEmpty
+                ? number
+                : (Schemas.numberKey(for: typeKey)
+                    .flatMap { fieldValues[$0] } ?? "")
+            if let cross = Validators.crossIssue(
+                typeId: typeKey, key: key, value: v, idNumber: idNumber) {
+                return cross
+            }
+        }
         return Validators.issue(typeId: typeKey, key: key, value: v)
     }
 
@@ -158,6 +255,7 @@ struct DocumentEditView: View {
                 typeSection
                 memberSection
                 basicSection
+                periodSection
                 structuredSection
                 notesSection
             }
@@ -169,26 +267,39 @@ struct DocumentEditView: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") { save() }
-                        .disabled(isBusy)
+                        .disabled(isBusy || isCropQueueActive)
                 }
             }
             .overlay(alignment: .bottom) { toastView }
             .overlay { if isBusy { busyView } }
             .onAppear { ensureMember() }
+            .onChange(of: typeId) { _, newValue in
+                if newValue == "bank_card" { applyBankHolderDefaultIfNeeded() }
+            }
             .sheet(isPresented: $showCamera) {
                 CameraPicker { image in
                     showCamera = false
-                    Task { await addImages([image], pdfPageLabels: false, recognizeAll: true) }
+                    // 相机弹层收起后再进裁剪，避免两个 sheet 抢呈现
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                        startUploadCropQueue([image])
+                    }
                 }
             }
             .sheet(item: previewBinding) { photo in
                 previewSheet(photo)
             }
-            .sheet(item: cropBinding) { photo in
+            .sheet(item: cropBinding, onDismiss: { handleCropSheetDismissed() }) { photo in
                 if let image = photo.image {
                     CropView(image: image) { cropped in
                         cropTargetId = nil
-                        applyCrop(photoId: photo.id, image: cropped)
+                        if uploadCropCurrentId == photo.id {
+                            // 上传队列中：先换图，全部裁完再统一识别合并
+                            cropResultReceived = true
+                            applyCrop(photoId: photo.id, image: cropped,
+                                      recognizeAfter: false)
+                        } else {
+                            applyCrop(photoId: photo.id, image: cropped)
+                        }
                     }
                 }
             }
@@ -315,7 +426,7 @@ struct DocumentEditView: View {
             }
             .buttonStyle(.borderless)
             .font(.subheadline)
-            .disabled(isBusy)
+            .disabled(isBusy || isCropQueueActive)
 
             if !debugText.isEmpty || !ocrText.isEmpty {
                 Button("识别原文") { showRawText = true }
@@ -470,19 +581,48 @@ struct DocumentEditView: View {
         }
     }
 
-    // MARK: 名称 / 号码 / 日期
+    // MARK: 号码 / 期限（无「名称」输入框：label 新建存类型名、编辑保留旧值）
+
+    /// 号码绑定：手动修改置信度记 1.0，后续识别不再覆盖（清空同样保护）。
+    private var numberBinding: Binding<String> {
+        Binding(
+            get: { number },
+            set: { newValue in
+                number = newValue
+                numberConfidence = 1.0
+            }
+        )
+    }
+
+    /// 起始日期绑定：手动选/清置信度记 1.0，识别不再覆盖。
+    private var issueDateBinding: Binding<Date?> {
+        Binding(
+            get: { issueDate },
+            set: { newValue in
+                issueDate = newValue
+                issueDateConfidence = 1.0
+            }
+        )
+    }
+
+    /// 结束日期绑定：手动选/清置信度记 1.0；选了具体日期即不再是「长期」。
+    private var expiryDateBinding: Binding<Date?> {
+        Binding(
+            get: { expiryDate },
+            set: { newValue in
+                expiryDate = newValue
+                expiryDateConfidence = 1.0
+                if newValue != nil { expiryIsLongTerm = false }
+            }
+        )
+    }
 
     private var basicSection: some View {
         Section {
-            HStack {
-                Text("名称")
-                TextField("如：\(typeName)", text: $label)
-                    .multilineTextAlignment(.trailing)
-            }
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
                     Text("证件号码")
-                    TextField("仅保存在本机，可在详情页打码显示", text: $number)
+                    TextField("仅保存在本机，可在详情页打码显示", text: numberBinding)
                         .multilineTextAlignment(.trailing)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.characters)
@@ -502,9 +642,41 @@ struct DocumentEditView: View {
                         .foregroundStyle(.orange)
                 }
             }
-            dateRow(title: "签发日期", date: $issueDate)
-            dateRow(title: typeKey == "insurance" ? "保险期至" : "有效期至", date: $expiryDate)
-            if let expiryDate {
+        }
+    }
+
+    /// 期限区段标题按类型：保险「保险期」、银行卡「有效期」（月/年）、
+    /// 户口本「签发日期」（单框），其余「有效期限」双日期框。
+    private var periodLabel: String {
+        switch typeKey {
+        case "insurance": return "保险期"
+        case "bank_card": return "有效期"
+        case "household": return "签发日期"
+        default: return "有效期限"
+        }
+    }
+
+    private var periodSection: some View {
+        Section(periodLabel) {
+            if typeKey == "bank_card" {
+                bankExpiryRow
+            } else if typeKey == "household" {
+                dateBox(title: "签发日期", date: issueDateBinding)
+            } else {
+                HStack(spacing: 8) {
+                    dateBox(title: "开始日期", date: issueDateBinding)
+                    Text("—")
+                        .foregroundStyle(.secondary)
+                    dateBox(title: "结束日期", date: expiryDateBinding)
+                }
+            }
+            if expiryIsLongTerm && expiryDate == nil
+                && typeKey != "bank_card" && typeKey != "household" {
+                Text("长期有效")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            if let expiryDate, typeKey != "household" {
                 Text(expiryStatusText(expiryDate))
                     .font(.footnote)
                     .foregroundStyle(expiryDays(expiryDate) <= 30 ? .red : .secondary)
@@ -512,13 +684,12 @@ struct DocumentEditView: View {
         }
     }
 
-    private func dateRow(title: String, date: Binding<Date?>) -> some View {
-        HStack {
-            Text(title)
-            Spacer()
+    /// 单个日期框：已选显示日期选择器 + 清除钮，未选显示占位标题点选今天。
+    private func dateBox(title: String, date: Binding<Date?>) -> some View {
+        HStack(spacing: 4) {
             if date.wrappedValue != nil {
                 DatePicker(
-                    "",
+                    title,
                     selection: Binding(
                         get: { date.wrappedValue ?? Date() },
                         set: { date.wrappedValue = $0 }
@@ -526,6 +697,10 @@ struct DocumentEditView: View {
                     displayedComponents: .date
                 )
                 .labelsHidden()
+                .datePickerStyle(.compact)
+                .controlSize(.small)
+                .environment(\.locale, Locale(identifier: "zh_Hans"))
+                Spacer(minLength: 0)
                 Button {
                     date.wrappedValue = nil
                 } label: {
@@ -534,10 +709,122 @@ struct DocumentEditView: View {
                 }
                 .buttonStyle(.plain)
             } else {
-                Button("未选择") { date.wrappedValue = Date() }
+                Button(title) { date.wrappedValue = Date() }
                     .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity)
             }
         }
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(Color.secondary.opacity(0.08),
+                    in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    // MARK: 银行卡有效期（月/年同框，存该月最后一天）
+
+    private func monthEndDate(year: Int, month: Int) -> Date? {
+        var comps = DateComponents()
+        comps.year = year
+        comps.month = month
+        comps.day = 1
+        let cal = Calendar.current
+        guard let first = cal.date(from: comps),
+              let range = cal.range(of: .day, in: .month, for: first)
+        else { return nil }
+        comps.day = range.count
+        return cal.date(from: comps)
+    }
+
+    private var bankExpiryYearRange: [Int] {
+        let currentYear = Calendar.current.component(.year, from: Date())
+        var lower = currentYear - 10
+        var upper = currentYear + 20
+        if let expiryDate {
+            let year = Calendar.current.component(.year, from: expiryDate)
+            lower = min(lower, year)
+            upper = max(upper, year)
+        }
+        return Array(lower...upper)
+    }
+
+    private var bankExpiryMonthBinding: Binding<Int> {
+        Binding(
+            get: {
+                Calendar.current.component(.month, from: expiryDate ?? Date())
+            },
+            set: { newMonth in
+                let year = Calendar.current.component(
+                    .year, from: expiryDate ?? Date())
+                expiryDateBinding.wrappedValue = monthEndDate(year: year,
+                                                              month: newMonth)
+            }
+        )
+    }
+
+    private var bankExpiryYearBinding: Binding<Int> {
+        Binding(
+            get: {
+                Calendar.current.component(.year, from: expiryDate ?? Date())
+            },
+            set: { newYear in
+                let month = Calendar.current.component(
+                    .month, from: expiryDate ?? Date())
+                expiryDateBinding.wrappedValue = monthEndDate(year: newYear,
+                                                              month: month)
+            }
+        )
+    }
+
+    private var bankExpiryRow: some View {
+        HStack(spacing: 8) {
+            if expiryDate != nil {
+                Picker("月", selection: bankExpiryMonthBinding) {
+                    ForEach(1...12, id: \.self) { month in
+                        Text("\(month)月").tag(month)
+                    }
+                }
+                .pickerStyle(.menu)
+                .labelsHidden()
+                Text("/")
+                    .foregroundStyle(.secondary)
+                Picker("年", selection: bankExpiryYearBinding) {
+                    ForEach(bankExpiryYearRange, id: \.self) { year in
+                        Text("\(String(year))年").tag(year)
+                    }
+                }
+                .pickerStyle(.menu)
+                .labelsHidden()
+                if let expiryDate {
+                    Text(monthYearString(expiryDate))
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+                Button {
+                    expiryDateBinding.wrappedValue = nil
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            } else {
+                Button("未选择") {
+                    let now = Date()
+                    let cal = Calendar.current
+                    expiryDateBinding.wrappedValue = monthEndDate(
+                        year: cal.component(.year, from: now),
+                        month: cal.component(.month, from: now))
+                }
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(Color.secondary.opacity(0.08),
+                    in: RoundedRectangle(cornerRadius: 8))
     }
 
     private func expiryDays(_ date: Date) -> Int {
@@ -679,17 +966,61 @@ struct DocumentEditView: View {
         photos[idx].label = name
     }
 
-    private func applyCrop(photoId: String, image: UIImage) {
+    private func applyCrop(photoId: String, image: UIImage,
+                           recognizeAfter: Bool = true) {
         guard let idx = photos.firstIndex(where: { $0.id == photoId }) else { return }
         photos[idx].image = normalizedImage(image)
         if photos[idx].existingId != nil {
             photos[idx].imageDirty = true
         }
+        guard recognizeAfter else { return }
         let cropped = photos[idx].image
         Task {
             if let cropped {
                 await recognize(image: cropped, photoId: photoId)
             }
+        }
+    }
+
+    // MARK: 上传逐张裁剪（拍照/选图；PDF 不逐页裁）
+
+    private var isCropQueueActive: Bool {
+        uploadCropCurrentId != nil || !uploadCropQueue.isEmpty
+    }
+
+    /// 新照片先暂存，再逐张进裁剪：确认用裁后图、取消跳过用原图，
+    /// 全部裁完后逐张识别按置信度合并。
+    private func startUploadCropQueue(_ images: [UIImage]) {
+        let added = appendPhotos(images, pdfPageLabels: false)
+        uploadCropQueue = added.map { $0.id }
+        uploadCropDoneIds = []
+        advanceUploadCropQueue()
+    }
+
+    private func advanceUploadCropQueue() {
+        guard !uploadCropQueue.isEmpty else {
+            let doneIds = uploadCropDoneIds
+            uploadCropDoneIds = []
+            uploadCropCurrentId = nil
+            Task { await recognizePhotos(ids: doneIds) }
+            return
+        }
+        let nextId = uploadCropQueue.removeFirst()
+        uploadCropCurrentId = nextId
+        cropResultReceived = false
+        cropTargetId = nextId
+    }
+
+    /// 裁剪弹层关闭（确认或取消）后推进队列；取消即跳过裁剪、原图继续。
+    /// 延时再呈现下一张，避免 sheet 关闭动画期间呈现失败。
+    private func handleCropSheetDismissed() {
+        guard let currentId = uploadCropCurrentId else { return }
+        // 确认时已在 onCrop 换图（cropResultReceived），取消保留原图继续
+        uploadCropDoneIds.append(currentId)
+        uploadCropCurrentId = nil
+        cropTargetId = nil
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            advanceUploadCropQueue()
         }
     }
 
@@ -706,11 +1037,12 @@ struct DocumentEditView: View {
                       message: "这张照片无法读取，请换一张照片试试。")
             return
         }
-        await addImages(images, pdfPageLabels: false, recognizeAll: true)
+        startUploadCropQueue(images)
     }
 
-    /// 新照片先暂存进表单，再逐张 OCR（PDF 只识别首页）。
-    private func addImages(_ images: [UIImage], pdfPageLabels: Bool, recognizeAll: Bool) async {
+    /// 新照片暂存进表单（保存时才入库），返回暂存 id 与图片。
+    private func appendPhotos(_ images: [UIImage],
+                              pdfPageLabels: Bool) -> [(id: String, image: UIImage)] {
         var added: [(id: String, image: UIImage)] = []
         for image in images {
             let normalized = normalizedImage(image)
@@ -726,10 +1058,26 @@ struct DocumentEditView: View {
             photos.append(pending)
             added.append((pending.id, normalized))
         }
-        let targets = recognizeAll ? added : Array(added.prefix(1))
-        for target in targets {
-            await recognize(image: target.image, photoId: target.id)
+        return added
+    }
+
+    /// 逐张识别暂存照片并合并（多图按置信度取优，见 recognize 合并层）。
+    private func recognizePhotos(ids: [String]) async {
+        isBusy = true
+        for id in ids {
+            if let image = photos.first(where: { $0.id == id })?.image {
+                await recognize(image: image, photoId: id, manageBusy: false)
+            }
         }
+        isBusy = false
+    }
+
+    /// 新照片先暂存进表单，再逐张 OCR（PDF 全页识别合并，不逐页裁剪）。
+    private func addImages(_ images: [UIImage], pdfPageLabels: Bool,
+                           recognizeAll: Bool) async {
+        let added = appendPhotos(images, pdfPageLabels: pdfPageLabels)
+        let targets = recognizeAll ? added : Array(added.prefix(1))
+        await recognizePhotos(ids: targets.map { $0.id })
     }
 
     // MARK: - PDF
@@ -783,15 +1131,167 @@ struct DocumentEditView: View {
             replacedSourcePdfPath = old
         }
         sourcePdfPath = fileName
-        await addImages(pages, pdfPageLabels: true, recognizeAll: false)
+        // PDF 不逐页裁剪，全页逐张识别按置信度合并
+        await addImages(pages, pdfPageLabels: true, recognizeAll: true)
     }
 
-    // MARK: - OCR 合并（只填空、不覆盖已填）
+    // MARK: - OCR 合并（多图/多路按置信度取优，手动改过 1.0 不覆盖）
 
-    private func recognize(image: UIImage, photoId: String) async {
-        isBusy = true
+    /// 是否用新识别值替换现有值：现有为空（且非手动清空）填入；手动改过
+    /// （置信度 1.0）永不覆盖；校验通过者优先于校验失败者（含出生/性别
+    /// 交叉校验）；同为通过/失败时置信度高者胜，平局保留现有。
+    private func shouldReplace(existing: String, existingConfidence: Double,
+                               incoming: String, incomingConfidence: Double,
+                               key: String) -> Bool {
+        let existingTrimmed = existing
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if existingTrimmed.isEmpty {
+            return existingConfidence < 1.0
+        }
+        if existingConfidence >= 1.0 { return false }
+        let existingValid = issue(forKey: key, value: existingTrimmed) == nil
+        let incomingValid = issue(forKey: key, value: incoming) == nil
+        if existingValid != incomingValid { return incomingValid }
+        return incomingConfidence > existingConfidence
+    }
+
+    /// 结构化字段按置信度合并；同值只抬升置信度记录。
+    private func mergeField(key: String, value: String, confidence: Double) {
+        let existing = fieldValues[key] ?? ""
+        let existingConfidence = fieldConfidence[key]
+            ?? (existing.trimmingCharacters(in: .whitespaces).isEmpty ? 0 : 1.0)
+        if existing.trimmingCharacters(in: .whitespacesAndNewlines) == value {
+            fieldConfidence[key] = max(existingConfidence, confidence)
+            return
+        }
+        guard shouldReplace(existing: existing,
+                            existingConfidence: existingConfidence,
+                            incoming: value,
+                            incomingConfidence: confidence,
+                            key: key) else { return }
+        fieldValues[key] = value
+        fieldConfidence[key] = confidence
+    }
+
+    /// 核心号码按置信度合并，并同步回结构化号码键（保存去重以核心为准）。
+    private func mergeNumber(value: String, confidence: Double, key: String) {
+        if normalizedNumberValue(number) == normalizedNumberValue(value),
+           !number.isEmpty {
+            numberConfidence = max(numberConfidence, confidence)
+        } else if shouldReplace(existing: number,
+                                existingConfidence: numberConfidence,
+                                incoming: value,
+                                incomingConfidence: confidence,
+                                key: key) {
+            number = value
+            numberConfidence = confidence
+        }
+        let syncKey = Schemas.numberKey(for: typeKey) ?? "number"
+        if number.trimmingCharacters(in: .whitespaces).isEmpty {
+            fieldValues.removeValue(forKey: syncKey)
+            fieldConfidence.removeValue(forKey: syncKey)
+        } else {
+            fieldValues[syncKey] = number
+            fieldConfidence[syncKey] = numberConfidence
+        }
+    }
+
+    /// 起始日期按置信度合并（手动选/清为 1.0 保护）。
+    private func mergeIssueDate(_ date: Date?, confidence: Double) {
+        guard let date else { return }
+        if let existing = issueDate {
+            if Calendar.current.isDate(existing, inSameDayAs: date) {
+                issueDateConfidence = max(issueDateConfidence, confidence)
+            } else if issueDateConfidence < 1.0,
+                      confidence > issueDateConfidence {
+                issueDate = date
+                issueDateConfidence = confidence
+            }
+        } else if issueDateConfidence < 1.0 {
+            issueDate = date
+            issueDateConfidence = confidence
+        }
+    }
+
+    /// 结束日期按置信度合并；现有为「长期」时具体日期须置信度更高才替换。
+    private func mergeExpiryDate(_ date: Date?, confidence: Double) {
+        guard let date else { return }
+        if let existing = expiryDate {
+            if Calendar.current.isDate(existing, inSameDayAs: date) {
+                expiryDateConfidence = max(expiryDateConfidence, confidence)
+            } else if expiryDateConfidence < 1.0,
+                      confidence > expiryDateConfidence {
+                expiryDate = date
+                expiryDateConfidence = confidence
+                expiryIsLongTerm = false
+            }
+        } else if expiryDateConfidence < 1.0,
+                  !expiryIsLongTerm || confidence > expiryDateConfidence {
+            expiryDate = date
+            expiryDateConfidence = confidence
+            expiryIsLongTerm = false
+        }
+    }
+
+    /// 「长期」按置信度合并：覆盖已有具体到期日须置信度更高。
+    private func mergeLongTermExpiry(confidence: Double) {
+        guard expiryDateConfidence < 1.0 else { return }
+        if expiryDate != nil {
+            guard confidence > expiryDateConfidence else { return }
+            expiryDate = nil
+        }
+        expiryIsLongTerm = true
+        expiryDateConfidence = max(expiryDateConfidence, confidence)
+    }
+
+    /// 期限文本解析起止，逐边按置信度合并；「长期」不设到期日。
+    private func applyPeriodText(_ text: String, confidence: Double) {
+        let parsed = parseDateText(text)
+        mergeIssueDate(parsed.start, confidence: confidence)
+        if parsed.isLongTerm {
+            mergeLongTermExpiry(confidence: confidence)
+        } else {
+            mergeExpiryDate(parsed.end, confidence: confidence)
+        }
+    }
+
+    /// 银行卡持卡人为空时默认主成员真实姓名：成员名非「我」用成员名，
+    /// 否则取其身份证姓名；都没有留空，绝不填「我」。置信度 0.5，
+    /// 后续真识别（>0.5）可覆盖；手动清空（1.0）不回填。
+    private func applyBankHolderDefaultIfNeeded() {
+        guard typeKey == "bank_card" else { return }
+        let existing = (fieldValues["holder_name"] ?? "")
+            .trimmingCharacters(in: .whitespaces)
+        guard existing.isEmpty,
+              (fieldConfidence["holder_name"] ?? 0) < 1.0 else { return }
+        guard let primary = store.members.first(where: { $0.isPrimary })
+            ?? store.members.first else { return }
+        let memberName = primary.name
+            .trimmingCharacters(in: .whitespaces)
+        var candidate: String?
+        if !memberName.isEmpty && memberName != "我" {
+            candidate = memberName
+        } else {
+            let idCards = store.documents.filter {
+                $0.typeId == "id_card" && $0.deletedAt == nil
+            }
+            let own = idCards.first(where: { $0.memberId == primary.id })
+                ?? idCards.first(where: { $0.memberId == nil })
+            candidate = own?.fields["name"]?
+                .trimmingCharacters(in: .whitespaces)
+        }
+        guard let name = candidate, !name.isEmpty, name != "我",
+              Validators.issue(typeId: "bank_card", key: "holder_name",
+                               value: name) == nil else { return }
+        fieldValues["holder_name"] = name
+        fieldConfidence["holder_name"] = 0.5
+    }
+
+    private func recognize(image: UIImage, photoId: String,
+                           manageBusy: Bool = true) async {
+        if manageBusy { isBusy = true }
         let result = await OCRService.recognize(image: image, hintTypeId: typeId ?? "")
-        isBusy = false
+        if manageBusy { isBusy = false }
 
         // 转正后的图片替换暂存图，保存时存盘
         if let corrected = result.correctedImage,
@@ -806,50 +1306,65 @@ struct DocumentEditView: View {
             typeId = recognized
             if let name = store.types.first(where: { $0.id == recognized })?.name {
                 showToast("已识别为\(name)")
-                if label.isEmpty { label = name }
             }
         }
 
         let numberKey = Schemas.numberKey(for: typeKey)
         let periodKey = Schemas.periodKey(for: typeKey)
 
-        for (key, rawValue) in result.fields {
+        // 合并顺序：号码先行（出生/性别交叉校验要用最新号码），其余按
+        // schema 序，未知键最后按 key 排序，保证多图合并结果确定。
+        let schemaOrder = Schemas.fields(for: typeKey).map { $0.key }
+        let orderedKeys = result.fields.keys.sorted { lhs, rhs in
+            func rank(_ key: String) -> Int {
+                if key == numberKey || key == "number" { return -1 }
+                return schemaOrder.firstIndex(of: key) ?? Int.max
+            }
+            let lhsRank = rank(lhs)
+            let rhsRank = rank(rhs)
+            return lhsRank != rhsRank ? lhsRank < rhsRank : lhs < rhs
+        }
+
+        for key in orderedKeys {
+            guard let rawValue = result.fields[key] else { continue }
             let value = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !value.isEmpty else { continue }
+            let confidence = result.confidence[key] ?? 0.55
 
             if key == numberKey || key == "number" {
-                if number.trimmingCharacters(in: .whitespaces).isEmpty {
-                    number = value
-                }
+                mergeNumber(value: value, confidence: confidence, key: key)
+                continue
             }
-            if (fieldValues[key] ?? "").trimmingCharacters(in: .whitespaces).isEmpty {
-                fieldValues[key] = value
-                if let confidence = result.confidence[key] {
-                    fieldConfidence[key] = confidence
-                }
+            mergeField(key: key, value: value, confidence: confidence)
+            if key == periodKey || key == "valid_period"
+                || key == "insurance_period" {
+                applyPeriodText(value, confidence: confidence)
             }
-
-            if key == periodKey || key == "valid_period" || key == "insurance_period" {
-                applyPeriodText(value)
+            if key == "expiry_date" {
+                mergeExpiryDate(parseMonthYear(value), confidence: confidence)
             }
-            if key == "expiry_date" || key == periodKey {
-                if expiryDate == nil, let monthEnd = parseMonthYear(value) {
-                    expiryDate = monthEnd
-                }
-            }
-            if key == "issue_date", issueDate == nil {
+            if key == "issue_date" {
                 let parsed = parseDateText(value)
-                issueDate = parsed.end ?? parsed.start
+                mergeIssueDate(parsed.end ?? parsed.start,
+                               confidence: confidence)
             }
         }
 
-        // 银行卡：卡组织为空时按卡号 BIN 推断
-        if typeKey == "bank_card",
-           (fieldValues["card_scheme"] ?? "").isEmpty,
-           !number.isEmpty,
+        // 银行卡：卡组织按卡号 BIN 推断（空缺补填；BIN 推导值随卡号更新，
+        // 卡面文字识别 0.9 与手动选择 1.0 不动）
+        if typeKey == "bank_card", !number.isEmpty,
            let scheme = cardSchemeFromBin(number) {
-            fieldValues["card_scheme"] = scheme
+            let existingScheme = (fieldValues["card_scheme"] ?? "")
+                .trimmingCharacters(in: .whitespaces)
+            if (existingScheme.isEmpty
+                    && (fieldConfidence["card_scheme"] ?? 0) < 1.0)
+                || ((fieldConfidence["card_scheme"] ?? 0) <= 0.85
+                    && existingScheme != scheme) {
+                fieldValues["card_scheme"] = scheme
+                fieldConfidence["card_scheme"] = 0.85
+            }
         }
+        applyBankHolderDefaultIfNeeded()
 
         let raw = result.rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         if !raw.isEmpty {
@@ -861,17 +1376,6 @@ struct DocumentEditView: View {
             let block = "【\(photoLabel)】\n\(debug)"
             debugText = debugText.isEmpty ? block : debugText + "\n\n" + block
         }
-    }
-
-    /// 期限文本解析起止，只填空；「长期」不设到期日。
-    private func applyPeriodText(_ text: String) {
-        let parsed = parseDateText(text)
-        if parsed.isLongTerm {
-            if issueDate == nil { issueDate = parsed.start }
-            return
-        }
-        if issueDate == nil { issueDate = parsed.start }
-        if expiryDate == nil { expiryDate = parsed.end }
     }
 
     // MARK: - 保存 / 取消
@@ -925,11 +1429,14 @@ struct DocumentEditView: View {
             } else {
                 fieldsOut[numberKey] = trimmedNumber
             }
-        } else if !trimmedNumber.isEmpty {
+        } else if trimmedNumber.isEmpty {
+            fieldsOut.removeValue(forKey: "number")
+        } else {
             fieldsOut["number"] = trimmedNumber
         }
         if let periodKey = Schemas.periodKey(for: typeKey) {
-            let periodText = formatPeriodText(issueDate, expiryDate)
+            let periodText = formatPeriodText(issueDate, expiryDate,
+                                              longTerm: expiryIsLongTerm)
             if periodText.isEmpty {
                 fieldsOut.removeValue(forKey: periodKey)
             } else {
@@ -950,14 +1457,80 @@ struct DocumentEditView: View {
                 fieldsOut.removeValue(forKey: "issue_date")
             }
         }
-        let confidenceOut = fieldConfidence.filter { fieldsOut[$0.key] != nil }
+        // 号码类字段按值去重（忽略空格/大小写）：同值只留一个，优先当前
+        // 类型号码键，其余按标签长度（更具体者）保留，防类型切换后旧号码键
+        // 与新号码键同值重复保存。
+        let numberLabelLengths: [String: Int] = [
+            "social_number": 6, "id_number": 4, "passport_number": 4,
+            "policy_number": 4, "license_number": 2, "card_number": 2,
+            "household_number": 2, "number": 2,
+        ]
+        let dedupeOrder = ([Schemas.numberKey(for: typeKey)].compactMap { $0 }
+            + numberClassKeys
+                .filter { $0 != Schemas.numberKey(for: typeKey) }
+                .sorted {
+                    let lhsLength = numberLabelLengths[$0] ?? 0
+                    let rhsLength = numberLabelLengths[$1] ?? 0
+                    return lhsLength != rhsLength
+                        ? lhsLength > rhsLength : $0 < $1
+                })
+        var seenNumberValues: Set<String> = []
+        for key in dedupeOrder {
+            guard let value = fieldsOut[key] else { continue }
+            let normalized = normalizedNumberValue(value)
+            guard !normalized.isEmpty else { continue }
+            if seenNumberValues.contains(normalized) {
+                fieldsOut.removeValue(forKey: key)
+            } else {
+                seenNumberValues.insert(normalized)
+            }
+        }
 
-        let trimmedLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        var confidenceOut = fieldConfidence.filter { fieldsOut[$0.key] != nil }
+        // 核心字段置信度同步回结构化键，供下次编辑合并比较
+        if let numberKey = Schemas.numberKey(for: typeKey),
+           fieldsOut[numberKey] != nil, numberConfidence > 0 {
+            confidenceOut[numberKey] = numberConfidence
+        }
+        if fieldsOut["number"] != nil, numberConfidence > 0 {
+            confidenceOut["number"] = numberConfidence
+        }
+        if let periodKey = Schemas.periodKey(for: typeKey),
+           fieldsOut[periodKey] != nil {
+            var sideConfidences: [Double] = []
+            if issueDate != nil { sideConfidences.append(issueDateConfidence) }
+            if expiryDate != nil || expiryIsLongTerm {
+                sideConfidences.append(expiryDateConfidence)
+            }
+            if let periodConfidence = sideConfidences.min(),
+               periodConfidence > 0 {
+                confidenceOut[periodKey] = periodConfidence
+            }
+        }
+        if typeKey == "bank_card", fieldsOut["expiry_date"] != nil,
+           expiryDateConfidence > 0 {
+            confidenceOut["expiry_date"] = expiryDateConfidence
+        }
+        if typeKey == "household", fieldsOut["issue_date"] != nil,
+           issueDateConfidence > 0 {
+            confidenceOut["issue_date"] = issueDateConfidence
+        }
+
+        // 无名称输入框：新建 label 存类型名（未分类存「证件」），
+        // 编辑老证件 label 原样保留兼容旧数据。
+        let savedLabel: String = {
+            if let originalLabel = original?.label
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               !originalLabel.isEmpty {
+                return originalLabel
+            }
+            return typeId == nil ? "证件" : typeName
+        }()
         let now = Date()
         let record = DocumentRecord(
             id: documentId,
             typeId: typeKey,
-            label: trimmedLabel.isEmpty ? (typeId == nil ? "证件" : typeName) : trimmedLabel,
+            label: savedLabel,
             number: trimmedNumber,
             issueDate: issueDate,
             expiryDate: expiryDate,
@@ -1019,17 +1592,18 @@ struct DocumentEditView: View {
         return String(format: "%02d/%02d", c.month ?? 0, (c.year ?? 0) % 100)
     }
 
-    /// 期限字段存储序列化（照 Flutter formatPeriodText）
-    private func formatPeriodText(_ start: Date?, _ end: Date?) -> String {
+    /// 期限字段存储序列化（照 Flutter formatPeriodText）；长期无到期日。
+    private func formatPeriodText(_ start: Date?, _ end: Date?,
+                                  longTerm: Bool = false) -> String {
         func text(_ date: Date) -> String {
             let c = Calendar.current.dateComponents([.year, .month, .day], from: date)
             return String(format: "%04d年%02d月%02d日", c.year ?? 0, c.month ?? 0, c.day ?? 0)
         }
         switch (start, end) {
         case let (s?, e?): return "\(text(s)) — \(text(e))"
-        case let (s?, nil): return "\(text(s)) —"
+        case let (s?, nil): return longTerm ? "\(text(s)) — 长期" : "\(text(s)) —"
         case let (nil, e?): return text(e)
-        case (nil, nil): return ""
+        case (nil, nil): return longTerm ? "长期" : ""
         }
     }
 

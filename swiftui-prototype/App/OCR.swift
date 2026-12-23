@@ -1,8 +1,10 @@
 // OCR.swift — 证件夹夹 SwiftUI 完整版：Vision 识别 + 方向判定 + 类型判定 + 字段解析 + 校验
 // 规格来源：swiftui-full-spec/spec-ocr.md、spec-data-backup.md §2（字段 key 与 Schemas 一致）
 // 约定：认不到留空不编造；period 单字段存「yyyy-MM-dd 至 yyyy-MM-dd」或「长期」；
-//       置信度分档：标签/正则命中 0.9、推导 0.85、兜底 0.55（纠错卡号 0.8）。
+//       置信度分档：标签/正则命中 0.9、推导 0.85、兜底 0.55（纠错卡号 0.8，
+//       低置信度行纠 4 个的候选再 ×0.9）。识别原文逐行带 Vision 置信度。
 
+import CoreImage
 import Foundation
 import UIKit
 import Vision
@@ -92,6 +94,37 @@ enum Validators {
             return validatePeriod(trimmed)
         default:
             // policy_number、通用 number 及其余 text 字段：仅乱码检查（已在上方处理）
+            return nil
+        }
+    }
+
+    /// 交叉校验：出生/性别与身份证号（驾驶证证号）内嵌信息不一致时标橙。
+    /// 仅当号码本身校验通过才核对（号码错时先报号码本身的问题，不叠加误报）；
+    /// 不自动改值。birthDate 须为可解析日期文本（ISO / 中文年月日均可，
+    /// 调用方 EditView 先归一化为 ISO 再传入亦可）。一致或无法核对返回 nil。
+    static func crossIssue(typeId: String, key: String, value: String,
+                           idNumber: String) -> String? {
+        let numberName: String
+        switch typeId {
+        case "id_card": numberName = "身份证号"
+        case "driver_license": numberName = "证号"
+        default: return nil
+        }
+        let number = ocrCleanNumber(idNumber).uppercased()
+        guard !number.isEmpty, validateIdNumber(number) == nil else { return nil }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        switch key {
+        case "birth_date":
+            guard let embedded = ocrBirthDateFromId(number),
+                  let parsed = ocrParseDate(trimmed) else { return nil }
+            let iso = ocrIsoDate(parsed.0, parsed.1, parsed.2)
+            return iso == embedded ? nil : "与\(numberName)内嵌日期不一致"
+        case "gender":
+            guard trimmed == "男" || trimmed == "女",
+                  let embedded = ocrGenderFromId(number) else { return nil }
+            return trimmed == embedded ? nil : "与\(numberName)第 17 位奇偶不一致"
+        default:
             return nil
         }
     }
@@ -301,12 +334,36 @@ private func ocrNormalizeLine(_ raw: String) -> String {
         }
     }
     let halfWidth = String(String.UnicodeScalarView(scalars))
-    return halfWidth.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+    let collapsed = halfWidth.split(whereSeparator: { $0.isWhitespace })
+        .joined(separator: " ")
+    // 身份证正面标签字距大（姓 名/住 址），Vision 常输出带空格；删汉字与汉字/数字间空格，
+    // 否则按「住址/民族」找标签会落空。英文词间、数字分组间空格保留（持卡人拼音/卡号分组）。
+    func isCJK(_ char: Character) -> Bool {
+        guard let scalar = char.unicodeScalars.first else { return false }
+        return (0x4E00...0x9FFF).contains(scalar.value)
+    }
+    let chars = Array(collapsed)
+    var result = ""
+    for (index, char) in chars.enumerated() {
+        if char == " ", index > 0, index + 1 < chars.count {
+            let prev = chars[index - 1]
+            let next = chars[index + 1]
+            let prevCJK = isCJK(prev)
+            let nextCJK = isCJK(next)
+            if (prevCJK && (nextCJK || next.isNumber))
+                || (prev.isNumber && nextCJK) {
+                continue
+            }
+        }
+        result.append(char)
+    }
+    return result
 }
 
 private let ocrFieldLabels: [String] = [
     "公民身份号码", "社会保障号码", "初次领证日期", "与户主的关系", "与户主关系",
-    "出生日期", "签发机关", "发证机关", "签发地点", "出生地点", "有效期限", "有效期至",
+    "出生日期", "签发机关", "签发单位", "发证机关", "发证单位", "户籍地址",
+    "签发地点", "出生地点", "有效期限", "有效期至",
     "户主姓名", "准驾车型", "初次领证", "发卡日期", "发卡机构", "发卡单位", "证件号码",
     "身份证号", "护照号码", "签发日期", "现住址", "签发地", "出生地", "有效期", "持卡人",
     "姓名", "性别", "民族", "出生", "住址", "地址", "户号", "户别", "户主", "发卡", "证号",
@@ -354,6 +411,15 @@ private func ocrCutAtLabels(_ value: String, _ labels: [String]) -> String {
 
 // MARK: - 解析器核心
 
+/// 护照机读区（MRZ）兜底字段，标签路认不到时补号码/出生/性别/有效期至/拼音。
+private struct OCRPassportMRZ {
+    var number: String?
+    var birthDate: String?
+    var gender: String?
+    var expiryDate: String?
+    var namePinyin: String?
+}
+
 private struct OCRHit {
     var value: String
     var confidence: Double
@@ -372,15 +438,24 @@ private let ocrNameStopLabels = [
 
 private struct OCRParser {
     let lines: [String]          // 已 normalize 的行
+    let lineConfidences: [Double]  // 与 lines 平行的 Vision 行置信度（可为空）
     let compact: String          // 全文去空白拼接（跨行匹配）
     let upperCompact: String
     var fields: [String: String] = [:]
     var confidence: [String: Double] = [:]
 
-    init(lines: [String]) {
+    init(lines: [String], lineConfidences: [Double] = []) {
         self.lines = lines
+        self.lineConfidences = lineConfidences
         self.compact = lines.joined().filter { !$0.isWhitespace }
         self.upperCompact = compact.uppercased()
+    }
+
+    /// 某行 Vision 置信度；无记录（纯文本构造的解析器）按 1.0，
+    /// 不误触发低置信度纠错档。
+    func lineConfidence(at index: Int) -> Double {
+        guard lineConfidences.indices.contains(index) else { return 1.0 }
+        return lineConfidences[index]
     }
 
     mutating func set(_ key: String, _ hit: OCRHit?) {
@@ -417,6 +492,33 @@ private struct OCRParser {
         guard let hit = rawAfterLabel(labels) else { return nil }
         let value = ocrCleanFieldValue(hit.value)
         return value.isEmpty ? nil : OCRHit(value: value, confidence: conf)
+    }
+
+    /// 标签同行余文优先；标签独占一行时取下一非空行作值（Vision 常把标签与值拆成两行，
+    /// 如「住址」/地址、「签发机关」/公安局全称）。下一行若是别的字段标签则放弃，不误填。
+    /// 返回的 lineIndex 指向值所在行，供住址等字段继续向下续接。
+    func labelHitOrNextLine(_ labels: [String]) -> OCRLabelHit? {
+        if let hit = rawAfterLabel(labels) { return hit }
+        for (index, line) in lines.enumerated() {
+            let noSpace = line.filter { !$0.isWhitespace }
+            let isLabelOnly = labels.contains { label in
+                noSpace == label || noSpace == label + ":"
+                    || noSpace == label + "："
+            }
+            guard isLabelOnly else { continue }
+            for nextIndex in (index + 1)..<lines.count {
+                let next = lines[nextIndex]
+                    .trimmingCharacters(in: .whitespaces)
+                if next.isEmpty { continue }
+                let nextNoSpace = next.filter { !$0.isWhitespace }
+                if ocrFieldLabels.contains(where: { nextNoSpace.hasPrefix($0) }) {
+                    return nil
+                }
+                return OCRLabelHit(value: next, lineIndex: nextIndex)
+            }
+            return nil
+        }
+        return nil
     }
 
     func firstMatchInLines(_ pattern: String, conf: Double = 0.9,
@@ -608,7 +710,7 @@ private struct OCRParser {
     }
 
     func findEthnicity() -> OCRHit? {
-        guard let hit = rawAfterLabel(["民族"]),
+        guard let hit = labelHitOrNextLine(["民族"]),
               let groups = ocrRegexGroups("^[\\u4e00-\\u9fa5]{1,4}",
                                           in: hit.value.filter { !$0.isWhitespace }).first
         else { return nil }
@@ -618,15 +720,28 @@ private struct OCRParser {
     }
 
     func findAuthority(labels: [String]) -> OCRHit? {
-        guard let hit = rawAfterLabel(labels) else { return nil }
+        guard let hit = labelHitOrNextLine(labels) else { return nil }
         var value = ocrCutAtLabels(hit.value,
                                    ["有效期限", "有效期", "签发日期", "发卡日期", "出生"])
         value = ocrCleanFieldValue(value)
-        return value.isEmpty ? nil : OCRHit(value: value, confidence: 0.9)
+        guard !value.isEmpty else { return nil }
+        // 机关名被拆两行且首行未以局/所/厅等结尾时续接一行（如「嘉兴市公安局」下行「南湖分局」已完整则不续）
+        let completeSuffixes = ["局", "所", "厅", "部", "中心", "支队", "大队", "委员会"]
+        if !completeSuffixes.contains(where: { value.hasSuffix($0) }),
+           hit.lineIndex + 1 < lines.count {
+            let next = lines[hit.lineIndex + 1].filter { !$0.isWhitespace }
+            if next.count <= 12, !next.contains(where: { $0.isNumber }),
+               ocrMatchesEntirely("^[\\u4e00-\\u9fa5]+$", next),
+               !ocrFieldLabels.contains(where: { next.hasPrefix($0) }),
+               !next.contains("居民身份证"), !next.contains("中华人民共和国") {
+                value += next
+            }
+        }
+        return OCRHit(value: value, confidence: 0.9)
     }
 
     func findPlace(labels: [String]) -> OCRHit? {
-        guard let hit = rawAfterLabel(labels) else { return nil }
+        guard let hit = labelHitOrNextLine(labels) else { return nil }
         var value = ocrCutAtLabels(hit.value,
                                    ["签发地点", "签发地", "出生地点", "出生地",
                                     "有效期", "签发日期", "出生日期"])
@@ -636,23 +751,33 @@ private struct OCRParser {
 
     // 住址：标签行余文 + 向后续行（最多 3 行、总长 80、遇下一字段标签/号码行停），删全部空白
     func findAddress() -> OCRHit? {
-        for label in ["现住址", "住址", "地址"] {
-            guard let hit = rawAfterLabel([label]) else { continue }
+        // 标签变体长词优先；标签独占行时值在下行（labelHitOrNextLine），续接从值行之后开始
+        for label in ["户籍地址", "现住址", "住址", "地址"] {
+            guard let hit = labelHitOrNextLine([label]) else { continue }
             var value = ocrCutAtLabels(hit.value,
-                                       ["签发机关", "发证机关", "有效期限", "公民身份号码"])
+                                       ["签发机关", "签发单位", "发证机关", "有效期限",
+                                        "公民身份号码", "身份证号"])
                 .filter { !$0.isWhitespace }
+            guard !value.isEmpty else { continue }
             var continued = 0
             var index = hit.lineIndex + 1
-            while continued < 3, index < lines.count, value.count < 80 {
-                let next = lines[index]
-                let noSpace = next.filter { !$0.isWhitespace }
+            while continued < 4, index < lines.count, value.count < 80 {
+                let noSpace = lines[index].filter { !$0.isWhitespace }
                 if noSpace.isEmpty { break }
+                // 下一字段/号码行/日期行出现即停，避免把身份证号、有效期限拼进地址
                 if ocrFieldLabels.contains(where: { noSpace.hasPrefix($0) }) { break }
-                if ocrMatchesEntirely("^\\d{15,}$", noSpace) { break }
-                guard let first = noSpace.first,
-                      first.isNumber || ocrMatchesEntirely("^[\\u4e00-\\u9fa5]$", String(first))
-                else { break }
-                value += noSpace
+                if noSpace.contains("公民身份号码") || noSpace.contains("签发机关")
+                    || noSpace.contains("有效期限") { break }
+                if ocrMatchesEntirely("^\\d{15,}[\\dXx]?$", noSpace) { break }
+                if !extractDates(noSpace).isEmpty,
+                   noSpace.count <= 16 { break }
+                // 续行须含汉字或数字（容忍「A座」「3幢」等字母/数字开头），纯符号/英文行停
+                guard noSpace.contains(where: {
+                    $0.isNumber
+                        || ocrMatchesEntirely("^[\\u4e00-\\u9fa5]$", String($0))
+                }) else { break }
+                value += ocrCutAtLabels(noSpace,
+                                        ["公民身份号码", "签发机关", "有效期限"])
                 continued += 1
                 index += 1
             }
@@ -671,6 +796,36 @@ private struct OCRParser {
                 return OCRHit(value: value.uppercased(), confidence: 0.9)
             }
         }
+        // 易混字母纠错兜底（O→0、l→1 等）：纠正后必须通过 GB11643 校验码+出生日期才产出，不猜号
+        let stripped = lines.map { $0.filter { !$0.isWhitespace } } + [compact]
+        let confusionPattern = "(?<![0-9A-Za-z])([0-9lLIOoSsBbGgZzTtAaEeQq]{17}[0-9lLIOoSsBbGgZzTtAaEeQqXx])(?![0-9A-Za-z])"
+        for text in stripped {
+            for groups in ocrRegexGroups(confusionPattern, in: text) {
+                let raw = groups[1]
+                guard raw.contains(where: { !$0.isNumber }),
+                      raw.filter({ $0.isNumber }).count >= 14 else { continue }
+                var corrected = ""
+                var corrections = 0
+                var valid = true
+                for (index, char) in raw.enumerated() {
+                    if char.isNumber {
+                        corrected.append(char)
+                    } else if index == 17, char == "X" || char == "x" {
+                        corrected.append("X")
+                    } else if let digit = ocrDigitConfusions[char] {
+                        corrected.append(digit)
+                        corrections += 1
+                    } else {
+                        valid = false
+                        break
+                    }
+                }
+                guard valid, corrections <= 3,
+                      Validators.issue(typeId: "id_card", key: "id_number",
+                                       value: corrected) == nil else { continue }
+                return OCRHit(value: corrected, confidence: 0.8)
+            }
+        }
         return nil
     }
 
@@ -682,6 +837,52 @@ private struct OCRParser {
             }
         }
         return nil
+    }
+
+    /// MRZ 第二行：护照号(9位补<)+校验位+CHN+出生YYMMDD+校验位+性别+有效期YYMMDD；
+    /// 第一行 P<CHN姓<<名。只作兜底，调用处仅填空。
+    func passportMRZ() -> OCRPassportMRZ? {
+        let stripped = lines.map {
+            $0.uppercased().filter { !$0.isWhitespace }
+        }
+        var result = OCRPassportMRZ()
+        let line2Pattern = "([A-Z0-9<]{9})[0-9<]CHN(\\d{2})(\\d{2})(\\d{2})[0-9<]([MF<])(\\d{2})(\\d{2})(\\d{2})"
+        for text in stripped + [upperCompact] {
+            guard let groups = ocrRegexGroups(line2Pattern, in: text).first,
+                  let birthYY = Int(groups[2]), let birthMonth = Int(groups[3]),
+                  let birthDay = Int(groups[4]),
+                  let expiryYY = Int(groups[6]), let expiryMonth = Int(groups[7]),
+                  let expiryDay = Int(groups[8]) else { continue }
+            let currentYY = Calendar.current.component(.year, from: Date()) % 100
+            let birthYear = birthYY > currentYY ? 1900 + birthYY : 2000 + birthYY
+            guard ocrIsValidDate(birthYear, birthMonth, birthDay),
+                  ocrIsValidDate(2000 + expiryYY, expiryMonth, expiryDay)
+            else { continue }
+            let number = groups[1].replacingOccurrences(of: "<", with: "")
+            if (8...9).contains(number.count) { result.number = number }
+            result.birthDate = ocrIsoDate(birthYear, birthMonth, birthDay)
+            result.expiryDate = ocrIsoDate(2000 + expiryYY, expiryMonth, expiryDay)
+            if groups[5] == "M" { result.gender = "男" }
+            if groups[5] == "F" { result.gender = "女" }
+            break
+        }
+        for text in stripped + [upperCompact] {
+            guard let groups = ocrRegexGroups("P<CHN([A-Z<]{2,})", in: text).first
+            else { continue }
+            let parts = groups[1].components(separatedBy: "<<")
+                .map {
+                    $0.replacingOccurrences(of: "<", with: " ")
+                        .trimmingCharacters(in: .whitespaces)
+                }
+                .filter { !$0.isEmpty }
+            if !parts.isEmpty {
+                result.namePinyin = parts.joined(separator: " ")
+            }
+            break
+        }
+        let hasAny = result.number != nil || result.birthDate != nil
+            || result.namePinyin != nil
+        return hasAny ? result : nil
     }
 }
 
@@ -700,7 +901,12 @@ private struct OCRCardCandidate {
     var tier: Int   // 0=已知BIN+Luhn 1=Luhn 2=已知BIN 3=其余
 }
 
-private func ocrCardCandidate(_ raw: String, baseConfidence: Double) -> OCRCardCandidate? {
+/// 纠错预算分层（浮雕银字易混字母）：无上下文 ≤2、强银行卡上下文 ≤3、
+/// 来源行 Vision 置信度 <0.6 时 ≤4，但纠 4 个的候选须同时过 Luhn 与已知
+/// BIN 且置信度 ×0.9。纠错串一律须过 Luhn；数字读成另一数字不纠（猜号）。
+private func ocrCardCandidate(_ raw: String, baseConfidence: Double,
+                              strongContext: Bool,
+                              lineConfidence: Double) -> OCRCardCandidate? {
     guard [16, 18, 19].contains(raw.count) else { return nil }
     var corrected = ""
     var corrections = 0
@@ -714,32 +920,44 @@ private func ocrCardCandidate(_ raw: String, baseConfidence: Double) -> OCRCardC
             return nil
         }
     }
-    guard corrections <= 3 else { return nil }
+    let budget = lineConfidence < 0.6 ? 4 : (strongContext ? 3 : 2)
+    guard corrections <= budget else { return nil }
     let luhn = ocrLuhnValid(corrected)
     if corrections > 0 && !luhn { return nil }   // 纠错串必须过 Luhn 才产出
     let knownBin = cardSchemeFromBin(corrected) != nil
+    if corrections > 3 && !(luhn && knownBin) { return nil }  // 低置信度 4 档双门槛
     let tier = knownBin && luhn ? 0 : (luhn ? 1 : (knownBin ? 2 : 3))
-    let conf = corrections > 0 ? 0.8 : (tier <= 1 ? baseConfidence : 0.55)
+    var conf = corrections > 0 ? 0.8 : (tier <= 1 ? baseConfidence : 0.55)
+    if corrections > 3 { conf *= 0.9 }
     return OCRCardCandidate(value: corrected, confidence: conf, tier: tier)
 }
 
 extension OCRParser {
+    /// 强银行卡上下文（纠错预算放宽到 3 的依据，照 spec §4.6）：
+    /// 银行/卡组织/借贷记词，或卡面 MM/YY 有效期。
     var hasBankCardContext: Bool {
         let words = ["银行", "银联", "万事达", "美国运通", "大来", "借记卡", "贷记卡",
                      "信用卡", "储蓄卡"]
         if words.contains(where: { compact.contains($0) }) { return true }
         let english = ["VISA", "MASTERCARD", "UNIONPAY", "JCB", "AMEX", "DISCOVER",
                        "DINERS", "DEBIT", "CREDIT"]
-        return english.contains { upperCompact.contains($0) }
+        if english.contains(where: { upperCompact.contains($0) }) { return true }
+        return lines.contains {
+            !ocrRegexGroups("\\b(0[1-9]|1[0-2])[/\\-]\\d{2}\\b", in: $0).isEmpty
+        }
     }
 
     func bankCardCandidates() -> [OCRCardCandidate] {
         var candidates: [OCRCardCandidate] = []
+        let strongContext = hasBankCardContext
         let strippedLines = lines.map { $0.filter { !$0.isWhitespace && $0 != "-" } }
-        // 单行：纯数字串与易混字母串
-        for line in strippedLines {
+        // 单行：纯数字串与易混字母串（预算按该行 Vision 置信度分层）
+        for (index, line) in strippedLines.enumerated() {
+            let lineConf = lineConfidence(at: index)
             for groups in ocrRegexGroups("(?<!\\d)\\d{16,19}(?!\\d)", in: line) {
-                if let candidate = ocrCardCandidate(groups[0], baseConfidence: 0.9) {
+                if let candidate = ocrCardCandidate(
+                    groups[0], baseConfidence: 0.9,
+                    strongContext: strongContext, lineConfidence: lineConf) {
                     candidates.append(candidate)
                 }
             }
@@ -748,12 +966,14 @@ extension OCRParser {
             where groups[0].contains(where: { !$0.isNumber }) {
                 let digitCount = groups[0].filter { $0.isNumber }.count
                 guard digitCount >= 12,
-                      let candidate = ocrCardCandidate(groups[0], baseConfidence: 0.9)
+                      let candidate = ocrCardCandidate(
+                        groups[0], baseConfidence: 0.9,
+                        strongContext: strongContext, lineConfidence: lineConf)
                 else { continue }
                 candidates.append(candidate)
             }
         }
-        // 相邻多行分组拼接（2–5 行纯片段，非末段 4/8/12 位）
+        // 相邻多行分组拼接（2–5 行纯片段，非末段 4/8/12 位）；行置信度取窗口最低
         let fragmentPattern = "^[\(ocrConfusionCharset)]+$"
         for start in strippedLines.indices {
             var joined = ""
@@ -762,9 +982,14 @@ extension OCRParser {
                 guard ocrMatchesEntirely(fragmentPattern, fragment) else { break }
                 if end > start, ![4, 8, 12].contains(strippedLines[end - 1].count) { break }
                 joined += fragment
-                if end > start, [16, 18, 19].contains(joined.count),
-                   let candidate = ocrCardCandidate(joined, baseConfidence: 0.85) {
-                    candidates.append(candidate)
+                if end > start, [16, 18, 19].contains(joined.count) {
+                    let windowConf = (start...end)
+                        .map { lineConfidence(at: $0) }.min() ?? 1.0
+                    if let candidate = ocrCardCandidate(
+                        joined, baseConfidence: 0.85,
+                        strongContext: strongContext, lineConfidence: windowConf) {
+                        candidates.append(candidate)
+                    }
                 }
                 if joined.count >= 19 { break }
             }
@@ -844,8 +1069,9 @@ private let ocrBankBin6: [String: String] = [
 
 // MARK: - 类型自动判定（打分表照 spec §7 简化实现，最高分 <30 或并列 → nil）
 
-private func ocrDetectType(lines: [String]) -> String? {
-    let parser = OCRParser(lines: lines)
+private func ocrDetectType(lines: [OCRLine]) -> String? {
+    let parser = OCRParser(lines: lines.map { $0.text },
+                           lineConfidences: lines.map { $0.confidence })
     let compact = parser.compact
     let upper = parser.upperCompact
     func has(_ word: String) -> Bool { compact.contains(word) }
@@ -875,11 +1101,16 @@ private func ocrDetectType(lines: [String]) -> String? {
 
     var scores: [String: Int] = [:]
     var idScore = 0
-    if hasValidId { idScore += 50 }
+    if hasValidId { idScore += 50 } else if idHit != nil { idScore += 25 }
     if has("公民身份号码") { idScore += 20 }
     if has("民族") { idScore += 10 }
-    if has("住址") && has("签发机关") { idScore += 10 }
-    if has("有效期限") { idScore += 5 }
+    if has("住址") { idScore += 10 }
+    // 身份证背面单独识别：只有国徽面标题/签发机关/有效期限，没有姓名与号码，
+    // 旧打分最高 5 分判不出类型、走通用解析，authority/valid_period 全丢。背面词单独给分。
+    if has("居民身份证") { idScore += 35 }
+    if has("签发机关") || has("签发单位") { idScore += 15 }
+    if has("有效期限") { idScore += 10 }
+    if has("公安局") { idScore += 10 }
     scores["id_card"] = idScore
 
     var passportScore = 0
@@ -980,7 +1211,7 @@ extension OCRParser {
         set("birth_date", findDate(afterLabels: ["出生"]))
         deriveFromIdNumber(idHit)
         set("address", findAddress())
-        set("authority", findAuthority(labels: ["签发机关"]))
+        set("authority", findAuthority(labels: ["签发机关", "签发单位", "发证机关", "发证单位"]))
         set("valid_period", findPeriod())
     }
 
@@ -995,13 +1226,28 @@ extension OCRParser {
             setValue("name_pinyin", upperLine, 0.85)
             break
         }
+        let mrz = passportMRZ()
         set("passport_number", findPassportNumber())
+        if fields["passport_number"] == nil {
+            setValue("passport_number", mrz?.number, 0.85)
+        }
+        if fields["name_pinyin"] == nil {
+            setValue("name_pinyin", mrz?.namePinyin, 0.8)
+        }
         set("gender", findGender())
-        set("birth_date", findDate(afterLabels: ["出生日期", "出生"]) ?? findDate())
+        if fields["gender"] == nil { setValue("gender", mrz?.gender, 0.85) }
+        set("birth_date", findDate(afterLabels: ["出生日期", "出生"]))
+        if fields["birth_date"] == nil {
+            setValue("birth_date", mrz?.birthDate, 0.85)
+        }
+        if fields["birth_date"] == nil { set("birth_date", findDate()) }
         set("birth_place", findPlace(labels: ["出生地点", "出生地", "Place of birth"]))
         set("issue_place", findPlace(labels: ["签发地点", "签发地", "Place of issue"]))
         let start = findDate(afterLabels: ["签发日期"])
-        let end = findDate(afterLabels: ["有效期至", "有效期"])
+        var end = findDate(afterLabels: ["有效期至", "有效期"])
+        if end == nil, let expiry = mrz?.expiryDate {
+            end = OCRHit(value: expiry, confidence: 0.85)
+        }
         set("valid_period", buildPeriod(start: start, end: end) ?? findPeriod())
     }
 
@@ -1020,8 +1266,12 @@ extension OCRParser {
             setValue("vehicle_class", groups[1], 0.85)
         }
         set("first_issue_date", findDate(afterLabels: ["初次领证日期", "初次领证"]))
-        set("valid_period", findPeriod())
-        set("authority", findAuthority(labels: ["签发机关", "发证机关"]))
+        // 新版驾驶证为「有效起始日期/有效期限至」分开两栏，旧版「有效期限 起-止」
+        let periodStart = findDate(afterLabels: ["有效起始日期", "有效期起"])
+        let periodEnd = findDate(afterLabels: ["有效期限至", "有效期至"])
+        set("valid_period",
+            buildPeriod(start: periodStart, end: periodEnd) ?? findPeriod())
+        set("authority", findAuthority(labels: ["签发机关", "签发单位", "发证机关", "发证单位"]))
     }
 
     mutating func parseBankCard() {
@@ -1173,7 +1423,7 @@ extension OCRParser {
     mutating func parseSocialSecurity() {
         set("name", findName())
         set("social_number", findIdNumber())
-        set("authority", findAuthority(labels: ["发卡机构", "发卡单位", "签发机关"]))
+        set("authority", findAuthority(labels: ["发卡机构", "发卡单位", "制卡机构", "签发机关", "签发单位"]))
 
         var start: OCRHit?
         var end: OCRHit?
@@ -1218,7 +1468,7 @@ extension OCRParser {
         }
         set("holder_name", holder)
         set("address", findAddress())
-        set("authority", findAuthority(labels: ["签发机关", "发证机关"]))
+        set("authority", findAuthority(labels: ["签发机关", "签发单位", "发证机关", "发证单位"]))
         set("issue_date", findDate(afterLabels: ["签发日期"]))
         if let hit = rawAfterLabel(["户别"]),
            let groups = ocrRegexGroups("^[\\u4e00-\\u9fa5]{2,10}户?",
@@ -1262,7 +1512,7 @@ extension OCRParser {
         }
 
         // 保单号：标签后纯数字长串优先，字母数字串兜底
-        if let hit = rawAfterLabel(["保险单号", "保单号"]) {
+        if let hit = rawAfterLabel(["保险单号码", "保险单号", "保单号码", "保单号"]) {
             let noSpace = hit.value.filter { !$0.isWhitespace }
             if let groups = ocrRegexGroups("(?<!\\d)(\\d{10,})(?!\\d)",
                                            in: noSpace).first {
@@ -1460,9 +1710,14 @@ extension OCRParser {
     }
 }
 
-// MARK: - Vision 识别 + 四方向打分选正
+// MARK: - Vision 识别 + 四方向选正 + 双路精认合并
+//
+// 性能取舍：四方向试认用长边 1600 的缩小图并行跑（中文 accurate 不能用 .fast，
+// fast 不支持 zh-Hans，缩小图是等效的快速路）；选向后只对正向图跑精认：
+// 原图（长边≤2800）+ 增强图 两路带语言纠正并行，再加一路增强图关语言纠正补号码。
+// 合计 4 小 + 3 大，避免 4 方向 × 双路共 8 次全尺寸 accurate。
 
-private struct OCRLine {
+private struct OCRLine: Sendable, Equatable {
     var text: String
     var confidence: Double
     var minX: Double
@@ -1471,97 +1726,389 @@ private struct OCRLine {
     var height: Double
 }
 
+private struct OCROrientationTrial: Sendable {
+    var angle: Int
+    var lines: [OCRLine]
+    var score: Double
+    var charCount: Int
+    var avgConfidence: Double
+    var keywordHits: Int
+    var horizontalRatio: Double
+}
+
+private struct OCRPassResult: Sendable {
+    var index: Int
+    var lines: [OCRLine]
+}
+
 enum OCRService {
     static func recognize(image: UIImage, hintTypeId: String?) async -> OCRResult {
+        // EXIF 先烘焙进像素：此后 imageOrientation 恒为 .up，方向判定只看像素里的文字朝向。
+        // normalizedImage/ocrBakeOrientation 用 image.size（已含 orientation 的宽高交换）
+        // 作 renderer 尺寸、draw(in:) 按 orientation 绘制，本身不会把正图多转 90°；
+        // 竖拍横向证件显示侧转的根因是旧选向阈值过高没把文字转正（见下方选向规则）。
         let base = ocrBakeOrientation(image)
-        let angles = [0, 90, 180, 270]
-        var trials: [(angle: Int, image: UIImage, lines: [OCRLine], score: Double)] = []
-        for angle in angles {
-            let rotated = angle == 0 ? base : ocrRotateClockwise(base, degrees: angle)
-            let lines = await ocrRecognizeLines(rotated)
-            trials.append((angle, rotated, lines, ocrOrientationScore(lines)))
-        }
-        // 选最佳方向；0° 已有足够文字时要求试认明显胜出才旋转，防误转正图
-        var best = trials[0]
-        for trial in trials.dropFirst() where trial.score > best.score {
-            best = trial
-        }
-        let zeroScore = trials[0].score
-        let zeroChars = trials[0].lines.reduce(0) {
-            $0 + $1.text.filter { !$0.isWhitespace }.count
-        }
-        if best.angle != 0, zeroChars >= 8, best.score < zeroScore * 1.15 + 2 {
-            best = trials[0]
+        let trialBase = ocrDownscaled(base, maxLongEdge: 1600)
+
+        let trials = await withTaskGroup(of: OCROrientationTrial.self) { group in
+            for angle in [0, 90, 180, 270] {
+                group.addTask {
+                    let rotated = angle == 0
+                        ? trialBase : ocrRotateClockwise(trialBase, degrees: angle)
+                    let lines = await ocrRecognizeLines(
+                        rotated, usesLanguageCorrection: true,
+                        minimumTextHeight: 0.02)
+                    return ocrOrientationTrial(angle: angle, lines: lines)
+                }
+            }
+            var collected: [OCROrientationTrial] = []
+            for await trial in group { collected.append(trial) }
+            return collected.sorted { $0.angle < $1.angle }
         }
 
-        let normalizedLines = best.lines
-            .map { ocrNormalizeLine($0.text) }
-            .filter { !$0.isEmpty }
+        // 选向：最佳方向只需以小边距胜过 0° 即旋转。旧规则要求 0° 有字时最佳分
+        // ≥ 0°分×1.15+2，横拍证件在 0° 也能认出不少字（字符分不低），导致不转正。
+        // 新打分含行宽高比几何项：正向文字行宽≫高、侧转行高≫宽，几何分差足够大，
+        // 正图的其他方向分远低于 0°，小边距不会误转；边距只防稀疏文本的噪声翻转。
+        let zero = trials.first { $0.angle == 0 } ?? trials[0]
+        var best = zero
+        let margin = max(4.0, abs(zero.score) * 0.02)
+        for trial in trials where trial.angle != 0 {
+            if trial.score > best.score, trial.score > zero.score + margin {
+                best = trial
+            }
+        }
+
+        // 保存图始终为转正后的全尺寸图（0° 时即 EXIF 烘焙图），不存缩小/增强图。
+        let corrected = best.angle == 0
+            ? base : ocrRotateClockwise(base, degrees: best.angle)
+
+        // 双路精认：原图 + 增强图（放大/灰度/对比度/锐化）；第三路关语言纠正补号码类字段，
+        // 语言纠正会把号码串「纠」成词，关掉后数字更原样。
+        let ocrInput = ocrDownscaled(corrected, maxLongEdge: 2800)
+        let enhanced = ocrEnhancedImage(ocrInput)
+        var passImages: [UIImage] = [ocrInput]
+        var passNames: [String] = ["原图"]
+        var passCorrection: [Bool] = [true]
+        if let enhanced = enhanced {
+            passImages.append(enhanced)
+            passNames.append("增强")
+            passCorrection.append(true)
+        }
+        passImages.append(enhanced ?? ocrInput)
+        passNames.append("无纠正")
+        passCorrection.append(false)
+
+        let passResults = await withTaskGroup(of: OCRPassResult.self) { group in
+            for (index, passImage) in passImages.enumerated() {
+                let correction = passCorrection[index]
+                group.addTask {
+                    let lines = await ocrRecognizeLines(
+                        passImage, usesLanguageCorrection: correction,
+                        minimumTextHeight: 0.012)
+                    return OCRPassResult(index: index, lines: lines)
+                }
+            }
+            var collected: [OCRPassResult] = []
+            for await result in group { collected.append(result) }
+            return collected.sorted { $0.index < $1.index }
+        }
+        // 各路行保留 Vision 置信度：卡号纠错预算分层与识别原文逐行标注都要用
+        let passLines: [[OCRLine]] = passResults.map { result in
+            result.lines.compactMap { line in
+                let text = ocrNormalizeLine(line.text)
+                guard !text.isEmpty else { return nil }
+                var normalized = line
+                normalized.text = text
+                return normalized
+            }
+        }
+        let originalLines = passLines.first ?? []
+        let enhancedLines = enhanced != nil && passLines.count > 1
+            ? passLines[1] : []
+        let noCorrectionLines = passLines.last ?? []
+        let mergedLines = ocrMergedLines(originalLines, enhancedLines)
+
         let hint = hintTypeId?.trimmingCharacters(in: .whitespaces)
         let typeId = (hint != nil && !hint!.isEmpty)
-            ? hint : ocrDetectType(lines: normalizedLines)
+            ? hint : ocrDetectType(lines: mergedLines)
 
-        var parser = OCRParser(lines: normalizedLines)
-        parser.parse(typeId: typeId)
+        // 字段合并：各路分别解析后按 key 选最佳候选（校验通过 > 置信度 > 路序）；
+        // EditView 侧多图再按置信度取优合并（手动改过 1.0 不覆盖）。
+        // 合并文本再解析一路，补「标签在一路、值在另一路」的跨路缺口，优先级低于单路。
+        let numberKeys: Set<String> = [
+            "id_number", "license_number", "social_number", "passport_number",
+            "card_number", "household_number", "policy_number", "plate_number",
+            "security_code", "expiry_date", "valid_period", "insurance_period",
+            "birth_date", "first_issue_date", "issue_date", "date", "number",
+            "vehicle_class",
+        ]
+        var fieldPasses: [(lines: [OCRLine], allowedKeys: Set<String>?)] = [
+            (originalLines, nil),
+        ]
+        if enhanced != nil { fieldPasses.append((enhancedLines, nil)) }
+        fieldPasses.append((mergedLines, nil))
+        fieldPasses.append((noCorrectionLines, numberKeys))
+        let merged = ocrMergedFields(passes: fieldPasses, typeId: typeId)
 
-        let scoreText = trials.map {
-            "\($0.angle)°=\(String(format: "%.1f", $0.score))"
+        let scoreText = trials.map { trial in
+            "\(trial.angle)°=\(String(format: "%.0f", trial.score))"
+                + "(字\(trial.charCount)/词\(trial.keywordHits)"
+                + "/横\(String(format: "%.2f", trial.horizontalRatio)))"
         }.joined(separator: "，")
         var debugLines = ["方向：旋转 \(best.angle)° 后识别（各方向得分 \(scoreText)）"]
-        if normalizedLines.isEmpty {
-            debugLines.append("[识别] （无识别行）")
-        } else {
-            debugLines += normalizedLines.map { "[识别] \($0)" }
+        for (index, lines) in passLines.enumerated() {
+            let name = index < passNames.count ? passNames[index] : "路\(index)"
+            if lines.isEmpty {
+                debugLines.append("[\(name)] （无识别行）")
+            } else {
+                debugLines += lines.map {
+                    "[\(name) \(String(format: "%.2f", $0.confidence))] \($0.text)"
+                }
+            }
         }
 
         return OCRResult(
             typeId: typeId,
-            fields: parser.fields,
-            confidence: parser.confidence,
-            rawText: normalizedLines.joined(separator: "\n"),
+            fields: merged.fields,
+            confidence: merged.confidence,
+            rawText: mergedLines.map { $0.text }.joined(separator: "\n"),
             debugText: debugLines.joined(separator: "\n"),
-            correctedImage: best.image)
+            correctedImage: corrected)
     }
 }
 
-/// 方向打分：字符数×平均置信度 + 关键词命中×6 + 号码校验加分（身份证/银行卡 40、护照 25）。
-private func ocrOrientationScore(_ lines: [OCRLine]) -> Double {
-    guard !lines.isEmpty else { return 0 }
-    let charCount = lines.reduce(0) { $0 + $1.text.filter { !$0.isWhitespace }.count }
-    let avgConfidence = lines.reduce(0.0) { $0 + $1.confidence } / Double(lines.count)
+/// 方向打分：字符×置信度 + 关键词命中 + 号码校验通过 + 行几何（宽高比）。
+/// 几何项是横拍转正的关键：正向行 width≫height，log2(宽高比) 为正；
+/// 侧转行 height≫width，该项为负且按字符数累加，与正向拉开大分差。
+/// 180° 倒置几何与正向相同，靠关键词/校验/置信度区分（倒置认字少、词命中低）。
+private func ocrOrientationTrial(angle: Int, lines: [OCRLine]) -> OCROrientationTrial {
+    let charCounts = lines.map { $0.text.filter { !$0.isWhitespace }.count }
+    let charCount = charCounts.reduce(0, +)
+    let avgConfidence = lines.isEmpty ? 0
+        : lines.reduce(0.0) { $0 + $1.confidence } / Double(lines.count)
     let normalized = lines.map { ocrNormalizeLine($0.text) }
     let compact = normalized.joined().filter { !$0.isWhitespace }
     let upper = compact.uppercased()
+
     let keywords = [
-        "公民身份号码", "姓名", "性别", "民族", "住址", "签发机关", "有效期限", "护照",
-        "出生地点", "签发地点", "驾驶证", "准驾车型", "初次领证", "银行", "银联",
-        "信用卡", "储蓄卡", "社会保障", "发卡机构", "户口", "户号", "户主", "户别",
-        "保单", "保险", "被保险人",
+        "公民身份号码", "居民身份证", "姓名", "性别", "民族", "出生", "住址",
+        "签发机关", "签发单位", "有效期限", "护照", "出生地点", "签发地点",
+        "驾驶证", "准驾车型", "初次领证", "银行", "银联", "信用卡", "储蓄卡",
+        "借记卡", "贷记卡", "持卡人", "社会保障", "发卡机构", "户口", "户号",
+        "户主", "户别", "保单", "保险", "被保险人",
     ]
-    var score = Double(charCount) * avgConfidence
-    score += Double(keywords.filter { compact.contains($0) }.count) * 6
-    if ["PASSPORT", "VISA", "MASTERCARD", "UNIONPAY", "DEBIT", "CREDIT"]
-        .contains(where: { upper.contains($0) }) {
-        score += 6
+    let keywordHits = keywords.filter { compact.contains($0) }.count
+    let englishHits = ["PASSPORT", "VISA", "MASTERCARD", "UNIONPAY", "DEBIT",
+                       "CREDIT", "VALID", "CHINA"]
+        .filter { upper.contains($0) }.count
+
+    var geometryScore = 0.0
+    var horizontalChars = 0
+    var classifiedChars = 0
+    for (index, line) in lines.enumerated() {
+        let chars = charCounts[index]
+        guard chars > 0, line.height > 0.0001, line.width > 0.0001 else { continue }
+        let aspect = line.width / line.height
+        geometryScore += Double(chars) * min(3.0, max(-2.5, log2(aspect)))
+        if aspect > 1.3 {
+            horizontalChars += chars
+            classifiedChars += chars
+        } else if aspect < 0.77 {
+            classifiedChars += chars
+        }
     }
-    let parser = OCRParser(lines: normalized)
+    let horizontalRatio = classifiedChars == 0 ? 0
+        : Double(horizontalChars) / Double(classifiedChars)
+
+    var score = Double(charCount) * (0.35 + avgConfidence)
+    score += geometryScore
+    score += Double(keywordHits) * 12
+    score += Double(englishHits) * 8
+
+    let parser = OCRParser(lines: normalized,
+                           lineConfidences: lines.map { $0.confidence })
     if let idHit = parser.findIdNumber(),
        Validators.issue(typeId: "id_card", key: "id_number", value: idHit.value) == nil {
-        score += 40
+        score += 60
     }
     if let cardHit = parser.findBankCardNumber(), ocrLuhnValid(cardHit.value) {
-        score += 40
+        score += 60
     }
     if let passportHit = parser.findPassportNumber(),
        Validators.issue(typeId: "passport", key: "passport_number",
                         value: passportHit.value) == nil {
-        score += 25
+        score += 35
     }
-    return score
+    if parser.findPeriod() != nil { score += 15 }
+
+    return OCROrientationTrial(
+        angle: angle, lines: lines, score: score, charCount: charCount,
+        avgConfidence: avgConfidence, keywordHits: keywordHits,
+        horizontalRatio: horizontalRatio)
 }
 
-/// Vision 单图识别：accurate + zh-Hans/en-US + 语言纠正；行按 y 排序（上→下、同行左→右）。
-private func ocrRecognizeLines(_ image: UIImage) async -> [OCRLine] {
+/// 两路行合并去重：保留原图行序，增强路独有行追加；互为子串时保留更长的一行
+/// （地址更全）。行置信度随保留的那一行走，供纠错预算与识别原文标注。
+private func ocrMergedLines(_ primary: [OCRLine], _ secondary: [OCRLine]) -> [OCRLine] {
+    func key(_ line: OCRLine) -> String {
+        line.text.uppercased().filter { $0.isLetter || $0.isNumber }
+    }
+    var result = primary
+    var keys = primary.map(key)
+    for line in secondary {
+        let lineKey = key(line)
+        guard lineKey.count >= 2 else {
+            if !result.contains(line) {
+                result.append(line)
+                keys.append(lineKey)
+            }
+            continue
+        }
+        if keys.contains(lineKey) { continue }
+        if let index = keys.firstIndex(where: {
+            $0.count >= 4 && lineKey.contains($0)
+        }) {
+            result[index] = line
+            keys[index] = lineKey
+            continue
+        }
+        if keys.contains(where: { $0.count >= 4 && $0.contains(lineKey) }) {
+            continue
+        }
+        result.append(line)
+        keys.append(lineKey)
+    }
+    return result
+}
+
+private struct OCRFieldCandidate {
+    var value: String
+    var confidence: Double
+    var passIndex: Int
+}
+
+/// 多路字段合并：每 key 收集各路候选，校验通过优先、其次解析置信度、其次路序
+/// （原图 > 增强 > 合并文本 > 无纠正）；地址互为前缀时取更长者。合并后做
+/// 号码类字段按值去重与跨路推导补空。
+private func ocrMergedFields(
+    passes: [(lines: [OCRLine], allowedKeys: Set<String>?)],
+    typeId: String?
+) -> (fields: [String: String], confidence: [String: Double]) {
+    var candidates: [String: [OCRFieldCandidate]] = [:]
+    for (passIndex, pass) in passes.enumerated() {
+        var parser = OCRParser(lines: pass.lines.map { $0.text },
+                               lineConfidences: pass.lines.map { $0.confidence })
+        parser.parse(typeId: typeId)
+        for (key, value) in parser.fields {
+            if let allowed = pass.allowedKeys, !allowed.contains(key) { continue }
+            candidates[key, default: []].append(OCRFieldCandidate(
+                value: value,
+                confidence: parser.confidence[key] ?? 0.55,
+                passIndex: passIndex))
+        }
+    }
+
+    var fields: [String: String] = [:]
+    var confidence: [String: Double] = [:]
+    for (key, list) in candidates {
+        func rank(_ candidate: OCRFieldCandidate) -> (Int, Double, Int) {
+            let valid = Validators.issue(typeId: typeId ?? "", key: key,
+                                         value: candidate.value) == nil ? 1 : 0
+            let complete = (key == "valid_period" || key == "insurance_period")
+                && candidate.value.contains("至") ? 1 : 0
+            return (valid, candidate.confidence, complete)
+        }
+        let best = list.sorted { lhs, rhs in
+            let lhsRank = rank(lhs)
+            let rhsRank = rank(rhs)
+            if lhsRank != rhsRank { return lhsRank > rhsRank }
+            if key == "address", lhs.value != rhs.value,
+               lhs.value.hasPrefix(rhs.value) || rhs.value.hasPrefix(lhs.value) {
+                return lhs.value.count > rhs.value.count
+            }
+            return lhs.passIndex < rhs.passIndex
+        }.first
+        guard let best = best else { continue }
+        fields[key] = best.value
+        confidence[key] = best.confidence
+    }
+
+    // 号码类字段按值去重：同值（忽略空格/大小写）只留置信度高者，
+    // 平局优先留更具体的类型号码键（通用 number 最后）。
+    let numberFieldKeys = ["id_number", "passport_number", "license_number",
+                           "card_number", "social_number", "household_number",
+                           "policy_number", "number"]
+    var keptByValue: [String: String] = [:]
+    for key in numberFieldKeys {
+        guard let value = fields[key] else { continue }
+        let normalized = value.filter { !$0.isWhitespace }.uppercased()
+        guard !normalized.isEmpty else { continue }
+        if let kept = keptByValue[normalized] {
+            if (confidence[key] ?? 0) > (confidence[kept] ?? 0) {
+                fields.removeValue(forKey: kept)
+                confidence.removeValue(forKey: kept)
+                keptByValue[normalized] = key
+            } else {
+                fields.removeValue(forKey: key)
+                confidence.removeValue(forKey: key)
+            }
+        } else {
+            keptByValue[normalized] = key
+        }
+    }
+
+    // 跨路推导补空：号码只在无纠正路认出时，卡组织/发卡银行/出生/性别仍可推导
+    if typeId == "bank_card", let cardNumber = fields["card_number"] {
+        if fields["card_scheme"] == nil,
+           let scheme = cardSchemeFromBin(cardNumber) {
+            fields["card_scheme"] = scheme
+            confidence["card_scheme"] = 0.85
+        }
+        if fields["bank_name"] == nil,
+           let bank = ocrBankBin6[String(cardNumber.prefix(6))] {
+            fields["bank_name"] = bank
+            confidence["bank_name"] = 0.85
+        }
+    }
+    if typeId == "id_card" || typeId == "driver_license" {
+        let number = fields["id_number"] ?? fields["license_number"]
+        if let number = number {
+            if fields["birth_date"] == nil,
+               let birth = ocrBirthDateFromId(number) {
+                fields["birth_date"] = birth
+                confidence["birth_date"] = 0.85
+            }
+            if fields["gender"] == nil, let gender = ocrGenderFromId(number) {
+                fields["gender"] = gender
+                confidence["gender"] = 0.85
+            }
+        }
+    }
+    return (fields, confidence)
+}
+
+/// 证件标签词表，供 Vision customWords 提升标签命中（仅语言纠正开启时生效）。
+private let ocrCustomWords: [String] = {
+    var words = ocrFieldLabels
+    words += [
+        "居民身份证", "中华人民共和国", "公安局", "有效起始日期", "准驾车型",
+        "社会保障卡", "居民户口簿", "保险单", "被保险人", "投保人", "保险期间",
+        "保险费", "车牌号", "持卡人", "安全码", "借记卡", "贷记卡", "信用卡",
+        "储蓄卡", "银联", "万事达", "美国运通", "护照号码", "出生地点", "签发地点",
+        "机动车驾驶证", "户口本", "户主姓名", "与户主关系", "发卡机构", "开户行",
+        "有效期至", "初次领证日期", "姓名拼音", "中国工商银行", "中国农业银行",
+        "中国建设银行", "中国银行", "招商银行", "中国邮政储蓄银行", "交通银行",
+    ]
+    var seen = Set<String>()
+    return words.filter { seen.insert($0).inserted }
+}()
+
+/// Vision 单图识别：accurate + zh-Hans/en-US + customWords + 调小 minimumTextHeight
+/// （默认 1/32 会漏身份证小字，如签发机关/有效期限）；行按上→下、同行左→右排序。
+private func ocrRecognizeLines(_ image: UIImage,
+                               usesLanguageCorrection: Bool,
+                               minimumTextHeight: Float) async -> [OCRLine] {
     guard let cgImage = image.cgImage else { return [] }
     return await withCheckedContinuation { continuation in
         // perform 抛错时 completion 可能已回调，守卫防 continuation 重复 resume
@@ -1584,19 +2131,25 @@ private func ocrRecognizeLines(_ image: UIImage) async -> [OCRLine] {
                 let box = observation.boundingBox
                 lines.append(OCRLine(
                     text: candidate.string,
-                    confidence: Double(observation.confidence),
+                    confidence: Double(candidate.confidence),
                     minX: Double(box.minX), minY: Double(box.minY),
                     width: Double(box.width), height: Double(box.height)))
             }
             lines.sort {
-                if abs($0.minY - $1.minY) > 0.02 { return $0.minY > $1.minY }
+                let centerY0 = $0.minY + $0.height / 2
+                let centerY1 = $1.minY + $1.height / 2
+                if abs(centerY0 - centerY1) > 0.015 { return centerY0 > centerY1 }
                 return $0.minX < $1.minX
             }
             resumeOnce(lines)
         }
         request.recognitionLevel = .accurate
         request.recognitionLanguages = ["zh-Hans", "en-US"]
-        request.usesLanguageCorrection = true
+        request.usesLanguageCorrection = usesLanguageCorrection
+        request.minimumTextHeight = minimumTextHeight
+        if usesLanguageCorrection {
+            request.customWords = ocrCustomWords
+        }
         let handler = VNImageRequestHandler(cgImage: cgImage, orientation: .up, options: [:])
         DispatchQueue.global(qos: .userInitiated).async {
             do {
@@ -1608,7 +2161,64 @@ private func ocrRecognizeLines(_ image: UIImage) async -> [OCRLine] {
     }
 }
 
+/// 按像素长边缩小（OCR 输入用，不影响保存图）；已小于上限则原样返回。
+private func ocrDownscaled(_ image: UIImage, maxLongEdge: CGFloat) -> UIImage {
+    guard let cgImage = image.cgImage else { return image }
+    let pixelWidth = CGFloat(cgImage.width)
+    let pixelHeight = CGFloat(cgImage.height)
+    let longEdge = max(pixelWidth, pixelHeight)
+    guard longEdge > maxLongEdge, longEdge > 0 else { return image }
+    let ratio = maxLongEdge / longEdge
+    let newSize = CGSize(width: (pixelWidth * ratio).rounded(),
+                         height: (pixelHeight * ratio).rounded())
+    let format = UIGraphicsImageRendererFormat()
+    format.scale = 1
+    format.opaque = false
+    return UIGraphicsImageRenderer(size: newSize, format: format).image { _ in
+        image.draw(in: CGRect(origin: .zero, size: newSize))
+    }
+}
+
+private let ocrCIContext = CIContext(options: [.useSoftwareRenderer: false])
+
+/// 增强图：长边不足 2200 时 Lanczos 放大，再灰度+对比度+锐化。失败返回 nil（只跑原图路）。
+/// 增强可能伤彩色卡面/浅色字，所以只作第二路与原图合并，不替代原图。
+private func ocrEnhancedImage(_ image: UIImage) -> UIImage? {
+    guard let cgImage = image.cgImage else { return nil }
+    var ciImage = CIImage(cgImage: cgImage)
+    let longEdge = max(ciImage.extent.width, ciImage.extent.height)
+    if longEdge > 0, longEdge < 2200 {
+        let scale = min(2.0, 2200 / longEdge)
+        if scale > 1.05, let filter = CIFilter(name: "CILanczosScaleTransform") {
+            filter.setValue(ciImage, forKey: kCIInputImageKey)
+            filter.setValue(scale, forKey: "inputScale")
+            filter.setValue(1.0, forKey: "inputAspectRatio")
+            if let output = filter.outputImage { ciImage = output }
+        }
+    }
+    if let filter = CIFilter(name: "CIColorControls") {
+        filter.setValue(ciImage, forKey: kCIInputImageKey)
+        filter.setValue(0.0, forKey: "inputSaturation")
+        filter.setValue(0.0, forKey: "inputBrightness")
+        filter.setValue(1.18, forKey: "inputContrast")
+        if let output = filter.outputImage { ciImage = output }
+    }
+    if let filter = CIFilter(name: "CISharpenLuminance") {
+        filter.setValue(ciImage, forKey: kCIInputImageKey)
+        filter.setValue(1.6, forKey: "inputRadius")
+        filter.setValue(0.55, forKey: "inputSharpness")
+        if let output = filter.outputImage { ciImage = output }
+    }
+    let extent = ciImage.extent.integral
+    guard extent.width > 0, extent.height > 0,
+          let output = ocrCIContext.createCGImage(ciImage, from: extent)
+    else { return nil }
+    return UIImage(cgImage: output, scale: 1, orientation: .up)
+}
+
 /// 把 EXIF 方向烘焙进像素（得到 .up 图片），后续四方向试认只看像素。
+/// image.size 已按 orientation 交换宽高，draw(in:) 按 orientation 绘制，
+/// 故 renderer 尺寸用 image.size 正确，不会二次旋转。
 private func ocrBakeOrientation(_ image: UIImage) -> UIImage {
     guard image.imageOrientation != .up else { return image }
     let format = UIGraphicsImageRendererFormat()
@@ -1620,6 +2230,7 @@ private func ocrBakeOrientation(_ image: UIImage) -> UIImage {
 }
 
 /// UIGraphics 顺时针旋转 90/180/270（不用 CIImage.oriented）。
+/// 四方向都试认且保存的正是试认胜出的那张图，旋转方向命名不影响转正正确性。
 private func ocrRotateClockwise(_ image: UIImage, degrees: Int) -> UIImage {
     let swap = degrees == 90 || degrees == 270
     let newSize = swap

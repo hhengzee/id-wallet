@@ -128,6 +128,8 @@ struct PhotoViewer: View {
     @State private var renameText = ""
     @State private var showDeleteConfirm = false
     @State private var message: String?
+    @State private var isZoomed = false
+    @State private var dismissOffset: CGSize = .zero
 
     init(photos: [DocPhoto], index: Int, store: Store, onChanged: @escaping () -> Void) {
         self.photos = photos
@@ -147,19 +149,52 @@ struct PhotoViewer: View {
         return UIImage(contentsOfFile: store.photoURL(photo.path).path)
     }
 
+    /// 关闭手势（与分页/缩放并行识别，尽量不冲突）：
+    /// - 下滑（放大或未放大均可）：以竖直位移为主，松手超过屏高 1/3 关闭；
+    ///   放大时图片同时平移，阈值足够大，普通查看平移不会误关。
+    /// - 未放大时从左边缘右滑返回：只认起始点在左边缘 24pt 内的横滑，
+    ///   普通横滑仍是分页切换；放大时横滑只平移图片、不关闭。
+    private func dismissDragGesture(screenHeight: CGFloat) -> some Gesture {
+        DragGesture(minimumDistance: 24)
+            .onChanged { value in
+                let t = value.translation
+                if t.height > 0 && t.height > abs(t.width) {
+                    dismissOffset = CGSize(width: 0, height: t.height)
+                } else if !isZoomed && value.startLocation.x < 24
+                            && t.width > 0 && t.width > abs(t.height) * 1.5 {
+                    dismissOffset = CGSize(width: t.width, height: 0)
+                } else if dismissOffset != .zero {
+                    dismissOffset = .zero
+                }
+            }
+            .onEnded { _ in
+                if dismissOffset.height > screenHeight / 3
+                    || dismissOffset.width > 90 {
+                    dismiss()
+                } else {
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+                        dismissOffset = .zero
+                    }
+                }
+            }
+    }
+
     var body: some View {
+        GeometryReader { geo in
         ZStack {
             Color.black.ignoresSafeArea()
+                .opacity(1 - min(abs(dismissOffset.height) / max(geo.size.height, 1), 0.6))
             if localPhotos.isEmpty {
                 Text("没有照片").foregroundStyle(.white)
             } else {
                 TabView(selection: $index) {
                     ForEach(Array(localPhotos.enumerated()), id: \.element.id) { offset, photo in
-                        PhotoZoomableImage(image: image(for: photo))
+                        PhotoZoomableImage(image: image(for: photo), isZoomed: $isZoomed)
                             .tag(offset)
                     }
                 }
                 .tabViewStyle(.page(indexDisplayMode: .never))
+                .offset(dismissOffset)
             }
             VStack {
                 topBar
@@ -175,6 +210,11 @@ struct PhotoViewer: View {
                 }
                 bottomBar
             }
+        }
+        .simultaneousGesture(dismissDragGesture(screenHeight: geo.size.height))
+        .onChange(of: index) { _, _ in
+            dismissOffset = .zero
+        }
         }
         .sheet(isPresented: $showShare) {
             if let photo = current {
@@ -316,6 +356,7 @@ struct PhotoViewer: View {
 /// 可捏合缩放、拖动平移、双击复位的图片（文件内私有）。
 private struct PhotoZoomableImage: View {
     let image: UIImage?
+    @Binding var isZoomed: Bool
     @State private var scale: CGFloat = 1
     @State private var lastScale: CGFloat = 1
     @State private var offset: CGSize = .zero
@@ -333,9 +374,11 @@ private struct PhotoZoomableImage: View {
                         MagnificationGesture()
                             .onChanged { value in
                                 scale = min(max(lastScale * value, 1), 5)
+                                isZoomed = scale > 1.01
                             }
                             .onEnded { _ in
                                 lastScale = scale
+                                isZoomed = scale > 1.01
                                 if scale <= 1 { offset = .zero; lastOffset = .zero }
                             }
                     )
@@ -357,6 +400,7 @@ private struct PhotoZoomableImage: View {
                             offset = .zero
                             lastOffset = .zero
                         }
+                        isZoomed = false
                     }
             } else {
                 VStack(spacing: 8) {
@@ -367,6 +411,7 @@ private struct PhotoZoomableImage: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onAppear { isZoomed = scale > 1.01 }
     }
 }
 
@@ -379,32 +424,44 @@ private struct PhotoActivitySheet: UIViewControllerRepresentable {
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }
 
-// MARK: - 裁剪（基础版：固定裁剪框，图片拖动缩放）
+// MARK: - 裁剪（固定裁剪框，图片拖动缩放；可旋转 90°）
+//
+// 未做：四角拖拽调裁剪框大小/卡片比例固定框（工作量较大，本次保留固定框，
+// 报告已说明）。旋转会重置缩放与位移，确认时按旋转后的工作图裁剪。
 
 struct CropView: View {
     let image: UIImage
     var onCrop: (UIImage) -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @State private var workingImage: UIImage
     @State private var userScale: CGFloat = 1
     @State private var lastScale: CGFloat = 1
     @State private var offset: CGSize = .zero
     @State private var lastOffset: CGSize = .zero
+    @State private var isCropping = false
+
+    init(image: UIImage, onCrop: @escaping (UIImage) -> Void) {
+        self.image = image
+        self.onCrop = onCrop
+        self._workingImage = State(initialValue: image)
+    }
 
     var body: some View {
         NavigationStack {
             GeometryReader { geo in
                 let cropWidth = max(geo.size.width - 32, 100)
                 let cropHeight = cropWidth * 2 / 3
-                let baseScale = max(cropWidth / image.size.width, cropHeight / image.size.height)
+                let baseScale = max(cropWidth / workingImage.size.width,
+                                    cropHeight / workingImage.size.height)
                 let displayScale = baseScale * userScale
                 let displaySize = CGSize(
-                    width: image.size.width * displayScale,
-                    height: image.size.height * displayScale
+                    width: workingImage.size.width * displayScale,
+                    height: workingImage.size.height * displayScale
                 )
                 ZStack {
                     Color.black.ignoresSafeArea()
-                    Image(uiImage: image)
+                    Image(uiImage: workingImage)
                         .resizable()
                         .frame(width: displaySize.width, height: displaySize.height)
                         .offset(offset)
@@ -431,34 +488,97 @@ struct CropView: View {
                         .allowsHitTesting(false)
                     VStack {
                         Spacer()
-                        Text("拖动移动照片、双指捏合缩放，框内为保留区域")
+                        Text("点右上角旋转照片；拖动移动照片、双指捏合缩放，框内为保留区域")
                             .font(.footnote)
                             .foregroundStyle(.white.opacity(0.8))
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 24)
                             .padding(.bottom, 20)
+                    }
+                    if isCropping {
+                        VStack(spacing: 10) {
+                            ProgressView()
+                                .tint(.white)
+                            Text("正在裁剪照片…")
+                                .font(.subheadline)
+                                .foregroundStyle(.white)
+                        }
+                        .padding(20)
+                        .background(RoundedRectangle(cornerRadius: 14)
+                            .fill(Color.black.opacity(0.75)))
                     }
                 }
                 .frame(width: geo.size.width, height: geo.size.height)
                 .clipped()
+                .allowsHitTesting(!isCropping)
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
                         Button("取消") { dismiss() }
+                            .disabled(isCropping)
                     }
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button("确认裁剪") {
-                            if let cropped = crop(cropWidth: cropWidth, cropHeight: cropHeight, displayScale: displayScale) {
-                                onCrop(cropped)
-                            }
-                            dismiss()
+                    ToolbarItemGroup(placement: .confirmationAction) {
+                        Button {
+                            rotateClockwise()
+                        } label: {
+                            Image(systemName: "rotate.right")
                         }
+                        .disabled(isCropping)
+                        .accessibilityLabel("旋转 90°")
+                        Button {
+                            confirmCrop(cropWidth: cropWidth,
+                                        cropHeight: cropHeight,
+                                        displayScale: displayScale)
+                        } label: {
+                            if isCropping {
+                                ProgressView()
+                            } else {
+                                Text("确认裁剪")
+                            }
+                        }
+                        .disabled(isCropping)
                     }
                 }
             }
             .navigationTitle("裁剪照片")
             .navigationBarTitleDisplayMode(.inline)
+            .interactiveDismissDisabled(isCropping)
         }
     }
 
-    private func crop(cropWidth: CGFloat, cropHeight: CGFloat, displayScale: CGFloat) -> UIImage? {
+    /// 顺时针旋转 90°（可多次），重置缩放与位移。
+    private func rotateClockwise() {
+        workingImage = photoRotatedClockwise(workingImage)
+        userScale = 1
+        lastScale = 1
+        offset = .zero
+        lastOffset = .zero
+    }
+
+    /// 确认裁剪：后台执行，期间转圈并置灰全部操作，防重复点。
+    private func confirmCrop(cropWidth: CGFloat, cropHeight: CGFloat,
+                             displayScale: CGFloat) {
+        guard !isCropping else { return }
+        isCropping = true
+        let source = workingImage
+        let currentOffset = offset
+        DispatchQueue.global(qos: .userInitiated).async {
+            let cropped = CropView.cropImage(source, cropWidth: cropWidth,
+                                             cropHeight: cropHeight,
+                                             displayScale: displayScale,
+                                             offset: currentOffset)
+            DispatchQueue.main.async {
+                isCropping = false
+                if let cropped {
+                    onCrop(cropped)
+                }
+                dismiss()
+            }
+        }
+    }
+
+    private static func cropImage(_ image: UIImage, cropWidth: CGFloat,
+                                  cropHeight: CGFloat, displayScale: CGFloat,
+                                  offset: CGSize) -> UIImage? {
         let upright = normalizedImage(image)
         guard let cg = upright.cgImage else { return nil }
         // 显示坐标 -> 原图像素坐标（cgImage 像素 = 点 * scale）

@@ -1,14 +1,22 @@
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
+import SQLite3
 
 // MARK: - 设置页
 
 struct SettingsView: View {
     @ObservedObject var store: Store
     @ObservedObject var lock: LockManager
+    @ObservedObject private var themeStore = CardThemeStore.shared
 
     @State private var reminderEnabled = ReminderService.isEnabled
+    @State private var showCreateType = false
+    @State private var newTypeName = ""
+    @State private var renameTarget: DocType?
+    @State private var renameText = ""
+    @State private var deleteTypeTarget: DocType?
+    @State private var showDeleteAllConfirm = false
     @State private var exportURL: URL?
     @State private var showExporter = false
     @State private var showImporter = false
@@ -25,6 +33,28 @@ struct SettingsView: View {
         store.documents.filter { $0.deletedAt != nil }.count
     }
 
+    /// 自定义类型（内置不显示、不可改删），按排序号排列。
+    private var customTypes: [DocType] {
+        store.types.filter { !$0.isBuiltin }
+            .sorted { $0.sortOrder < $1.sortOrder }
+    }
+
+    /// 版本号+构建号读 Bundle，读不到不显示（不写死）。
+    private var versionFooterText: String? {
+        guard let version = Bundle.main.object(
+                forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+              !version.isEmpty,
+              let build = Bundle.main.object(
+                forInfoDictionaryKey: "CFBundleVersion") as? String,
+              !build.isEmpty else { return nil }
+        return "版本号 v\(version)（构建 \(build)）"
+    }
+
+    private var bundleVersion: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString")
+            as? String ?? ""
+    }
+
     var body: some View {
         NavigationStack {
             List {
@@ -37,14 +67,26 @@ struct SettingsView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
-                    Toggle(isOn: Binding(
-                        get: { lock.faceIDEnabled },
-                        set: { lock.faceIDEnabled = $0 }
-                    )) {
+                    if lock.biometryAvailable {
+                        Toggle(isOn: Binding(
+                            get: { lock.faceIDEnabled },
+                            set: { lock.faceIDEnabled = $0 }
+                        )) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(lock.biometryName)
+                                Text(lock.faceIDEnabled
+                                     ? "打开应用时优先验证；\(lock.biometryName)不可用时用密码解锁"
+                                     : "已关闭：打开应用不再验证\(lock.biometryName)，直接进入首页")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    } else {
+                        // 未录入生物识别：隐藏开关，只显示说明（Flutter 口径）。
                         VStack(alignment: .leading, spacing: 2) {
                             Text(lock.biometryName)
                             Text(lock.faceIDEnabled
-                                 ? "打开应用时优先验证；\(lock.biometryName)不可用时用密码解锁"
+                                 ? "未录入\(lock.biometryName)，将使用密码解锁；在系统设置中录入后自动启用"
                                  : "已关闭：打开应用不再验证\(lock.biometryName)，直接进入首页")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
@@ -77,6 +119,45 @@ struct SettingsView: View {
                         UserDefaults.standard.set(enabled, forKey: ReminderService.enabledKey)
                         if enabled { ReminderService.requestAuthorization() }
                         ReminderService.rescheduleAll(store: store)
+                    }
+                }
+
+                Section("卡片颜色") {
+                    ForEach(CardColorTheme.allCases) { theme in
+                        Button {
+                            themeStore.setTheme(theme)
+                        } label: {
+                            HStack(spacing: 12) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(theme.displayName)
+                                        .foregroundStyle(.primary)
+                                    Text(theme.subtitle)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                HStack(spacing: 4) {
+                                    ForEach(Array(Palettes.themeSwatches(for: theme).enumerated()),
+                                            id: \.offset) { _, color in
+                                        RoundedRectangle(cornerRadius: 4)
+                                            .fill(color)
+                                            .frame(width: 18, height: 24)
+                                            .overlay {
+                                                RoundedRectangle(cornerRadius: 4)
+                                                    .strokeBorder(Color.primary.opacity(0.12),
+                                                                  lineWidth: 1)
+                                            }
+                                    }
+                                }
+                                if themeStore.theme == theme {
+                                    Image(systemName: "checkmark")
+                                        .font(.body.weight(.semibold))
+                                        .foregroundStyle(.tint)
+                                }
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
                     }
                 }
 
@@ -115,6 +196,58 @@ struct SettingsView: View {
                     }
                 }
 
+                Section {
+                    if customTypes.isEmpty {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("暂无自定义类型")
+                            Text("新建类型后可在添加证件时选择")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    } else {
+                        ForEach(customTypes) { type in
+                            HStack(spacing: 12) {
+                                RoundedRectangle(cornerRadius: 6)
+                                    .fill(Palettes.palette(for: type.id).accent)
+                                    .frame(width: 28, height: 20)
+                                Text(type.name)
+                                Spacer()
+                                Button {
+                                    renameTarget = type
+                                    renameText = type.name
+                                } label: {
+                                    Image(systemName: "pencil")
+                                }
+                                .buttonStyle(.borderless)
+                                .accessibilityLabel("重命名")
+                                Button(role: .destructive) {
+                                    // 类型下有证件（含已隐藏/最近删除）不可删。
+                                    if store.documents.contains(where: { $0.typeId == type.id }) {
+                                        showToast("该类型下还有证件，无法删除")
+                                    } else {
+                                        deleteTypeTarget = type
+                                    }
+                                } label: {
+                                    Image(systemName: "trash")
+                                }
+                                .buttonStyle(.borderless)
+                                .accessibilityLabel("删除")
+                            }
+                        }
+                    }
+                } header: {
+                    HStack {
+                        Text("自定义证件类型")
+                        Spacer()
+                        Button("新建类型") {
+                            newTypeName = ""
+                            showCreateType = true
+                        }
+                        .font(.subheadline)
+                        .textCase(nil)
+                    }
+                }
+
                 Section("关于") {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("证件夹夹")
@@ -122,10 +255,23 @@ struct SettingsView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
-                    HStack {
-                        Text("版本")
-                        Spacer()
-                        Text("1.0.0").foregroundStyle(.secondary)
+                }
+
+                Section("危险操作") {
+                    Button(role: .destructive) {
+                        showDeleteAllConfirm = true
+                    } label: {
+                        Text("删除全部数据")
+                    }
+                }
+
+                if let versionFooterText {
+                    Section {
+                        Text(versionFooterText)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .center)
+                            .listRowBackground(Color.clear)
                     }
                 }
             }
@@ -170,6 +316,73 @@ struct SettingsView: View {
             } message: {
                 Text(alertMessage)
             }
+            .alert("新建证件类型", isPresented: $showCreateType) {
+                TextField("如：结婚证、房产证", text: $newTypeName)
+                Button("取消", role: .cancel) {}
+                Button("创建") {
+                    let name = String(newTypeName
+                        .trimmingCharacters(in: .whitespacesAndNewlines).prefix(10))
+                    if !name.isEmpty {
+                        _ = store.addCustomType(name: name)
+                        showToast("已创建类型「\(name)」")
+                    }
+                }
+            } message: {
+                Text("类型名称")
+            }
+            .alert("重命名类型", isPresented: Binding(
+                get: { renameTarget != nil },
+                set: { if !$0 { renameTarget = nil } }
+            )) {
+                TextField("类型名称", text: $renameText)
+                Button("取消", role: .cancel) { renameTarget = nil }
+                Button("保存") {
+                    if let target = renameTarget {
+                        let name = String(renameText
+                            .trimmingCharacters(in: .whitespacesAndNewlines).prefix(10))
+                        if !name.isEmpty && name != target.name {
+                            if SettingsDatabase.renameType(store: store, id: target.id, name: name) {
+                                store.reload()
+                                showToast("已重命名为「\(name)」")
+                            } else {
+                                showToast("重命名失败，请重试")
+                            }
+                        }
+                    }
+                    renameTarget = nil
+                }
+            } message: {
+                Text("类型名称")
+            }
+            .alert("删除类型「\(deleteTypeTarget?.name ?? "")」？", isPresented: Binding(
+                get: { deleteTypeTarget != nil },
+                set: { if !$0 { deleteTypeTarget = nil } }
+            )) {
+                Button("取消", role: .cancel) { deleteTypeTarget = nil }
+                Button("删除", role: .destructive) {
+                    if let target = deleteTypeTarget {
+                        if store.documents.contains(where: { $0.typeId == target.id }) {
+                            showToast("该类型下还有证件，无法删除")
+                        } else if SettingsDatabase.deleteType(store: store, id: target.id) {
+                            store.reload()
+                            showToast("已删除类型「\(target.name)」")
+                        } else {
+                            showToast("删除失败，请重试")
+                        }
+                    }
+                    deleteTypeTarget = nil
+                }
+            } message: {
+                Text("该类型下不能有任何证件，否则无法删除。")
+            }
+            .alert("删除全部数据？", isPresented: $showDeleteAllConfirm) {
+                Button("取消", role: .cancel) {}
+                Button("全部删除", role: .destructive) {
+                    deleteAllData()
+                }
+            } message: {
+                Text("将删除所有证件、照片和自定义类型，此操作无法恢复。应用锁设置不受影响。")
+            }
         }
     }
 
@@ -185,9 +398,18 @@ struct SettingsView: View {
         }
     }
 
+    /// 删除全部数据：取消提醒 + 清证件/照片/自定义类型 + 删照片与原 PDF 文件。
+    /// 应用锁（PIN/面容 ID 开关）与成员不受影响。
+    private func deleteAllData() {
+        ReminderService.cancelAll()
+        let ok = SettingsDatabase.deleteAllData(store: store)
+        store.reload()
+        showToast(ok ? "已删除全部数据" : "删除失败，请重试")
+    }
+
     private func exportBackup() {
         do {
-            exportURL = try BackupService.exportBackup(store: store, appVersion: "1.0.0")
+            exportURL = try BackupService.exportBackup(store: store, appVersion: bundleVersion)
             showExporter = true
         } catch {
             showError(title: "导出备份失败", error: error)
@@ -530,5 +752,86 @@ struct TrashView: View {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
             if toast == text { toast = nil }
         }
+    }
+}
+
+// MARK: - 设置页直写数据库（Store 未提供改名/删类型/清空接口时的兜底）
+//
+// Database.swift 不在本路可改范围内，故这里用第二条 SQLite 连接写同一库文件，
+// 写完 store.reload() 刷新。后续若 Store 增加 renameCustomType /
+// deleteCustomType / deleteAll 接口，应改走 Store 并删除本段。
+
+private enum SettingsDatabase {
+    private static let sqliteTransient = unsafeBitCast(
+        -1, to: sqlite3_destructor_type.self)
+
+    static func renameType(store: Store, id: String, name: String) -> Bool {
+        execute(store: store,
+                sql: "UPDATE document_types SET name = ? WHERE id = ? AND is_builtin = 0",
+                binds: [name, id])
+    }
+
+    static func deleteType(store: Store, id: String) -> Bool {
+        execute(store: store,
+                sql: "DELETE FROM document_types WHERE id = ? AND is_builtin = 0",
+                binds: [id])
+    }
+
+    /// 清空证件/照片/自定义类型并删除全部照片与原 PDF 文件（成员保留）。
+    static func deleteAllData(store: Store) -> Bool {
+        let sql = """
+        BEGIN IMMEDIATE;
+        DELETE FROM photos;
+        DELETE FROM documents;
+        DELETE FROM document_types WHERE is_builtin = 0;
+        COMMIT;
+        """
+        guard execScript(store: store, sql: sql) else {
+            _ = execScript(store: store, sql: "ROLLBACK;")
+            return false
+        }
+        let fm = FileManager.default
+        for dir in [store.photosDir, store.pdfsDir] {
+            if let items = try? fm.contentsOfDirectory(
+                at: dir, includingPropertiesForKeys: nil) {
+                for item in items {
+                    try? fm.removeItem(at: item)
+                }
+            }
+        }
+        return true
+    }
+
+    private static func open(_ store: Store) -> OpaquePointer? {
+        var db: OpaquePointer? = nil
+        guard sqlite3_open(store.dbURL.path, &db) == SQLITE_OK else {
+            if let db { sqlite3_close(db) }
+            return nil
+        }
+        sqlite3_busy_timeout(db, 3000)
+        return db
+    }
+
+    private static func execute(store: Store, sql: String, binds: [String]) -> Bool {
+        guard let db = open(store) else { return false }
+        defer { sqlite3_close(db) }
+        var stmt: OpaquePointer? = nil
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK,
+              let stmt else { return false }
+        defer { sqlite3_finalize(stmt) }
+        for (offset, value) in binds.enumerated() {
+            sqlite3_bind_text(stmt, Int32(offset + 1), value, -1, sqliteTransient)
+        }
+        let result = sqlite3_step(stmt)
+        return result == SQLITE_DONE || result == SQLITE_ROW
+    }
+
+    private static func execScript(store: Store, sql: String) -> Bool {
+        guard let db = open(store) else { return false }
+        defer { sqlite3_close(db) }
+        var errorMessage: UnsafeMutablePointer<CChar>? = nil
+        let result = sqlite3_exec(db, sql, nil, nil, &errorMessage)
+        if let errorMessage { sqlite3_free(errorMessage) }
+        return result == SQLITE_OK
     }
 }

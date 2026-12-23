@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import Combine
 
 // MARK: - 基础模型（与 Flutter 版 document.dart 字段一一对应）
 
@@ -454,7 +455,20 @@ enum Schemas {
     }
 }
 
-// MARK: - 配色（实验室配色 colorlab，card_colors.dart 原值）
+// MARK: - 配色主题（8 套，Flutter card_colors.dart 口径）
+//
+// 实验室配色（colorlab，默认）色值为 Flutter 原值；其余 7 套的逐类型色值
+// 规格未转录（spec-data-backup §7.1），下表按各主题描述以高饱和色重配
+// （避开莫兰迪低饱和），拿到 card_colors.dart 原值后只需替换 hues 表。
+//
+// CardView 接入点（另一路在改 CardView，本次未动）：
+// - 现有调用 Palettes.palette(for:) 已自动按当前主题返回配色，无需改调用处；
+// - 要让已显示的卡片切换主题立即重绘，在卡片/首页加
+//   @ObservedObject var themeStore = CardThemeStore.shared，
+//   或监听 Notification.Name.cardColorThemeDidChange；
+// - 版式差异看 palette.layout：.colorlab = 浅灰上部+细色带+下部大色块（现版式）；
+//   .gradient = top→mid→bottom 整卡渐变（真实卡面/月光白/纯色/徽章亮色/深色/浅色）；
+//   .colorblock = 近白卡面+左侧大色块（色块色 = palette.accent/bottom，深字 foreground）。
 
 extension Color {
     init(hex: UInt) {
@@ -465,8 +479,93 @@ extension Color {
     }
 }
 
+extension Notification.Name {
+    /// 卡片颜色主题已切换（object 为 CardColorTheme rawValue 字符串）。
+    static let cardColorThemeDidChange = Notification.Name("IdWalletCardColorThemeDidChange")
+}
+
+/// 卡片颜色主题 8 套，顺序即设置页展示顺序；rawValue 与 Flutter
+/// storageValue 一致，存 UserDefaults 键 "card_color_theme"。
+enum CardColorTheme: String, CaseIterable, Identifiable {
+    case wallet     // 真实卡面
+    case moonwhite  // 月光白
+    case colorblock // 白底大色块
+    case vivid      // 深色
+    case light      // 浅色
+    case colorlab   // 实验室配色（默认）
+    case solid      // 纯色
+    case badge      // 徽章亮色
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .wallet: return "真实卡面"
+        case .moonwhite: return "月光白"
+        case .colorblock: return "白底大色块"
+        case .vivid: return "深色"
+        case .light: return "浅色"
+        case .colorlab: return "实验室配色"
+        case .solid: return "纯色"
+        case .badge: return "徽章亮色"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .wallet: return "像真实卡片的实色卡面，白字"
+        case .moonwhite: return "近白卡面，深字，点缀用饱和亮色"
+        case .colorblock: return "近白卡面，左侧一条醒目的饱和色块"
+        case .vivid: return "鲜明的深色卡面，白字"
+        case .light: return "明亮的浅色卡面，深字"
+        case .colorlab: return "浅灰上部＋细色带＋大色块，8 款参考图配色"
+        case .solid: return "实验室配色大色块色做整张纯色"
+        case .badge: return "彩色徽章照片里的扁平亮色"
+        }
+    }
+
+    /// 无值/非法/已删旧值（metal/candy/dark）回落实验室配色（Flutter 口径）。
+    static func fromStorage(_ value: String?) -> CardColorTheme {
+        guard let value, let theme = CardColorTheme(rawValue: value) else {
+            return .colorlab
+        }
+        return theme
+    }
+}
+
+/// 当前主题的持有者：UserDefaults 持久化 + @Published 立即通知观察者，
+/// 同时发 NotificationCenter 事件给不方便持有 ObservableObject 的页面。
+final class CardThemeStore: ObservableObject {
+    static let shared = CardThemeStore()
+    static let storageKey = "card_color_theme"
+
+    @Published private(set) var theme: CardColorTheme
+
+    private init() {
+        theme = CardColorTheme.fromStorage(
+            UserDefaults.standard.string(forKey: Self.storageKey))
+    }
+
+    func setTheme(_ newTheme: CardColorTheme) {
+        guard newTheme != theme else { return }
+        theme = newTheme
+        UserDefaults.standard.set(newTheme.rawValue, forKey: Self.storageKey)
+        NotificationCenter.default.post(
+            name: .cardColorThemeDidChange, object: newTheme.rawValue)
+    }
+}
+
+/// 卡面版式提示，CardView 按此决定画法；未接入时现有版式也能用各主题色值。
+enum CardPaletteLayout {
+    case colorlab   // 浅灰上部 + 细色带 + 下部大色块
+    case gradient   // top→mid→bottom 整卡渐变
+    case colorblock // 近白卡面 + 左侧大色块（accent）
+}
+
 struct CardPalette: Equatable {
     var top: Color
+    /// 渐变中间档（stops 0 / 0.55 / 1）；实验室版式下与 top 同色。
+    var mid: Color
     var stripe: Color
     var bottom: Color
     var foreground: Color
@@ -474,68 +573,190 @@ struct CardPalette: Equatable {
     /// 大色块色（右上角图标/设置色块用）；默认与 bottom 相同，
     /// 仅亮蓝/亮红两款 bottom 压深时与 bottom 不同。
     var accent: Color
+    var layout: CardPaletteLayout
 
     init(top: Color, stripe: Color, bottom: Color,
-         foreground: Color, bottomForeground: Color, accent: Color? = nil) {
+         foreground: Color, bottomForeground: Color, accent: Color? = nil,
+         mid: Color? = nil, layout: CardPaletteLayout = .colorlab) {
         self.top = top
+        self.mid = mid ?? top
         self.stripe = stripe
         self.bottom = bottom
         self.foreground = foreground
         self.bottomForeground = bottomForeground
         self.accent = accent ?? bottom
+        self.layout = layout
     }
 }
 
 enum Palettes {
-    private static let topColor = Color(hex: 0xF2F2F2)
-    private static let foregroundColor = Color(hex: 0x141419)
+    private static let labTop = Color(hex: 0xF2F2F2)
     private static let darkText = Color(hex: 0x141419)
 
-    private static func make(bottom: UInt, accent: UInt, stripe: UInt,
-                             bottomForeground: Color) -> CardPalette {
-        return CardPalette(top: topColor,
-                           stripe: Color(hex: stripe),
-                           bottom: Color(hex: bottom),
-                           foreground: foregroundColor,
-                           bottomForeground: bottomForeground,
-                           accent: Color(hex: accent))
+    /// 一款色相在各主题下的色值。accent/bottom/stripe/bottomForegroundWhite
+    /// 为实验室配色原值；其余主题按描述重配（高饱和，避开莫兰迪）。
+    private struct Hue {
+        var accent: UInt
+        var bottom: UInt
+        var stripe: UInt
+        var bottomForegroundWhite: Bool
+        var walletTop: UInt
+        var walletBottom: UInt
+        var vividTop: UInt
+        var vividBottom: UInt
+        var lightTop: UInt
+        var lightBottom: UInt
+        var badge: UInt
+        var badgeForegroundWhite: Bool
     }
 
-    /// 自定义类型池 8 款（§7.4 原值，顺序即哈希取模顺序）。
-    private static let customPool: [CardPalette] = [
-        make(bottom: 0xA785FE, accent: 0xA785FE, stripe: 0xFAD3EE, bottomForeground: darkText), // 01 紫
-        make(bottom: 0xFF7BB5, accent: 0xFF7BB5, stripe: 0x179350, bottomForeground: darkText), // 02 粉
-        make(bottom: 0xDDF977, accent: 0xDDF977, stripe: 0x02C062, bottomForeground: darkText), // 03 荧光黄绿
-        make(bottom: 0x405EB6, accent: 0x557EF2, stripe: 0xFE5417, bottomForeground: .white),   // 04 亮蓝
-        make(bottom: 0x45B4FC, accent: 0x45B4FC, stripe: 0xE0F978, bottomForeground: darkText), // 05 天蓝
-        make(bottom: 0xFEE717, accent: 0xFEE717, stripe: 0xFFBB01, bottomForeground: darkText), // 06 黄
-        make(bottom: 0xFF7131, accent: 0xFF7131, stripe: 0xFFE71E, bottomForeground: darkText), // 07 橙
-        make(bottom: 0xB92C21, accent: 0xF73A2C, stripe: 0xB5DDFF, bottomForeground: .white),   // 08 红
+    /// 8 款色相（顺序即实验室自定义池顺序，哈希取模顺序不变）。
+    private static let hues: [Hue] = [
+        // 01 紫
+        Hue(accent: 0xA785FE, bottom: 0xA785FE, stripe: 0xFAD3EE, bottomForegroundWhite: false,
+            walletTop: 0x7C3AED, walletBottom: 0x4C1D95,
+            vividTop: 0x5B21B6, vividBottom: 0x2E1065,
+            lightTop: 0xDDD6FE, lightBottom: 0xC4B5FD,
+            badge: 0x8B5CF6, badgeForegroundWhite: true),
+        // 02 粉
+        Hue(accent: 0xFF7BB5, bottom: 0xFF7BB5, stripe: 0x179350, bottomForegroundWhite: false,
+            walletTop: 0xDB2777, walletBottom: 0x9D174D,
+            vividTop: 0xBE185D, vividBottom: 0x831843,
+            lightTop: 0xFBCFE8, lightBottom: 0xF9A8D4,
+            badge: 0xEC4899, badgeForegroundWhite: true),
+        // 03 荧光黄绿
+        Hue(accent: 0xDDF977, bottom: 0xDDF977, stripe: 0x02C062, bottomForegroundWhite: false,
+            walletTop: 0x65A30D, walletBottom: 0x3F6212,
+            vividTop: 0x4D7C0F, vividBottom: 0x365314,
+            lightTop: 0xECFCCB, lightBottom: 0xBEF264,
+            badge: 0x84CC16, badgeForegroundWhite: false),
+        // 04 亮蓝（bottom 压深保白字）
+        Hue(accent: 0x557EF2, bottom: 0x405EB6, stripe: 0xFE5417, bottomForegroundWhite: true,
+            walletTop: 0x2563EB, walletBottom: 0x1E3A8A,
+            vividTop: 0x1E40AF, vividBottom: 0x172554,
+            lightTop: 0xBFDBFE, lightBottom: 0x93C5FD,
+            badge: 0x2563EB, badgeForegroundWhite: true),
+        // 05 天蓝
+        Hue(accent: 0x45B4FC, bottom: 0x45B4FC, stripe: 0xE0F978, bottomForegroundWhite: false,
+            walletTop: 0x0284C7, walletBottom: 0x0C4A6E,
+            vividTop: 0x0369A1, vividBottom: 0x082F49,
+            lightTop: 0xBAE6FD, lightBottom: 0x7DD3FC,
+            badge: 0x0EA5E9, badgeForegroundWhite: true),
+        // 06 黄
+        Hue(accent: 0xFEE717, bottom: 0xFEE717, stripe: 0xFFBB01, bottomForegroundWhite: false,
+            walletTop: 0xCA8A04, walletBottom: 0x713F12,
+            vividTop: 0xA16207, vividBottom: 0x422006,
+            lightTop: 0xFEF08A, lightBottom: 0xFDE047,
+            badge: 0xFACC15, badgeForegroundWhite: false),
+        // 07 橙
+        Hue(accent: 0xFF7131, bottom: 0xFF7131, stripe: 0xFFE71E, bottomForegroundWhite: false,
+            walletTop: 0xEA580C, walletBottom: 0x7C2D12,
+            vividTop: 0xC2410C, vividBottom: 0x431407,
+            lightTop: 0xFED7AA, lightBottom: 0xFDBA74,
+            badge: 0xF97316, badgeForegroundWhite: true),
+        // 08 红（bottom 压深保白字）
+        Hue(accent: 0xF73A2C, bottom: 0xB92C21, stripe: 0xB5DDFF, bottomForegroundWhite: true,
+            walletTop: 0xDC2626, walletBottom: 0x7F1D1D,
+            vividTop: 0x991B1B, vividBottom: 0x450A0A,
+            lightTop: 0xFECACA, lightBottom: 0xFCA5A5,
+            badge: 0xEF4444, badgeForegroundWhite: true),
     ]
 
+    /// 内置类型 → 色相下标（与实验室映射一致）。
+    private static let builtinHueIndex: [String: Int] = [
+        "bank_card": 0,        // 紫
+        "driver_license": 2,   // 荧光黄绿
+        "id_card": 3,          // 亮蓝
+        "social_security": 4,  // 天蓝
+        "household": 5,        // 黄
+        "insurance": 6,        // 橙
+        "passport": 7,         // 亮红
+    ]
+
+    private static func hue(for typeId: String) -> Hue {
+        if let index = builtinHueIndex[typeId] {
+            return hues[index]
+        }
+        // 自定义类型哈希取色：与 Dart codeUnits（UTF-16 码元）逐字一致。
+        var hash = 7
+        for unit in typeId.utf16 {
+            hash = (hash * 31 + Int(unit)) & 0x7fffffff
+        }
+        return hues[hash % hues.count]
+    }
+
+    /// 指定主题下某类型的配色。
+    static func palette(for typeId: String, theme: CardColorTheme) -> CardPalette {
+        let hue = hue(for: typeId)
+        let accent = Color(hex: hue.accent)
+        let stripe = Color(hex: hue.stripe)
+        let bottomForeground: Color = hue.bottomForegroundWhite ? .white : darkText
+
+        switch theme {
+        case .colorlab:
+            return CardPalette(top: labTop, stripe: stripe,
+                               bottom: Color(hex: hue.bottom),
+                               foreground: darkText,
+                               bottomForeground: bottomForeground,
+                               accent: accent, mid: labTop, layout: .colorlab)
+        case .solid:
+            // 实验室大色块色做整张纯色，字色沿用大色块字色。
+            let solid = Color(hex: hue.bottom)
+            return CardPalette(top: solid, stripe: stripe, bottom: solid,
+                               foreground: bottomForeground,
+                               bottomForeground: bottomForeground,
+                               accent: accent, mid: solid, layout: .gradient)
+        case .wallet:
+            return CardPalette(top: Color(hex: hue.walletTop), stripe: accent,
+                               bottom: Color(hex: hue.walletBottom),
+                               foreground: .white, bottomForeground: .white,
+                               accent: accent, mid: Color(hex: hue.walletBottom),
+                               layout: .gradient)
+        case .vivid:
+            return CardPalette(top: Color(hex: hue.vividTop), stripe: accent,
+                               bottom: Color(hex: hue.vividBottom),
+                               foreground: .white, bottomForeground: .white,
+                               accent: accent, mid: Color(hex: hue.vividBottom),
+                               layout: .gradient)
+        case .light:
+            return CardPalette(top: Color(hex: hue.lightTop), stripe: accent,
+                               bottom: Color(hex: hue.lightBottom),
+                               foreground: darkText, bottomForeground: darkText,
+                               accent: accent, mid: Color(hex: hue.lightBottom),
+                               layout: .gradient)
+        case .badge:
+            let flat = Color(hex: hue.badge)
+            let fg: Color = hue.badgeForegroundWhite ? .white : darkText
+            return CardPalette(top: flat, stripe: stripe, bottom: flat,
+                               foreground: fg, bottomForeground: fg,
+                               accent: accent, mid: flat, layout: .gradient)
+        case .moonwhite:
+            // 近白卡面深字，饱和亮色只作点缀（stripe/accent）。
+            return CardPalette(top: Color(hex: 0xFFFFFF), stripe: accent,
+                               bottom: Color(hex: 0xF1F5F9),
+                               foreground: darkText, bottomForeground: darkText,
+                               accent: accent, mid: Color(hex: 0xF8FAFC),
+                               layout: .gradient)
+        case .colorblock:
+            // 近白卡面 + 左侧大色块；未接版式时下部色块即 accent 色。
+            return CardPalette(top: Color(hex: 0xFFFFFF), stripe: accent,
+                               bottom: accent,
+                               foreground: darkText,
+                               bottomForeground: bottomForeground,
+                               accent: accent, mid: Color(hex: 0xFFFFFF),
+                               layout: .colorblock)
+        }
+    }
+
+    /// 当前主题下某类型的配色（CardView 现有调用处不变，自动跟随主题）。
     static func palette(for typeId: String) -> CardPalette {
-        switch typeId {
-        case "id_card": // 04 亮蓝
-            return make(bottom: 0x405EB6, accent: 0x557EF2, stripe: 0xFE5417, bottomForeground: .white)
-        case "passport": // 08 亮红
-            return make(bottom: 0xB92C21, accent: 0xF73A2C, stripe: 0xB5DDFF, bottomForeground: .white)
-        case "driver_license": // 03 荧光黄绿
-            return make(bottom: 0xDDF977, accent: 0xDDF977, stripe: 0x02C062, bottomForeground: darkText)
-        case "bank_card": // 01 紫
-            return make(bottom: 0xA785FE, accent: 0xA785FE, stripe: 0xFAD3EE, bottomForeground: darkText)
-        case "social_security": // 05 天蓝
-            return make(bottom: 0x45B4FC, accent: 0x45B4FC, stripe: 0xE0F978, bottomForeground: darkText)
-        case "household": // 06 黄
-            return make(bottom: 0xFEE717, accent: 0xFEE717, stripe: 0xFFBB01, bottomForeground: darkText)
-        case "insurance": // 07 橙
-            return make(bottom: 0xFF7131, accent: 0xFF7131, stripe: 0xFFE71E, bottomForeground: darkText)
-        default:
-            // 自定义类型哈希取色：与 Dart codeUnits（UTF-16 码元）逐字一致。
-            var hash = 7
-            for unit in typeId.utf16 {
-                hash = (hash * 31 + Int(unit)) & 0x7fffffff
-            }
-            return customPool[hash % customPool.count]
+        palette(for: typeId, theme: CardThemeStore.shared.theme)
+    }
+
+    /// 设置页主题预览色块：id_card/passport/driver_license/insurance 四型 accent。
+    static func themeSwatches(for theme: CardColorTheme) -> [Color] {
+        ["id_card", "passport", "driver_license", "insurance"].map {
+            palette(for: $0, theme: theme).accent
         }
     }
 }

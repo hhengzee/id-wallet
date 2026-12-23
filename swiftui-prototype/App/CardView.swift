@@ -12,14 +12,48 @@ enum CardMetrics {
 }
 
 /// 证件卡面：实验室配色（浅灰上部 + 细色带 + 下部大色块），无阴影。
+/// 与 Flutter 对齐的文案口径：
+/// - 标题恒为类型名，label 不作标题；
+/// - 副标题不带成员名前缀（银行卡=银行名+卡类、保险=保单名，其余沿用
+///   cardSubtitle 的有效期/尾号兜底，故传 memberName: nil）；
+/// - 右上只留类型图标，不重复类型名；到期徽标（已过期/即将到期）挨着图标；
+/// - 底部左号码（空为「未填写号码」），右「有效期至 yyyy年M月d日」。
 struct DocumentCardView: View {
     let document: DocumentRecord
     let typeName: String
-    var memberName: String? = nil
     var isDragging: Bool = false
 
     private var palette: CardPalette {
         Palettes.palette(for: document.typeId)
+    }
+
+    private var subtitle: String {
+        cardSubtitle(for: document, memberName: nil)
+    }
+
+    /// 已过期（<0 天）/ 即将到期（0...30 天，含今天）徽标；其余无徽标。
+    private var expiryBadge: (text: String, color: Color)? {
+        guard let days = document.daysUntilExpiry else { return nil }
+        if days < 0 { return ("已过期", Color(hex: 0xDC2626)) }
+        if days <= 30 { return ("即将到期", Color(hex: 0xD97706)) }
+        return nil
+    }
+
+    private var numberText: String {
+        document.number.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "未填写号码"
+            : maskNumber(document.number)
+    }
+
+    private var bottomExpiryText: String {
+        if let expiry = document.expiryDate {
+            return "有效期至 \(formatDateCN(expiry))"
+        }
+        if let periodKey = Schemas.periodKey(for: document.typeId),
+           let period = document.fields[periodKey], period.contains("长期") {
+            return "长期有效"
+        }
+        return "无有效期"
     }
 
     var body: some View {
@@ -58,36 +92,47 @@ struct DocumentCardView: View {
                 .offset(x: 118, y: 62)
 
             VStack(alignment: .leading, spacing: 0) {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text(document.label.isEmpty ? typeName : document.label)
+                HStack(alignment: .center, spacing: 8) {
+                    Text(typeName)
                         .font(.system(size: 20, weight: .semibold))
                         .foregroundStyle(palette.foreground)
                         .lineLimit(1)
-                    Text(cardSubtitle(for: document, memberName: memberName))
-                        .font(.system(size: 13))
-                        .foregroundStyle(palette.foreground.opacity(0.72))
-                        .lineLimit(1)
-                    Spacer(minLength: 8)
-                    HStack(spacing: 4) {
-                        Image(systemName: Schemas.symbolName(for: document.typeId))
-                            .font(.system(size: 12, weight: .medium))
-                        Text(typeName)
-                            .font(.system(size: 12, weight: .medium))
+                        .layoutPriority(1)
+                    if !subtitle.isEmpty {
+                        Text(subtitle)
+                            .font(.system(size: 13))
+                            .foregroundStyle(palette.foreground.opacity(0.72))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                     }
-                    .foregroundStyle(palette.foreground.opacity(0.78))
+                    Spacer(minLength: 8)
+                    if let badge = expiryBadge {
+                        Text(badge.text)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(badge.color)
+                            .padding(.horizontal, 8)
+                            .frame(height: 22)
+                            .background(badge.color.opacity(0.14), in: Capsule())
+                            .fixedSize()
+                    }
+                    Image(systemName: Schemas.symbolName(for: document.typeId))
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(palette.foreground.opacity(0.78))
                 }
 
                 Spacer(minLength: 0)
 
                 HStack(alignment: .lastTextBaseline) {
-                    Text(document.number.isEmpty ? "—" : maskNumber(document.number))
+                    Text(numberText)
                         .font(.system(size: 15, weight: .medium, design: .monospaced))
                         .foregroundStyle(palette.bottomForeground.opacity(0.92))
                         .lineLimit(1)
                     Spacer(minLength: 12)
-                    Text(expiryText(for: document))
+                    Text(bottomExpiryText)
                         .font(.system(size: 12))
                         .foregroundStyle(palette.bottomForeground.opacity(0.85))
+                        .lineLimit(1)
+                        .fixedSize()
                 }
             }
             .padding(.horizontal, 20)
@@ -105,7 +150,16 @@ struct DocumentCardView: View {
         }
         .scaleEffect(isDragging ? 1.02 : 1)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(typeName)，\(document.label)")
+        .accessibilityLabel(accessibilityText)
+    }
+
+    private var accessibilityText: String {
+        var parts = [typeName]
+        if !subtitle.isEmpty { parts.append(subtitle) }
+        if let badge = expiryBadge { parts.append(badge.text) }
+        parts.append(numberText)
+        parts.append(bottomExpiryText)
+        return parts.joined(separator: "，")
     }
 }
 

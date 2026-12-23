@@ -1,15 +1,32 @@
 import SwiftUI
 import UIKit
 
-/// 首页卡堆。手势修复要点（真机反馈：只能点一张、展开没法返回）：
-/// - 点按、横滑、长按排序全部用 simultaneousGesture 并行识别，
-///   不再让长按 sequenced 手势以 .gesture 优先级吞掉点按。
-/// - 展开态禁用长按排序（GestureMask.none），点已展开卡可靠收起。
-/// - 拖动/长按进行中持续抑制紧随的 tap，避免误触展开/收起。
-/// - 展开态顶部栏显示明确「返回」按钮。
+/// 首页卡堆。手势状态机（真机反馈 build101：上下左右全滑不动、卡片点不了）：
+/// - 遮挡：顶栏/底栏/删除提示/toast 全部用 overlay(alignment:) 只占自身高度，
+///   不再有 VStack+Spacer / frame(maxHeight:.infinity) 全屏层盖住卡片；
+///   toast allowsHitTesting(false)，背景平时不吃触摸（仅搜索未输入时
+///   接空白点按退出搜索），卡片区域触摸直达。
+/// - 点按：Button(.plain) 包卡片。抑制点按只在真拖动（方向锁定后）或
+///   真进入长按排序时设置；快速点按时失败的长按 onEnded、未达阈值的
+///   拖动 onEnded 一律不抑制，绝不吞点按。另以 lockedDragID/draggingID
+///   状态守卫兜底「拖动后静止再松手」时 Button 先于拖动 onEnded 触发。
+/// - 方向锁定：卡堆态拖动首次越过阈值即锁定横/纵。横=左滑露隐藏/删除，
+///   纵=卡堆滚动（stackScrollOffset，橡皮筋+松手惯性回弹到 clamp 区间），
+///   锁定后不串扰；滚动/左滑中长按排序不进入（lockedDragID 守卫），
+///   长按排序中普通拖动不识别（draggingID 守卫）。
+/// - 展开态：禁用滚动/左滑/排序，拖动只做上滑/右滑收起；点展开卡收起，
+///   顶栏「返回」按钮收起；点底部露边卡切换展开。
+/// - 筛选叠加：成员（左胶囊，默认「证件夹夹」=全部）× 类型（右胶囊，
+///   0 张类型不进菜单）× 只看即将到期（点到期横幅切换）× 搜索，互不清除。
+/// - 搜索退出：未输入时点卡片/空白或右滑卡片退出搜索且不展开；有词时
+///   点卡照常展开、不退出。右滑退出只在卡堆态且操作未打开时生效，
+///   展开态右滑仍是收起（不改已修好的手势）。
+/// - 排序写全量顺序：预览在 store.documents 全量数组里换位，松手把全部
+///   id 写回 sort_order，筛选子集排序不冲全局（见 reorderGesture）。
 struct WalletPrototypeView: View {
     @ObservedObject var store: Store
     @ObservedObject var lock: LockManager
+    @ObservedObject private var themeStore = CardThemeStore.shared
 
     @State private var expandedID: String?
     @State private var openSwipeID: String?
@@ -18,17 +35,46 @@ struct WalletPrototypeView: View {
     @State private var draggingID: String?
     @State private var dragStartIndex: Int = 0
     @State private var reorderTranslation: CGFloat = 0
-    @State private var suppressTapUntil: Date = .distantPast
+    /// 按卡抑制点按的截止时间；只在真拖动/真排序时写入（见 suppressTap）。
+    @State private var suppressTapUntilByID: [String: Date] = [:]
+    /// 卡堆纵向滚动偏移，<= 0 为向上滚；下限见 minScrollOffset。
+    @State private var stackScrollOffset: CGFloat = 0
+    /// 当前普通拖动锁定的卡与方向；nil 表示没有进行中的拖动。
+    @State private var lockedDragID: String?
+    @State private var lockedAxis: DragAxis?
+    @State private var lastDragTranslation: CGSize = .zero
+    @State private var viewportHeight: CGFloat = 0
+
+    private enum DragAxis {
+        case horizontal
+        case vertical
+    }
     @State private var removedDoc: DocumentRecord?
     @State private var showSettings = false
     @State private var showAdd = false
     @State private var editingDoc: DocumentRecord?
     @State private var detailDocID: String?
     @State private var memberFilterID: String?
+    @State private var typeFilterID: String?
+    /// 点到期横幅切换的「只看即将到期」筛选，与成员/类型/搜索叠加。
+    @State private var onlyExpiring = false
     @State private var searchText: String = ""
     @State private var showSearch = false
+    @FocusState private var searchFocused: Bool
     @State private var toast: String?
+    /// 展开面板号码/安全码各自独立的眼睛，互不联动。
     @State private var showNumber = false
+    @State private var showSecurityCode = false
+    /// 左滑删除先确认：待确认的证件；隐藏不走这里、直接执行。
+    @State private var pendingDeleteDoc: DocumentRecord?
+    @State private var showAddMember = false
+    @State private var newMemberName = ""
+    /// 展开面板照片条带当前页（每页两张）与全屏查看选择。
+    @State private var photoPage = 0
+    @State private var viewerSelection: ExpandedPhotoSelection?
+    /// 展开面板照片缓存（path -> 图）：展开拖动时面板逐帧重绘，
+    /// 不缓存会反复解码；换卡/全屏查看返回后清空重读（照片可能被旋转改写）。
+    @State private var photoImageCache: [String: UIImage] = [:]
 
     private let actionWidth: CGFloat = 148
     private let stackTop: CGFloat = 84
@@ -38,11 +84,64 @@ struct WalletPrototypeView: View {
         .spring(response: 0.42, dampingFraction: 0.86)
     }
 
+    /// 首页基数：未隐藏、未删除（成员/类型菜单的张数都以此为口径）。
+    private var baseDocs: [DocumentRecord] {
+        store.documents.filter { !$0.hidden && $0.deletedAt == nil }
+    }
+
+    /// 证件归属成员：memberId 为空归主成员（与旧版口径一致）。
+    private func effectiveMemberID(_ doc: DocumentRecord) -> String? {
+        doc.memberId ?? store.members.first(where: { $0.isPrimary })?.id
+    }
+
+    private func memberCount(_ memberID: String) -> Int {
+        baseDocs.filter { effectiveMemberID($0) == memberID }.count
+    }
+
+    /// 成员筛选后（类型菜单张数的基数再叠加到期筛选，见 typeBasisDocs）。
+    private var memberDocs: [DocumentRecord] {
+        guard let memberFilterID else { return baseDocs }
+        return baseDocs.filter { effectiveMemberID($0) == memberFilterID }
+    }
+
+    /// 类型筛选的计数基数：成员 × 只看即将到期（不含类型自身与搜索，
+    /// 这样菜单里每项张数就是点下去能看到的张数）。
+    private var typeBasisDocs: [DocumentRecord] {
+        onlyExpiring ? memberDocs.filter { $0.isExpiringSoon } : memberDocs
+    }
+
+    private struct TypeFilterOption: Identifiable {
+        let id: String
+        let name: String
+        let count: Int
+    }
+
+    /// 类型菜单项：只列计数基数里 >0 张的类型，按 store.types 顺序；
+    /// 类型表里没有的遗留 typeId 追加在后，名字走 Schemas 兜底。
+    private var typeFilterOptions: [TypeFilterOption] {
+        var counts: [String: Int] = [:]
+        for doc in typeBasisDocs { counts[doc.typeId, default: 0] += 1 }
+        var options: [TypeFilterOption] = []
+        for type in store.types {
+            if let count = counts[type.id], count > 0 {
+                options.append(TypeFilterOption(id: type.id, name: type.name, count: count))
+            }
+        }
+        let known = Set(store.types.map(\.id))
+        for typeId in counts.keys.filter({ !known.contains($0) }).sorted() {
+            options.append(TypeFilterOption(
+                id: typeId,
+                name: Schemas.typeName(typeId, types: store.types),
+                count: counts[typeId] ?? 0
+            ))
+        }
+        return options
+    }
+
     private var visibleDocs: [DocumentRecord] {
-        var docs = store.documents.filter { !$0.hidden && $0.deletedAt == nil }
-        if let memberFilterID {
-            let primaryID = store.members.first(where: { $0.isPrimary })?.id
-            docs = docs.filter { ($0.memberId ?? primaryID) == memberFilterID }
+        var docs = typeBasisDocs
+        if let typeFilterID {
+            docs = docs.filter { $0.typeId == typeFilterID }
         }
         let q = searchText.trimmingCharacters(in: .whitespaces)
         if !q.isEmpty {
@@ -57,13 +156,31 @@ struct WalletPrototypeView: View {
     }
 
     private var expiringDocs: [DocumentRecord] {
-        store.documents.filter { !$0.hidden && $0.deletedAt == nil && $0.isExpiringSoon }
+        baseDocs.filter { $0.isExpiringSoon }
+    }
+
+    /// 横幅是否占位：有即将到期、或「只看即将到期」已开启（哪怕变成 0 张，
+    /// 也要留着横幅让用户点回去恢复）。
+    private var bannerVisible: Bool {
+        expandedID == nil && (!expiringDocs.isEmpty || onlyExpiring)
+    }
+
+    private var hasActiveFilter: Bool {
+        memberFilterID != nil || typeFilterID != nil || onlyExpiring
+            || !searchText.trimmingCharacters(in: .whitespaces).isEmpty
+    }
+
+    /// 搜索已打开且未输入：点卡片/空白、右滑卡片都退出搜索且不展开。
+    private var searchExitArmed: Bool {
+        showSearch && searchText.trimmingCharacters(in: .whitespaces).isEmpty
     }
 
     var body: some View {
         GeometryReader { geo in
             let peek = peekHeight(for: geo.size.height)
             ZStack {
+                // 背景平时不吃触摸；仅「搜索未输入」时接收空白处点按退出搜索，
+                // 卡片在它之上、点卡走 handleTap，互不遮挡。
                 background
 
                 if visibleDocs.isEmpty {
@@ -77,45 +194,61 @@ struct WalletPrototypeView: View {
                             .zIndex(90)
                     }
                 }
-
+            }
+            // 顶/底栏与提示全部用 overlay 定位：只占自身高度，绝不铺满全屏挡卡片触摸。
+            .overlay(alignment: .top) {
                 VStack(spacing: 8) {
                     topBar
                     if showSearch {
                         searchBar
-                    } else if expandedID == nil, !expiringDocs.isEmpty {
+                    } else if bannerVisible {
                         expiryBanner
                     }
-                    Spacer()
                 }
-                .zIndex(200)
-
+            }
+            .overlay(alignment: .bottom) {
                 bottomBar
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-                    .zIndex(200)
-
+            }
+            .overlay(alignment: .bottom) {
                 if let removedDoc {
-                    undoToast(removedDoc)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                    deletedToast(removedDoc)
                         .padding(.bottom, 84)
-                        .zIndex(210)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
+            }
+            .overlay(alignment: .bottom) {
                 if let toast {
                     Text(toast)
                         .font(.system(size: 14, weight: .medium))
                         .padding(.horizontal, 18)
                         .frame(height: 44)
                         .glassCapsule()
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
                         .padding(.bottom, 140)
-                        .zIndex(220)
+                        .allowsHitTesting(false)
                         .transition(.opacity)
                 }
             }
             .animation(spring, value: expandedID)
             .animation(spring, value: visibleDocs.map(\.id))
+            .onAppear { viewportHeight = geo.size.height }
+            .onChange(of: geo.size.height) { newHeight in
+                viewportHeight = newHeight
+                clampStackScroll()
+            }
         }
         .preferredColorScheme(.light)
+        .onReceive(NotificationCenter.default.publisher(for: .openDocument)) { note in
+            if let id = note.userInfo?["documentId"] as? String,
+               store.documents.contains(where: { $0.id == id && $0.deletedAt == nil }) {
+                detailDocID = id
+            }
+        }
+        .onAppear {
+            if let id = ReminderService.consumePendingDocumentId(),
+               store.documents.contains(where: { $0.id == id && $0.deletedAt == nil }) {
+                detailDocID = id
+            }
+        }
         .sheet(isPresented: $showSettings) {
             SettingsView(store: store, lock: lock)
         }
@@ -133,9 +266,37 @@ struct WalletPrototypeView: View {
                 DocumentDetailView(documentId: item.id, store: store)
             }
         }
+        .fullScreenCover(item: $viewerSelection) { selection in
+            PhotoViewer(
+                photos: store.photos(for: selection.docID),
+                index: selection.index,
+                store: store
+            ) {
+                store.reload()
+            }
+        }
+        .alert("删除这张证件？", isPresented: Binding(
+            get: { pendingDeleteDoc != nil },
+            set: { if !$0 { pendingDeleteDoc = nil } }
+        ), presenting: pendingDeleteDoc) { doc in
+            Button("取消", role: .cancel) {}
+            Button("删除", role: .destructive) {
+                confirmDelete(doc)
+            }
+        } message: { doc in
+            Text("「\(displayName(for: doc))」删除后不会立即销毁，可在 30 天内在设置-最近删除中恢复。")
+        }
+        .alert("添加成员", isPresented: $showAddMember) {
+            TextField("如：宝宝、妈妈", text: $newMemberName)
+            Button("取消", role: .cancel) {}
+            Button("添加") { addMemberFromMenu() }
+        } message: {
+            Text("成员名字")
+        }
         .task(id: removedDoc?.id) {
             guard removedDoc != nil else { return }
-            try? await Task.sleep(nanoseconds: 4_500_000_000)
+            // 删除提示条只停 2 秒（无撤销，点提示也可立即消失）。
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
             withAnimation(spring) { removedDoc = nil }
         }
         .task(id: toast) {
@@ -148,17 +309,53 @@ struct WalletPrototypeView: View {
                 self.expandedID = nil
                 expandedDragOffset = .zero
             }
+            // 删除/隐藏后卡堆变矮，把滚动偏移夹回合法区间，避免留空白。
+            clampStackScroll()
+        }
+        .onChange(of: searchText) { _ in
+            stackScrollOffset = 0
+            closeSwipe(animated: false)
+        }
+        .onChange(of: expandedID) { _ in
+            // 换展开卡/收起都重置面板内部状态：照片回第一页、双眼合上。
+            photoPage = 0
+            showNumber = false
+            showSecurityCode = false
+            photoImageCache = [:]
+        }
+        .onChange(of: viewerSelection?.id) { newValue in
+            // 全屏查看里可能旋转/裁剪过照片，回来清缓存按文件重读。
+            if newValue == nil { photoImageCache = [:] }
         }
     }
 
     // MARK: - Layout
 
+    /// peek 固定 56，不再压缩到 34 硬塞一屏；卡多时靠纵向滚动看全。
     private func peekHeight(for height: CGFloat) -> CGFloat {
+        CardMetrics.peekHeight
+    }
+
+    /// 卡堆顶部位置：搜索栏/到期横幅出现时下移，避免盖住第一张卡。
+    private var stackTopInset: CGFloat {
+        if showSearch { return stackTop + 56 }
+        if bannerVisible { return stackTop + 48 }
+        return stackTop
+    }
+
+    /// 滚动偏移下限（<= 0）：最后一张卡底边恰好停在底栏上方。
+    private func minScrollOffset(height: CGFloat) -> CGFloat {
         let count = visibleDocs.count
-        guard count > 1 else { return CardMetrics.peekHeight }
-        let available = height - stackTop - bottomReserved - CardMetrics.height
-        let fitted = available / CGFloat(count - 1)
-        return min(CardMetrics.peekHeight, max(34, fitted))
+        guard count > 0, height > 0 else { return 0 }
+        let contentBottom = stackTopInset
+            + CGFloat(count - 1) * CardMetrics.peekHeight
+            + CardMetrics.height
+        return min(0, (height - bottomReserved) - contentBottom)
+    }
+
+    private func clampStackScroll() {
+        guard expandedID == nil, viewportHeight > 0 else { return }
+        stackScrollOffset = min(0, max(minScrollOffset(height: viewportHeight), stackScrollOffset))
     }
 
     private func cardY(doc: DocumentRecord, index: Int, peek: CGFloat, size: CGSize) -> CGFloat {
@@ -173,7 +370,7 @@ struct WalletPrototypeView: View {
                 - CardMetrics.expandedEdgeHeight * 3
             return bottomStackTop + CGFloat(otherIndex) * CardMetrics.expandedEdgeHeight
         }
-        return stackTop + CGFloat(index) * peek
+        return stackTopInset + CGFloat(index) * peek + stackScrollOffset
     }
 
     private func cardOpacity(doc: DocumentRecord) -> Double {
@@ -185,6 +382,8 @@ struct WalletPrototypeView: View {
 
     private func cardZIndex(doc: DocumentRecord, index: Int) -> Double {
         if draggingID == doc.id { return 150 }
+        // 左滑中/已展开操作按钮的卡抬到邻卡之上，否则隐藏/删除按钮下半截被下一张卡盖住点不到。
+        if openSwipeID == doc.id || (swipeOffsets[doc.id] ?? 0) < -1 { return 140 }
         if expandedID == doc.id { return 100 }
         if let expandedID {
             let others = visibleDocs.filter { $0.id != expandedID }
@@ -215,17 +414,18 @@ struct WalletPrototypeView: View {
                 .opacity(expandedID == nil ? 1 : 0)
                 .allowsHitTesting(openSwipeID == doc.id && expandedID == nil)
 
-            DocumentCardView(
-                document: doc,
-                typeName: Schemas.typeName(doc.typeId, types: store.types),
-                memberName: store.members.first(where: { $0.id == doc.memberId })?.name,
-                isDragging: draggingID == doc.id
-            )
+            Button {
+                handleTap(doc: doc)
+            } label: {
+                DocumentCardView(
+                    document: doc,
+                    typeName: Schemas.typeName(doc.typeId, types: store.types),
+                    isDragging: draggingID == doc.id
+                )
+            }
+            .buttonStyle(.plain)
             .contentShape(RoundedRectangle(cornerRadius: CardMetrics.cornerRadius, style: .continuous))
-            .simultaneousGesture(
-                TapGesture().onEnded { handleTap(doc: doc) }
-            )
-            .simultaneousGesture(dragGesture(doc: doc))
+            .simultaneousGesture(dragGesture(doc: doc, size: size))
             .simultaneousGesture(
                 reorderGesture(doc: doc, index: index, peek: peek),
                 including: reorderEnabled ? .all : .none
@@ -255,10 +455,8 @@ struct WalletPrototypeView: View {
                 .background(Color(hex: 0x6B7280))
             }
             Button {
-                store.softDelete(id: doc.id)
-                closeSwipe()
-                withAnimation(spring) { removedDoc = doc }
-                ReminderService.cancel(documentId: doc.id)
+                // 删除先确认框，确认后才软删除（见 confirmDelete）；隐藏直接执行。
+                pendingDeleteDoc = doc
             } label: {
                 VStack(spacing: 6) {
                     Image(systemName: "trash")
@@ -273,10 +471,23 @@ struct WalletPrototypeView: View {
         .clipShape(RoundedRectangle(cornerRadius: CardMetrics.cornerRadius, style: .continuous))
     }
 
+    /// 只在真拖动（方向已锁定）/真排序时调用；失败的长按与未达阈值的拖动绝不调用。
+    private func suppressTap(for doc: DocumentRecord, seconds: TimeInterval) {
+        suppressTapUntilByID[doc.id] = Date().addingTimeInterval(seconds)
+    }
+
     private func handleTap(doc: DocumentRecord) {
-        guard Date() >= suppressTapUntil, draggingID == nil else { return }
+        // lockedDragID/draggingID 守卫：拖动/排序后静止再松手时，
+        // Button 可能先于拖动 onEnded 触发，此时抑制时间可能已过期，靠状态挡住。
+        guard draggingID == nil, lockedDragID == nil else { return }
+        guard Date() >= (suppressTapUntilByID[doc.id] ?? .distantPast) else { return }
         if openSwipeID != nil {
             closeSwipe()
+            return
+        }
+        // 搜索未输入点卡：只退出搜索，不展开/不收起；有词时不拦、照常展开。
+        if searchExitArmed {
+            exitSearch()
             return
         }
         if expandedID == doc.id {
@@ -286,29 +497,70 @@ struct WalletPrototypeView: View {
         }
     }
 
-    private func dragGesture(doc: DocumentRecord) -> some Gesture {
-        DragGesture(minimumDistance: 10)
+    /// 普通拖动：首次越过 10pt 阈值即方向锁定，之后只走一条路。
+    /// - 展开卡：上滑/右滑收起（双轴合成为位移，不滚动不左滑）。
+    /// - 卡堆横向：左滑露隐藏/删除，已打开时右滑关回；纵拖则滚动并关回。
+    /// - 卡堆纵向：整堆滚动 stackScrollOffset，橡皮筋越界，松手惯性+回弹。
+    /// 未锁定（快速点按/未达阈值）时 onEnded 直接返回，绝不抑制点按。
+    private func dragGesture(doc: DocumentRecord, size: CGSize) -> some Gesture {
+        // .global：滚动时卡片 layout 位置随 stackScrollOffset 移动，
+        // local 坐标的 translation 会被自身位移污染造成回弹/卡死。
+        DragGesture(minimumDistance: 10, coordinateSpace: .global)
             .onChanged { value in
+                // 长按排序进行中：普通拖动完全不识别。
                 guard draggingID == nil else { return }
-                suppressTapUntil = Date().addingTimeInterval(0.4)
+                // 展开态只允许拖展开卡本身；底部露边卡只能点按切换。
+                guard expandedID == nil || expandedID == doc.id else { return }
+
+                if lockedDragID == nil {
+                    let tx = value.translation.width
+                    let ty = value.translation.height
+                    if expandedID == doc.id {
+                        // 展开态双轴合成收起位移，轴向仅作锁定标记。
+                        lockedAxis = .horizontal
+                    } else {
+                        // 已左滑打开的卡也按主导方向锁：横拖关回/保持，纵拖滚动并关回操作。
+                        lockedAxis = abs(tx) > abs(ty) ? .horizontal : .vertical
+                    }
+                    lockedDragID = doc.id
+                    lastDragTranslation = .zero
+                    if lockedAxis == .vertical, openSwipeID != nil {
+                        closeSwipe(animated: false)
+                    }
+                }
+                guard lockedDragID == doc.id, let axis = lockedAxis else { return }
+                suppressTap(for: doc, seconds: 0.4)
+
                 if expandedID == doc.id {
                     let x = min(130, max(0, value.translation.width) * 0.72)
                     let y = max(-95, min(0, value.translation.height) * 0.55)
                     expandedDragOffset = CGSize(width: x, height: y)
-                } else if expandedID == nil {
-                    let tx = value.translation.width
-                    let ty = value.translation.height
-                    guard abs(tx) > abs(ty) * 0.8 || openSwipeID == doc.id else { return }
+                } else if axis == .horizontal {
                     if openSwipeID != nil, openSwipeID != doc.id {
                         closeSwipe(animated: false)
                     }
-                    let base: CGFloat = openSwipeID == doc.id ? -actionWidth : 0
-                    swipeOffsets[doc.id] = min(0, max(-actionWidth, base + tx))
+                    if searchExitArmed, openSwipeID == nil, value.translation.width > 0 {
+                        // 搜索未输入右滑退出：卡片只橡皮筋跟手一小段作反馈，
+                        // 松手越过阈值才真正退出（见 onEnded）；左滑仍露操作。
+                        swipeOffsets[doc.id] = min(32, value.translation.width * 0.4)
+                    } else {
+                        let base: CGFloat = openSwipeID == doc.id ? -actionWidth : 0
+                        swipeOffsets[doc.id] = min(0, max(-actionWidth, base + value.translation.width))
+                    }
+                } else {
+                    let delta = value.translation.height - lastDragTranslation.height
+                    applyScroll(delta: delta, height: size.height)
                 }
+                lastDragTranslation = value.translation
             }
             .onEnded { value in
-                guard draggingID == nil else { return }
-                suppressTapUntil = Date().addingTimeInterval(0.3)
+                // 从未锁定 = 不是真拖动（点按/长按排序接管）：不抑制、不改状态。
+                guard lockedDragID == doc.id, let axis = lockedAxis else { return }
+                lockedDragID = nil
+                lockedAxis = nil
+                lastDragTranslation = .zero
+                suppressTap(for: doc, seconds: 0.3)
+
                 if expandedID == doc.id {
                     let shouldCollapse =
                         value.translation.height < -55
@@ -320,7 +572,15 @@ struct WalletPrototypeView: View {
                     } else {
                         withAnimation(spring) { expandedDragOffset = .zero }
                     }
-                } else if expandedID == nil {
+                } else if expandedID == nil, axis == .horizontal {
+                    // 搜索未输入右滑越过阈值：退出搜索，卡片回位，不露操作。
+                    if searchExitArmed, openSwipeID == nil,
+                       (value.translation.width > 72
+                        || value.predictedEndTranslation.width > 125) {
+                        withAnimation(spring) { swipeOffsets[doc.id] = 0 }
+                        exitSearch()
+                        return
+                    }
                     let current = swipeOffsets[doc.id] ?? 0
                     let predicted = current
                         + (value.predictedEndTranslation.width - value.translation.width)
@@ -333,25 +593,49 @@ struct WalletPrototypeView: View {
                             swipeOffsets[doc.id] = 0
                         }
                     }
+                } else if expandedID == nil, axis == .vertical {
+                    // 惯性：预测位移打五折后夹回合法区间，橡皮筋越界一并回弹。
+                    let inertia = (value.predictedEndTranslation.height
+                        - value.translation.height) * 0.5
+                    let target = min(0, max(minScrollOffset(height: size.height),
+                                            stackScrollOffset + inertia))
+                    withAnimation(spring) { stackScrollOffset = target }
                 }
             }
     }
 
+    private func applyScroll(delta: CGFloat, height: CGFloat) {
+        let minOffset = minScrollOffset(height: height)
+        var effective = delta
+        // 越界橡皮筋：已在边界外继续拖只跟手 35%。
+        if (stackScrollOffset >= 0 && delta > 0)
+            || (stackScrollOffset <= minOffset && delta < 0) {
+            effective = delta * 0.35
+        }
+        stackScrollOffset = min(80, max(minOffset - 80, stackScrollOffset + effective))
+    }
+
+    /// 长按排序：只有真进入排序（.first(true) 且守卫全过）才抑制点按。
+    /// 快速点按时本手势失败结束也会触发 onEnded，但 wasDragging 为 false，
+    /// 直接返回、绝不抑制——这是 build101 点按无反应的根因之一。
     private func reorderGesture(doc: DocumentRecord, index: Int, peek: CGFloat) -> some Gesture {
         LongPressGesture(minimumDuration: 0.35, maximumDistance: 12)
-            .sequenced(before: DragGesture(minimumDistance: 0))
+            // .global：排序换位时卡片 layout 位置跳变，local translation 会跳。
+            .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .global))
             .onChanged { value in
                 switch value {
                 case .first(true):
-                    suppressTapUntil = Date().addingTimeInterval(10)
-                    guard expandedID == nil, openSwipeID == nil, draggingID == nil else { return }
+                    // 展开态/操作已打开/已在排序/普通拖动已锁定（滚动或左滑中）都不进入。
+                    guard expandedID == nil, openSwipeID == nil,
+                          draggingID == nil, lockedDragID == nil else { return }
                     draggingID = doc.id
                     dragStartIndex = index
                     reorderTranslation = 0
+                    suppressTap(for: doc, seconds: 10)
                     haptic(.medium)
                 case .second(true, let drag):
                     guard draggingID == doc.id, let drag else { return }
-                    suppressTapUntil = Date().addingTimeInterval(10)
+                    suppressTap(for: doc, seconds: 10)
                     let minTranslation = -CGFloat(dragStartIndex) * peek
                     let maxTranslation = CGFloat(visibleDocs.count - 1 - dragStartIndex) * peek
                     reorderTranslation = min(maxTranslation, max(minTranslation, drag.translation.height))
@@ -361,16 +645,20 @@ struct WalletPrototypeView: View {
                 }
             }
             .onEnded { _ in
-                let wasDragging = draggingID == doc.id
-                if wasDragging {
-                    withAnimation(spring) {
-                        draggingID = nil
-                        reorderTranslation = 0
-                    }
-                    store.reorder(ids: visibleDocs.map(\.id))
-                    haptic(.light)
+                // 失败的长按（快速点按）也走这里：没真排序就什么都不做。
+                guard draggingID == doc.id else { return }
+                withAnimation(spring) {
+                    draggingID = nil
+                    reorderTranslation = 0
                 }
-                suppressTapUntil = Date().addingTimeInterval(0.3)
+                // 写全量顺序而非可见子集：updateReorder 已在 store.documents
+                // 全量数组里换位（筛选外/隐藏/已删除的相对顺序不动），松手把
+                // 全部 id 依次写 sort_order。只写可见子集会与筛选外证件的
+                // sort_order 撞号、冲乱全局顺序；写全量则成员/类型/到期筛选
+                // 下都能安全排序，无需禁用。搜索中仍禁用（见 cardLayer）。
+                store.reorder(ids: store.documents.map(\.id))
+                suppressTap(for: doc, seconds: 0.3)
+                haptic(.light)
             }
     }
 
@@ -413,7 +701,11 @@ struct WalletPrototypeView: View {
             expandedDragOffset = .zero
             draggingID = nil
             reorderTranslation = 0
+            lockedDragID = nil
+            lockedAxis = nil
             showNumber = false
+            showSecurityCode = false
+            photoPage = 0
         }
         haptic(.light)
     }
@@ -426,6 +718,8 @@ struct WalletPrototypeView: View {
             swipeOffsets = [:]
             draggingID = nil
             reorderTranslation = 0
+            lockedDragID = nil
+            lockedAxis = nil
         }
         haptic(.light)
     }
@@ -446,6 +740,74 @@ struct WalletPrototypeView: View {
         withAnimation { toast = text }
     }
 
+    /// 提示/确认文案里的证件名：label 为空退到类型名。
+    private func displayName(for doc: DocumentRecord) -> String {
+        let label = doc.label.trimmingCharacters(in: .whitespacesAndNewlines)
+        return label.isEmpty ? Schemas.typeName(doc.typeId, types: store.types) : label
+    }
+
+    /// 确认删除：软删除 + 2 秒提示条（无撤销）+ 取消到期提醒。
+    private func confirmDelete(_ doc: DocumentRecord) {
+        store.softDelete(id: doc.id)
+        closeSwipe()
+        withAnimation(spring) { removedDoc = doc }
+        ReminderService.cancel(documentId: doc.id)
+    }
+
+    /// 退出搜索：收键盘、关搜索栏；clear 时连关键词一起清（取消/底栏关闭）。
+    /// 点卡/点空白/右滑退出只在未输入时发生，clear=false 也无词可清。
+    private func exitSearch(clear: Bool = false) {
+        searchFocused = false
+        withAnimation(spring) { showSearch = false }
+        if clear { searchText = "" }
+    }
+
+    private func openSearch() {
+        withAnimation(spring) { showSearch = true }
+        // 搜索栏刚插入视图层级，下一轮再聚焦才能弹键盘。
+        DispatchQueue.main.async { searchFocused = true }
+    }
+
+    /// 筛选变化后的统一收尾：回顶部、关左滑操作；展开卡可能被筛掉，
+    /// 直接收起（与旧成员菜单行为一致），不留悬空展开态。
+    private func resetStackForFilterChange() {
+        stackScrollOffset = 0
+        closeSwipe(animated: false)
+        if expandedID != nil { collapse() }
+    }
+
+    private func selectMember(_ memberID: String?) {
+        memberFilterID = memberID
+        resetStackForFilterChange()
+    }
+
+    private func selectType(_ typeID: String?) {
+        typeFilterID = typeID
+        resetStackForFilterChange()
+    }
+
+    /// 菜单里添加成员：建好直接切到该成员，并清掉类型/到期/搜索，
+    /// 落到干净的空状态方便接着添加证件（成员筛选本身保留）。
+    private func addMemberFromMenu() {
+        let name = String(newMemberName.trimmingCharacters(in: .whitespaces).prefix(8))
+        guard !name.isEmpty else { return }
+        let member = store.addMember(name: name)
+        memberFilterID = member.id
+        typeFilterID = nil
+        onlyExpiring = false
+        exitSearch(clear: true)
+        resetStackForFilterChange()
+        showToast("已添加成员「\(member.name)」")
+    }
+
+    private func clearAllFilters() {
+        memberFilterID = nil
+        typeFilterID = nil
+        onlyExpiring = false
+        exitSearch(clear: true)
+        resetStackForFilterChange()
+    }
+
     // MARK: - Chrome
 
     private var background: some View {
@@ -455,10 +817,20 @@ struct WalletPrototypeView: View {
             endPoint: .bottom
         )
         .ignoresSafeArea()
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if searchExitArmed { exitSearch() }
+        }
+        // 平时不吃触摸（卡片手势直达）；只有搜索未输入时接空白点按。
+        .allowsHitTesting(searchExitArmed)
     }
 
+    /// 顶栏：左成员胶囊（默认「证件夹夹」=全部成员，点开选成员/添加成员，
+    /// 胶囊与菜单都显示张数）；右证件类型筛选（0 张类型不进菜单、显示张数、
+    /// 与成员筛选叠加）挨着设置。展开态左胶囊换成「返回」，筛选仍可点
+    /// （点选会收起展开，见 resetStackForFilterChange）。
     private var topBar: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             if expandedID != nil {
                 Button {
                     collapse()
@@ -475,38 +847,114 @@ struct WalletPrototypeView: View {
                 }
                 .foregroundStyle(.primary)
             } else {
-                Text("证件夹夹")
-                    .font(.system(size: 16, weight: .semibold))
-                    .padding(.horizontal, 16)
-                    .frame(height: 56)
-                    .glassCapsule()
+                memberMenu
             }
 
-            Spacer(minLength: 8)
+            Spacer(minLength: 4)
 
-            Menu {
-                Button("全部") { memberFilterID = nil; collapse() }
-                ForEach(store.members) { member in
-                    Button(member.name) { memberFilterID = member.id; collapse() }
-                }
-            } label: {
-                Text(memberFilterID.flatMap { id in store.members.first(where: { $0.id == id })?.name } ?? "全部")
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundStyle(.primary)
-                    .padding(.horizontal, 16)
-                    .frame(height: 56)
-                    .glassCapsule()
+            if !typeFilterOptions.isEmpty || typeFilterID != nil {
+                typeMenu
             }
 
             Button("设置") { showSettings = true }
                 .font(.system(size: 15, weight: .medium))
                 .foregroundStyle(.primary)
-                .padding(.horizontal, 16)
+                .padding(.horizontal, 14)
                 .frame(height: 56)
                 .glassCapsule()
+                .fixedSize()
         }
         .padding(.horizontal, 16)
         .padding(.top, 8)
+    }
+
+    private var memberCapsuleText: String {
+        if let memberFilterID,
+           let member = store.members.first(where: { $0.id == memberFilterID }) {
+            return "\(member.name) · \(memberCount(member.id))张"
+        }
+        return "证件夹夹 · \(baseDocs.count)张"
+    }
+
+    private var memberMenu: some View {
+        Menu {
+            Button {
+                selectMember(nil)
+            } label: {
+                Text("\(memberFilterID == nil ? "✓ " : "")证件夹夹（全部） · \(baseDocs.count)张")
+            }
+            ForEach(store.members) { member in
+                Button {
+                    selectMember(member.id)
+                } label: {
+                    Text("\(memberFilterID == member.id ? "✓ " : "")\(member.name) · \(memberCount(member.id))张")
+                }
+            }
+            Divider()
+            Button {
+                newMemberName = ""
+                showAddMember = true
+            } label: {
+                Label("添加成员", systemImage: "plus")
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Text(memberCapsuleText)
+                    .font(.system(size: 15, weight: .semibold))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 14)
+            .frame(height: 56)
+            .frame(maxWidth: 168)
+            .glassCapsule()
+        }
+        .accessibilityLabel("成员筛选，当前\(memberCapsuleText)")
+    }
+
+    private var typeCapsuleText: String {
+        if let typeFilterID {
+            let count = typeBasisDocs.filter { $0.typeId == typeFilterID }.count
+            return "\(Schemas.typeName(typeFilterID, types: store.types)) · \(count)张"
+        }
+        return "全部类型 · \(typeBasisDocs.count)张"
+    }
+
+    private var typeMenu: some View {
+        Menu {
+            Button {
+                selectType(nil)
+            } label: {
+                Text("\(typeFilterID == nil ? "✓ " : "")全部类型 · \(typeBasisDocs.count)张")
+            }
+            ForEach(typeFilterOptions) { option in
+                Button {
+                    selectType(option.id)
+                } label: {
+                    Text("\(typeFilterID == option.id ? "✓ " : "")\(option.name) · \(option.count)张")
+                }
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Text(typeCapsuleText)
+                    .font(.system(size: 14, weight: .medium))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 12)
+            .frame(height: 56)
+            .frame(maxWidth: 132)
+            .glassCapsule()
+        }
+        .accessibilityLabel("证件类型筛选，当前\(typeCapsuleText)")
     }
 
     private var searchBar: some View {
@@ -516,17 +964,20 @@ struct WalletPrototypeView: View {
             TextField("搜索名称或号码", text: $searchText)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
+                .focused($searchFocused)
+                .submitLabel(.search)
             if !searchText.isEmpty {
                 Button {
                     searchText = ""
+                    searchFocused = true
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundStyle(.secondary)
                 }
+                .accessibilityLabel("清除搜索词")
             }
             Button("取消") {
-                searchText = ""
-                showSearch = false
+                exitSearch(clear: true)
             }
             .font(.system(size: 15))
         }
@@ -536,53 +987,56 @@ struct WalletPrototypeView: View {
         .padding(.horizontal, 16)
     }
 
+    /// 到期横幅：点按切换「只看即将到期」筛选（与成员/类型叠加），
+    /// 再点恢复全部（只关这一项，不动其他筛选）。
     private var expiryBanner: some View {
         let first = expiringDocs.sorted { ($0.daysUntilExpiry ?? 999) < ($1.daysUntilExpiry ?? 999) }.first
-        return Group {
-            if let first {
-                Button {
-                    expand(doc: first)
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "exclamationmark.circle.fill")
-                            .foregroundStyle(.orange)
-                        Text(expiryBannerText(first))
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                    }
-                    .padding(.horizontal, 14)
-                    .frame(height: 40)
-                    .glassCapsule()
+        // 开启状态下显示的是当前成员/类型筛选内能看到的即将到期张数。
+        let filteredCount = memberDocs.filter {
+            $0.isExpiringSoon && (typeFilterID == nil || $0.typeId == typeFilterID)
+        }.count
+        return Button {
+            onlyExpiring.toggle()
+            stackScrollOffset = 0
+            closeSwipe(animated: false)
+            haptic(.light)
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: onlyExpiring ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                    .foregroundStyle(.orange)
+                Text(onlyExpiring
+                     ? "只看即将到期 · \(filteredCount)张，点按恢复全部"
+                     : (first.map(expiryBannerText) ?? "有证件即将到期"))
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                if !onlyExpiring {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
                 }
-                .padding(.horizontal, 16)
             }
+            .padding(.horizontal, 14)
+            .frame(height: 40)
+            .background(onlyExpiring ? Color.orange.opacity(0.16) : Color.clear, in: Capsule())
+            .glassCapsule()
         }
+        .padding(.horizontal, 16)
+        .accessibilityLabel(onlyExpiring ? "只看即将到期已开启，点按恢复全部" : "点按只看即将到期证件")
     }
 
     private func expiryBannerText(_ doc: DocumentRecord) -> String {
         let days = doc.daysUntilExpiry ?? 0
-        if days < 0 { return "\(doc.label)已过期 \(-days) 天，请及时办理" }
-        if days == 0 { return "\(doc.label)今天到期，请及时办理" }
-        return "\(doc.label)还有 \(days) 天到期，请及时办理"
+        let name = displayName(for: doc)
+        if days < 0 { return "\(name)已过期 \(-days) 天，请及时办理" }
+        if days == 0 { return "\(name)今天到期，请及时办理" }
+        return "\(name)还有 \(days) 天到期，请及时办理"
     }
 
+    /// 底栏：左添加、右搜索。
     private var bottomBar: some View {
         HStack {
-            Button {
-                withAnimation(spring) { showSearch.toggle() }
-                if !showSearch { searchText = "" }
-            } label: {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 20, weight: .medium))
-                    .frame(width: 56, height: 56)
-                    .glassCapsule()
-            }
-            .foregroundStyle(.primary)
-            .accessibilityLabel("搜索")
-
-            Spacer()
-
             Button {
                 showAdd = true
             } label: {
@@ -593,6 +1047,23 @@ struct WalletPrototypeView: View {
             }
             .foregroundStyle(.primary)
             .accessibilityLabel("添加证件")
+
+            Spacer()
+
+            Button {
+                if showSearch {
+                    exitSearch(clear: true)
+                } else {
+                    openSearch()
+                }
+            } label: {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 20, weight: .medium))
+                    .frame(width: 56, height: 56)
+                    .glassCapsule()
+            }
+            .foregroundStyle(.primary)
+            .accessibilityLabel("搜索")
         }
         .padding(.horizontal, 16)
         .padding(.bottom, 16)
@@ -609,39 +1080,20 @@ struct WalletPrototypeView: View {
             width: expandedDragOffset.width * 0.35,
             height: expandedDragOffset.height * 0.25
         )
+        let rows = panelRows(doc: doc)
+        let photos = store.photos(for: doc.id)
         return VStack(spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
-                    ForEach(panelRows(doc: doc), id: \.label) { row in
-                        HStack(alignment: .firstTextBaseline, spacing: 16) {
-                            Text(row.label)
-                                .font(.system(size: 14))
-                                .foregroundStyle(.secondary)
-                                .frame(width: 96, alignment: .leading)
-                            Text(row.value)
-                                .font(.system(size: 15))
-                                .foregroundStyle(row.isIssue ? Color.orange : Color.primary)
-                            Spacer(minLength: 0)
-                            if row.isNumber {
-                                Button {
-                                    showNumber.toggle()
-                                } label: {
-                                    Image(systemName: showNumber ? "eye.slash" : "eye")
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                        }
-                        .padding(.vertical, 10)
-                        if let issue = row.issue {
-                            Text(issue)
-                                .font(.system(size: 12))
-                                .foregroundStyle(.orange)
-                                .padding(.leading, 112)
-                                .padding(.bottom, 6)
-                        }
+                    if !photos.isEmpty {
+                        photoStrip(doc: doc, photos: photos, panelWidth: size.width - 32)
                         Divider()
                     }
-                    if panelRows(doc: doc).isEmpty {
+                    ForEach(rows) { row in
+                        panelRowView(row)
+                        Divider()
+                    }
+                    if rows.isEmpty && photos.isEmpty {
                         Text("还没有填写信息，点「修改」补充。")
                             .font(.system(size: 14))
                             .foregroundStyle(.secondary)
@@ -695,12 +1147,188 @@ struct WalletPrototypeView: View {
         .transition(.opacity.combined(with: .move(edge: .bottom)))
     }
 
-    private struct PanelRow {
+    /// 照片横滑条带：每页两张并排、等比缩放不裁切；只有 1 张时居中；
+    /// 多于一页显示页码点；点照片全屏查看（复用 PhotoViewer）。
+    private func photoStrip(doc: DocumentRecord, photos: [DocPhoto], panelWidth: CGFloat) -> some View {
+        let contentWidth = panelWidth - 36
+        let cellWidth = (contentWidth - 10) / 2
+        let cellHeight = min(132, cellWidth * 0.78)
+        let pageCount = (photos.count + 1) / 2
+        // 照片被删到当前页不存在时夹回最后一页，避免 TabView 空白。
+        let pageBinding = Binding(
+            get: { min(photoPage, pageCount - 1) },
+            set: { photoPage = $0 }
+        )
+        return VStack(spacing: 8) {
+            HStack {
+                Text("证件照片")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text("\(photos.count)张")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+            }
+            TabView(selection: pageBinding) {
+                ForEach(0..<pageCount, id: \.self) { page in
+                    let pagePhotos = Array(photos.dropFirst(page * 2).prefix(2))
+                    HStack(spacing: 10) {
+                        if pagePhotos.count == 1 {
+                            Spacer(minLength: 0)
+                        }
+                        ForEach(Array(pagePhotos.enumerated()), id: \.element.id) { offset, photo in
+                            photoCell(doc: doc, photo: photo,
+                                      index: page * 2 + offset,
+                                      width: cellWidth, height: cellHeight)
+                        }
+                        if pagePhotos.count == 1 {
+                            Spacer(minLength: 0)
+                        }
+                    }
+                    .frame(width: contentWidth, height: cellHeight)
+                    .tag(page)
+                }
+            }
+            .tabViewStyle(.page(indexDisplayMode: .never))
+            .frame(width: contentWidth, height: cellHeight)
+
+            if pageCount > 1 {
+                HStack(spacing: 6) {
+                    ForEach(0..<pageCount, id: \.self) { page in
+                        Circle()
+                            .fill(page == pageBinding.wrappedValue
+                                  ? Color.primary.opacity(0.75)
+                                  : Color.primary.opacity(0.22))
+                            .frame(width: 7, height: 7)
+                    }
+                }
+                .accessibilityLabel("照片第\(pageBinding.wrappedValue + 1)页，共\(pageCount)页")
+            }
+        }
+        .padding(.top, 6)
+        .padding(.bottom, 12)
+        .onAppear {
+            for photo in photos where photoImageCache[photo.path] == nil {
+                if let image = UIImage(contentsOfFile: store.photoURL(photo.path).path) {
+                    photoImageCache[photo.path] = image
+                }
+            }
+        }
+    }
+
+    private func photoCell(doc: DocumentRecord, photo: DocPhoto, index: Int,
+                           width: CGFloat, height: CGFloat) -> some View {
+        Button {
+            viewerSelection = ExpandedPhotoSelection(docID: doc.id, index: index)
+        } label: {
+            ZStack(alignment: .bottom) {
+                if let image = photoImageCache[photo.path]
+                    ?? UIImage(contentsOfFile: store.photoURL(photo.path).path) {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: width, height: height)
+                } else {
+                    Image(systemName: "photo")
+                        .font(.system(size: 24))
+                        .foregroundStyle(.secondary)
+                        .frame(width: width, height: height)
+                }
+                if !photo.label.isEmpty {
+                    Text(photo.label)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.black.opacity(0.55), in: Capsule())
+                        .padding(.bottom, 6)
+                }
+            }
+            .frame(width: width, height: height)
+            .background(Color.secondary.opacity(0.08))
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(photo.label.isEmpty ? "证件照片，点按全屏查看" : "\(photo.label)，点按全屏查看")
+    }
+
+    private enum PanelEye {
+        case none
+        case number
+        case securityCode
+    }
+
+    private struct PanelRow: Identifiable {
+        let id: String
         let label: String
         let value: String
-        var isNumber: Bool = false
+        /// 单项复制的内容：号码/安全码复制原文（即使打码中），其余复制显示值。
+        let copyValue: String
+        var eye: PanelEye = .none
         var issue: String? = nil
         var isIssue: Bool { issue != nil }
+    }
+
+    private func panelRowView(_ row: PanelRow) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .center, spacing: 12) {
+                Text(row.label)
+                    .font(.system(size: 14))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 84, alignment: .leading)
+                Text(row.value)
+                    .font(.system(size: 15))
+                    .foregroundStyle(row.isIssue ? Color.orange : Color.primary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if row.eye != .none {
+                    Button {
+                        // 号码与安全码眼睛独立，只切换自己那一项。
+                        if row.eye == .number {
+                            showNumber.toggle()
+                        } else {
+                            showSecurityCode.toggle()
+                        }
+                    } label: {
+                        Image(systemName: eyeIsOpen(row.eye) ? "eye.slash" : "eye")
+                            .font(.system(size: 15))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 34, height: 34)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(eyeIsOpen(row.eye) ? "隐藏\(row.label)" : "显示\(row.label)")
+                }
+                Button {
+                    UIPasteboard.general.string = row.copyValue
+                    showToast("已复制\(row.label)")
+                } label: {
+                    Image(systemName: "doc.on.doc")
+                        .font(.system(size: 14))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 34, height: 34)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("复制\(row.label)")
+            }
+            .padding(.vertical, 6)
+            if let issue = row.issue {
+                Text(issue)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.orange)
+                    .padding(.leading, 96)
+                    .padding(.bottom, 6)
+            }
+        }
+    }
+
+    private func eyeIsOpen(_ eye: PanelEye) -> Bool {
+        switch eye {
+        case .number: return showNumber
+        case .securityCode: return showSecurityCode
+        case .none: return false
+        }
     }
 
     private func panelRows(doc: DocumentRecord) -> [PanelRow] {
@@ -710,80 +1338,107 @@ struct WalletPrototypeView: View {
         if let nameKey = Schemas.primaryNameKey(for: doc.typeId),
            let name = doc.fields[nameKey], !name.isEmpty,
            let def = schema.first(where: { $0.key == nameKey }) {
-            rows.append(PanelRow(label: def.label, value: name,
+            rows.append(PanelRow(id: nameKey, label: def.label, value: name, copyValue: name,
                                  issue: Validators.issue(typeId: doc.typeId, key: nameKey, value: name)))
         }
         if !doc.number.isEmpty {
             let numberKey = Schemas.numberKey(for: doc.typeId) ?? "number"
             rows.append(PanelRow(
+                id: "core_number",
                 label: "证件号码",
                 value: showNumber ? doc.number : maskNumber(doc.number),
-                isNumber: true,
+                copyValue: doc.number,
+                eye: .number,
                 issue: Validators.issue(typeId: doc.typeId, key: numberKey, value: doc.number)
             ))
         }
         if let periodKey = Schemas.periodKey(for: doc.typeId),
            let period = doc.fields[periodKey], !period.isEmpty,
            let def = schema.first(where: { $0.key == periodKey }) {
-            rows.append(PanelRow(label: def.label, value: formatDateText(period),
+            let shown = formatDateText(period)
+            rows.append(PanelRow(id: periodKey, label: def.label, value: shown, copyValue: shown,
                                  issue: Validators.issue(typeId: doc.typeId, key: periodKey, value: period)))
         } else if doc.expiryDate != nil {
-            rows.append(PanelRow(label: "有效期至", value: expiryText(for: doc)))
+            let shown = expiryText(for: doc)
+            rows.append(PanelRow(id: "core_expiry", label: "有效期至", value: shown, copyValue: shown))
         }
         for def in schema {
             if covered.contains(def.key) { continue }
             if def.key == Schemas.primaryNameKey(for: doc.typeId) { continue }
             guard let value = doc.fields[def.key], !value.isEmpty else { continue }
-            let shown = def.key == "security_code" && !showNumber
-                ? maskNumber(value)
+            let isSecurityCode = def.key == "security_code"
+            let shown = isSecurityCode && !showSecurityCode
+                ? String(repeating: "•", count: value.count)
                 : displayFieldValue(kind: def.kind, value: value)
-            rows.append(PanelRow(label: def.label, value: shown,
-                                 isNumber: def.key == "security_code",
+            rows.append(PanelRow(id: def.key, label: def.label, value: shown,
+                                 copyValue: isSecurityCode ? value : shown,
+                                 eye: isSecurityCode ? .securityCode : .none,
                                  issue: Validators.issue(typeId: doc.typeId, key: def.key, value: value)))
         }
         if !doc.notes.isEmpty {
-            rows.append(PanelRow(label: "备注", value: doc.notes))
+            rows.append(PanelRow(id: "notes", label: "备注", value: doc.notes, copyValue: doc.notes))
         }
         return rows
     }
 
     private var emptyState: some View {
-        VStack(spacing: 16) {
+        let searching = !searchText.trimmingCharacters(in: .whitespaces).isEmpty
+        return VStack(spacing: 16) {
             Image(systemName: "tray")
                 .font(.system(size: 40))
                 .foregroundStyle(.secondary)
-            Text(searchText.isEmpty ? "还没有证件" : "没有找到匹配的证件")
+            Text(searching ? "没有找到匹配的证件"
+                 : (hasActiveFilter ? "当前筛选下没有证件" : "还没有证件"))
                 .font(.system(size: 17, weight: .semibold))
-            Text("点右下角 + 添加，或在设置里导入旧版备份。")
+            Text(searching ? "换个关键词试试，或清除搜索。"
+                 : (hasActiveFilter ? "可以清除筛选查看全部，或点左下角 + 添加。"
+                    : "点左下角 + 添加，或在设置里导入旧版备份。"))
                 .font(.system(size: 14))
                 .foregroundStyle(.secondary)
-            Button("添加证件") { showAdd = true }
-                .font(.system(size: 16, weight: .semibold))
-                .padding(.horizontal, 22)
-                .frame(height: 50)
-                .glassCapsule()
-                .foregroundStyle(.primary)
+                .multilineTextAlignment(.center)
+            HStack(spacing: 12) {
+                if hasActiveFilter {
+                    Button("清除筛选") { clearAllFilters() }
+                        .font(.system(size: 16, weight: .semibold))
+                        .padding(.horizontal, 22)
+                        .frame(height: 50)
+                        .glassCapsule()
+                        .foregroundStyle(.primary)
+                }
+                Button("添加证件") { showAdd = true }
+                    .font(.system(size: 16, weight: .semibold))
+                    .padding(.horizontal, 22)
+                    .frame(height: 50)
+                    .glassCapsule()
+                    .foregroundStyle(.primary)
+            }
         }
         .padding(.horizontal, 32)
     }
 
-    private func undoToast(_ doc: DocumentRecord) -> some View {
-        HStack(spacing: 14) {
-            Text("已删除「\(doc.label)」")
-                .font(.system(size: 14))
-                .lineLimit(1)
-            Button("撤销") {
-                store.restore(id: doc.id)
-                ReminderService.rescheduleAll(store: store)
-                withAnimation(spring) { removedDoc = nil }
+    /// 删除后 2 秒提示条：无撤销按钮，点提示本身立即消失
+    /// （恢复入口在设置-最近删除，确认框里已说明）。
+    private func deletedToast(_ doc: DocumentRecord) -> some View {
+        Button {
+            withAnimation(spring) { removedDoc = nil }
+        } label: {
+            HStack(spacing: 10) {
+                Text("已删除「\(displayName(for: doc))」")
+                    .font(.system(size: 14))
+                    .lineLimit(1)
+                Image(systemName: "xmark")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
             }
-            .font(.system(size: 14, weight: .semibold))
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 18)
+            .frame(height: 52)
+            .glassCapsule()
+            .contentShape(Capsule())
         }
-        .foregroundStyle(.primary)
-        .padding(.horizontal, 18)
-        .frame(height: 52)
-        .glassCapsule()
+        .buttonStyle(.plain)
         .padding(.horizontal, 16)
+        .accessibilityLabel("已删除\(displayName(for: doc))，点按关闭提示")
     }
 
     private func haptic(_ style: UIImpactFeedbackGenerator.FeedbackStyle) {
@@ -793,4 +1448,11 @@ struct WalletPrototypeView: View {
 
 struct IdentifiedID: Identifiable {
     let id: String
+}
+
+/// 展开面板照片全屏查看的选择（fullScreenCover(item:) 用）。
+struct ExpandedPhotoSelection: Identifiable {
+    let docID: String
+    let index: Int
+    var id: String { "\(docID)-\(index)" }
 }
