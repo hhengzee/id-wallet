@@ -23,7 +23,7 @@ final class Store: ObservableObject {
         if let url = fm.urls(for: .documentDirectory, in: .userDomainMask).first {
             return url
         }
-        return fm.homeDirectoryForCurrentUser
+        return URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
     }
 
     var dbURL: URL {
@@ -409,7 +409,7 @@ final class Store: ObservableObject {
         ensureOpen()
         var photoPaths: [String] = []
         query("SELECT path FROM photos WHERE document_id = ?", bind: { stmt in
-            bindText(stmt, 1, id)
+            self.bindText(stmt, 1, id)
         }) { stmt in
             if let path = columnText(stmt, 0) {
                 photoPaths.append(path)
@@ -417,7 +417,7 @@ final class Store: ObservableObject {
         }
         var pdfPath: String? = nil
         query("SELECT source_pdf_path FROM documents WHERE id = ?", bind: { stmt in
-            bindText(stmt, 1, id)
+            self.bindText(stmt, 1, id)
         }) { stmt in
             pdfPath = columnText(stmt, 0)
         }
@@ -484,7 +484,7 @@ final class Store: ObservableObject {
         let cutoff = Store.millis(Date()) - Int64(DocumentRecord.trashRetentionDays) * 24 * 3600 * 1000
         var ids: [String] = []
         query("SELECT id FROM documents WHERE deleted_at IS NOT NULL AND deleted_at < ?",
-              bind: { stmt in bindInt(stmt, 1, cutoff) }) { stmt in
+              bind: { stmt in self.bindInt(stmt, 1, cutoff) }) { stmt in
             if let id = columnText(stmt, 0) {
                 ids.append(id)
             }
@@ -562,7 +562,7 @@ final class Store: ObservableObject {
         ensureOpen()
         var path: String? = nil
         query("SELECT path FROM photos WHERE id = ?", bind: { stmt in
-            bindText(stmt, 1, id)
+            self.bindText(stmt, 1, id)
         }) { stmt in
             path = columnText(stmt, 0)
         }

@@ -91,7 +91,7 @@ struct DocumentEditView: View {
                 PendingPhoto(
                     id: photo.id,
                     existingId: photo.id,
-                    image: UIImage(contentsOfFile: store.photoURL(photo).path),
+                    image: UIImage(contentsOfFile: store.photoURL(photo.path).path),
                     label: photo.label,
                     originalLabel: photo.label,
                     imageDirty: false
