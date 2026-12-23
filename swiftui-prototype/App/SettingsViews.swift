@@ -329,7 +329,11 @@ struct SettingsView: View {
                     }
                 }
             }
-            .fileImporter(isPresented: $showImporter, allowedContentTypes: [.zip]) { result in
+            // 备份是 zip，但经微信/文件 App 转手后扩展名或 UTI 可能变样，
+            // 只放行 .zip 会灰色不可选；放宽到 archive/data，选错文件
+            // 由 inspect 的 manifest 校验报错兜底。
+            .fileImporter(isPresented: $showImporter,
+                          allowedContentTypes: [.zip, .archive, .data]) { result in
                 handleImportSelection(result)
             }
             .alert("导入会覆盖现有数据", isPresented: Binding(
