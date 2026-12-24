@@ -417,7 +417,7 @@ struct DocumentEditView: View {
             .sheet(isPresented: $showRawText) { rawTextSheet }
             .fileImporter(
                 isPresented: $showPDFImporter,
-                allowedContentTypes: [.pdf, .data],
+                allowedContentTypes: [.item],
                 allowsMultipleSelection: false
             ) { result in
                 handlePDFImport(result)

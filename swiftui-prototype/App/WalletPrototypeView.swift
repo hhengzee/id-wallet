@@ -22,10 +22,9 @@ import UIKit
 ///   并继承限幅 ±2.7 张/秒的松手速度，见 WalletCarousel），
 ///   锁定后不串扰；滚动/左滑中长按排序不进入（lockedDragID 守卫），
 ///   长按排序中普通拖动不识别（draggingID 守卫）。
-/// - 全页右滑返回：详情/编辑/添加/设置 sheet 外包 SwipeBackPage（文件末尾，
-///   参数对齐 Flutter apple_design.dart：当前页 1:1 跟手、松手只看是否过
-///   屏宽 1/3、弹簧 response 0.35/阻尼 0.8 继承松手速度；首页作底层
-///   左移 60×(1-进度) + 黑色遮罩 0.2×(1-进度) 视差回位）。sheet 下滑
+/// - 侧边右滑降下关闭：详情/编辑/添加/设置 sheet 外包 EdgeSwipeDownPage（文件末尾，
+///   左边缘右滑页面只向下移动不横移，松手下移过 120pt 整页降下关闭；
+///   首页保持静止，只叠黑色遮罩 0.2×(1-进度) 变暗，不位移）。sheet 下滑
 ///   关闭保留作兜底；横向滚动区/文本框/开关等内层横向手势优先，不抢。
 /// - 展开态：禁用滚动/左滑/排序，拖动只做上滑/右滑收起；点展开卡收起，
 ///   点面板右上「收起」收起；点底部露边卡切换展开。
@@ -36,8 +35,9 @@ import UIKit
 /// - 搜索退出：未输入时点卡片/空白或右滑卡片退出搜索且不展开；有词时
 ///   点卡照常展开、不退出。右滑退出只在卡堆态且操作未打开时生效，
 ///   展开态右滑仍是收起（不改已修好的手势）。
-/// - 排序写全量顺序：预览在 store.documents 全量数组里换位，松手把全部
-///   id 写回 sort_order，筛选子集排序不冲全局（见 handleLongPressEnded）。
+/// - 排序写全量顺序：拖动中不改顺序，其他卡按目标槽位平滑让位留空位，
+///   松手一次性在 store.documents 全量数组里落位并把全部 id 写回
+///   sort_order，筛选子集排序不冲全局（见 handleLongPressEnded）。
 struct WalletPrototypeView: View {
     @ObservedObject var store: Store
     @ObservedObject var lock: LockManager
@@ -52,6 +52,14 @@ struct WalletPrototypeView: View {
     @State private var draggingID: String?
     @State private var dragStartIndex: Int = 0
     @State private var reorderTranslation: CGFloat = 0
+    /// 拖动中被拖卡当前指向的目标槽位（可见下标）。其他卡按此实时让位
+    /// 留出空位（见 cardOffset），拖动中不改 store.documents 顺序，
+    /// 松手才一次性落位，避免叠在上面松手再闪进去。
+    @State private var dragTargetIndex: Int = 0
+    /// 松手落位后的残余偏移：落位瞬间用它抵消槽位跳变，视觉位置与
+    /// 松手帧完全一致，再弹簧归零滑入空位，无跳闪。
+    @State private var reorderSettleID: String?
+    @State private var reorderSettleOffset: CGFloat = 0
     /// 按卡抑制点按的截止时间；只在真拖动/真排序时写入（见 suppressTap）。
     @State private var suppressTapUntilByID: [String: Date] = [:]
     /// 卡堆纵向滚动偏移，<= 0 为向上滚；静止时恒为 -index×peek（吸附点），
@@ -59,7 +67,10 @@ struct WalletPrototypeView: View {
     @State private var stackScrollOffset: CGFloat = 0
     /// 本次纵向拖动开始时的轮播偏移（单位：张，未橡皮筋）；松手算越界量用。
     @State private var carouselDragStartPosition: CGFloat?
-    /// 全页右滑返回进度（0=页面完全盖住首页，1=已滑出）；驱动首页视差底层。
+    /// 方向锁定瞬间的累计纵向位移：跟手换算以此为基线，避免锁定前
+    /// 已走的 12~28pt 在锁定帧整段跳入、卡堆瞬间窜动重影。
+    @State private var carouselDragStartTranslationY: CGFloat = 0
+    /// 侧边右滑降下关闭进度（0=页面完全盖住首页，1=已滑出）；只驱动首页遮罩变暗，首页不位移。
     @State private var pageSwipeProgress: CGFloat = 0
     /// 当前普通拖动锁定的卡与方向；nil 表示没有进行中的拖动。
     @State private var lockedDragID: String?
@@ -100,11 +111,11 @@ struct WalletPrototypeView: View {
     /// 左滑只露两个 62pt 玻璃圆按钮：72 = 圆直径 + 两侧各 5pt 呼吸，
     /// 卡片不滑出大半张。
     private let actionWidth: CGFloat = 72
-    /// 左滑时下方卡堆下移让位的距离：按钮列底边在卡内 169pt
-    /// （两圆 62+间距 14 居中于 200 高卡面），下一张卡顶边原在
-    /// peek 56 处，下移 124 后顶边到 180，按钮全露且不被盖住，
-    /// 当前卡底边仍被下一张自然压住 20pt，保持堆叠感。
-    private let swipeStackShift: CGFloat = 124
+    /// 左滑时下方卡堆下移让位的距离：被滑卡高 200，下一张卡顶边
+    /// 原在 peek 56 处，下移 156 后顶边到 212，被滑卡完整露出
+    /// 不被下方卡叠住，底边与下方卡留 12pt 间隙；按钮列底边
+    /// 169pt 亦全露。
+    private let swipeStackShift: CGFloat = 156
     private let stackTop: CGFloat = 84
     private let bottomReserved: CGFloat = 88
 
@@ -112,6 +123,11 @@ struct WalletPrototypeView: View {
     /// 轻微回弹不生硬；跟手拖动不走动画、只在松手吸附时用。
     private var spring: Animation {
         .spring(duration: 0.48, bounce: 0.12)
+    }
+
+    /// 左滑吸附专用：无回弹，避免冲过 -72 封顶把卡甩出屏幕。
+    private var swipeSpring: Animation {
+        .spring(duration: 0.38, bounce: 0)
     }
 
     /// 首页基数：未隐藏、未删除（到期横幅全库张数以此为口径）。
@@ -212,16 +228,16 @@ struct WalletPrototypeView: View {
         showSearch && searchText.trimmingCharacters(in: .whitespaces).isEmpty
     }
 
-    /// 是否有全页页面盖在首页上（详情/编辑/添加/设置走 SwipeBackPage
-    /// 右滑返回；照片全屏查看有自己的拖动关闭，只借底层视差、不报进度）。
+    /// 是否有全页页面盖在首页上（详情/编辑/添加/设置走 EdgeSwipeDownPage
+    /// 右滑返回；照片全屏查看有自己的拖动关闭，只借底层遮罩、不报进度）。
     private var pagePresented: Bool {
         showSettings || showAdd || editingDoc != nil || detailDocID != nil
             || viewerSelection != nil
     }
 
-    /// 首页被盖住的程度：1=完全盖住（左移 60、最暗），0=完全露出回位。
-    /// 对齐 Flutter SwipeBackUnderlay：maxParallax 60、maxDim 0.2，
-    /// covered = 1 - 右滑进度，与手指严格同步。
+    /// 首页被盖住的程度：1=完全盖住（遮罩最暗），0=完全露出。
+    /// 首页静止不位移，只变暗 maxDim 0.2；covered = 1 - 降下进度，
+    /// 与手指严格同步。
     private var underlayCovered: CGFloat {
         guard pagePresented else { return 0 }
         return min(1, max(0, 1 - pageSwipeProgress))
@@ -303,17 +319,16 @@ struct WalletPrototypeView: View {
                 clampStackScroll()
             }
         }
-        // 视差底层：页面盖上来时首页左移 60 并变暗 0.2，右滑返回时随
-        // pageSwipeProgress 同步回位变亮。遮罩不吃触摸；页面呈现/关闭
-        // 的 covered 变化用临界阻尼弹簧（response 0.35，对齐 Flutter
-        // 进场弹簧），拖动中的进度变化由 SwipeBackPage 的事务驱动、不在此动画。
+        // 底层遮罩：页面盖上来时首页保持静止、只变暗 0.2，页面降下时随
+        // pageSwipeProgress 同步变亮，绝不横移。遮罩不吃触摸；页面呈现/关闭
+        // 的 covered 变化用临界阻尼弹簧（response 0.35）淡入淡出，
+        // 拖动中的进度变化由 EdgeSwipeDownPage 的事务驱动、不在此动画。
         .overlay {
             Color.black
                 .opacity(0.2 * underlayCovered)
                 .ignoresSafeArea()
                 .allowsHitTesting(false)
         }
-        .offset(x: -60 * underlayCovered)
         .animation(.spring(response: 0.35, dampingFraction: 1.0), value: pagePresented)
         .preferredColorScheme(.light)
         .onReceive(NotificationCenter.default.publisher(for: .openDocument)) { note in
@@ -328,22 +343,22 @@ struct WalletPrototypeView: View {
                 detailDocID = id
             }
         }
-        // 四个全页页面统一外包 SwipeBackPage：任意位置右滑跟手返回 +
-        // 首页视差；sheet 下滑关闭仍保留（设置/详情没有关闭按钮，靠它兜底）。
+        // 四个全页页面统一外包 EdgeSwipeDownPage：侧边右滑页面降下关闭，
+        // 首页静止只变暗；sheet 下滑关闭仍保留（设置/详情没有关闭按钮，靠它兜底）。
         .sheet(isPresented: $showSettings) {
-            SwipeBackPage(progress: $pageSwipeProgress,
+            EdgeSwipeDownPage(progress: $pageSwipeProgress,
                           onDismiss: { showSettings = false }) {
                 SettingsView(store: store, lock: lock)
             }
         }
         .sheet(isPresented: $showAdd) {
-            SwipeBackPage(progress: $pageSwipeProgress,
+            EdgeSwipeDownPage(progress: $pageSwipeProgress,
                           onDismiss: { showAdd = false }) {
                 DocumentEditView(document: nil, store: store)
             }
         }
         .sheet(item: $editingDoc) { doc in
-            SwipeBackPage(progress: $pageSwipeProgress,
+            EdgeSwipeDownPage(progress: $pageSwipeProgress,
                           onDismiss: { editingDoc = nil }) {
                 DocumentEditView(document: doc, store: store)
             }
@@ -352,7 +367,7 @@ struct WalletPrototypeView: View {
             get: { detailDocID.map { IdentifiedID(id: $0) } },
             set: { detailDocID = $0?.id }
         )) { item in
-            SwipeBackPage(progress: $pageSwipeProgress,
+            EdgeSwipeDownPage(progress: $pageSwipeProgress,
                           onDismiss: { detailDocID = nil }) {
                 NavigationStack {
                     DocumentDetailView(documentId: item.id, store: store)
@@ -501,9 +516,10 @@ struct WalletPrototypeView: View {
     }
 
     private func cardZIndex(doc: DocumentRecord, index: Int) -> Double {
-        if draggingID == doc.id { return 150 }
-        // 左滑不抬层级：保持自然堆叠（下标越大越靠上），按钮靠下方
-        // 卡堆下移让位露出（见 cardY 的 swipeReveal），不盖住邻卡。
+        if draggingID == doc.id || reorderSettleID == doc.id { return 150 }
+        // 左滑卡抬到下方卡堆之上：让位动画进行中也不被下方卡叠住，
+        // 被滑卡完整可见；仍低于展开（100）与排序（150）。
+        if let reveal = swipeReveal, index == reveal.index { return 50 }
         if expandedID == doc.id { return 100 }
         if let expandedID {
             let others = visibleDocs.filter { $0.id != expandedID }
@@ -515,16 +531,36 @@ struct WalletPrototypeView: View {
         return Double(index)
     }
 
+    /// 左滑渲染封顶：只露两个玻璃圆按钮（72pt）。跟手写入已 clamp，
+    /// 但带回弹的弹簧吸附会冲过 -72 把卡甩出大半张，渲染层再封一次，
+    /// 任何动画插值都不能越界；右滑搜索反馈的正偏移上限 32 不受影响。
+    private func clampedSwipeOffset(_ doc: DocumentRecord) -> CGFloat {
+        min(32, max(-actionWidth, swipeOffsets[doc.id] ?? 0))
+    }
+
     private func cardOffset(doc: DocumentRecord, index: Int, peek: CGFloat) -> CGSize {
         if expandedID == doc.id {
-            return CGSize(width: expandedDragOffset.width + (swipeOffsets[doc.id] ?? 0),
+            return CGSize(width: expandedDragOffset.width + clampedSwipeOffset(doc),
                           height: expandedDragOffset.height)
         }
         if draggingID == doc.id {
-            let slotShift = CGFloat(index - dragStartIndex) * peek
-            return CGSize(width: 0, height: reorderTranslation - slotShift)
+            // 被拖卡 1:1 跟手；顺序未改，槽位仍是起始槽。
+            return CGSize(width: 0, height: reorderTranslation)
         }
-        return CGSize(width: swipeOffsets[doc.id] ?? 0, height: 0)
+        if reorderSettleID == doc.id {
+            return CGSize(width: 0, height: reorderSettleOffset)
+        }
+        // 让位：拖动中位于起始槽与目标槽之间的卡整体移一槽，
+        // 在目标槽留出空位；dragTargetIndex 变化由弹簧动画驱动平滑移开。
+        var yieldShift: CGFloat = 0
+        if draggingID != nil {
+            if dragStartIndex < index, index <= dragTargetIndex {
+                yieldShift = -peek
+            } else if dragTargetIndex <= index, index < dragStartIndex {
+                yieldShift = peek
+            }
+        }
+        return CGSize(width: clampedSwipeOffset(doc), height: yieldShift)
     }
 
     // MARK: - Card layer + gestures
@@ -547,7 +583,7 @@ struct WalletPrototypeView: View {
                 DocumentCardView(
                     document: doc,
                     typeName: Schemas.typeName(doc.typeId, types: store.types),
-                    isDragging: draggingID == doc.id
+                    isDragging: draggingID == doc.id || reorderSettleID == doc.id
                 )
                 CardTouchLayer(
                     panEnabled: panEnabled,
@@ -695,6 +731,7 @@ struct WalletPrototypeView: View {
                 // 轮播拖动以锁定瞬间的位置为起点（单位：张），之后按
                 // 累计位移 1:1 换算，与 Flutter _dragStartOffset 同义。
                 carouselDragStartPosition = -stackScrollOffset / CardMetrics.peekHeight
+                carouselDragStartTranslationY = translation.height
                 if openSwipeID != nil {
                     closeSwipe(animated: false)
                 }
@@ -756,7 +793,7 @@ struct WalletPrototypeView: View {
             expandedSwipeActive = false
             let current = swipeOffsets[doc.id] ?? 0
             let predictedOffset = current + (predicted.width - translation.width)
-            withAnimation(spring) {
+            withAnimation(swipeSpring) {
                 if current < -actionWidth / 2 || predictedOffset < -(actionWidth - 10) {
                     openSwipeID = doc.id
                     swipeOffsets[doc.id] = -actionWidth
@@ -780,13 +817,13 @@ struct WalletPrototypeView: View {
             // 搜索未输入右滑越过阈值：退出搜索，卡片回位，不露操作。
             if searchExitArmed, openSwipeID == nil,
                (translation.width > 72 || predicted.width > 125) {
-                withAnimation(spring) { swipeOffsets[doc.id] = 0 }
+                withAnimation(swipeSpring) { swipeOffsets[doc.id] = 0 }
                 exitSearch()
                 return
             }
             let current = swipeOffsets[doc.id] ?? 0
             let predictedOffset = current + (predicted.width - translation.width)
-            withAnimation(spring) {
+            withAnimation(swipeSpring) {
                 if current < -actionWidth / 2 || predictedOffset < -(actionWidth - 10) {
                     openSwipeID = doc.id
                     swipeOffsets[doc.id] = -actionWidth
@@ -796,7 +833,7 @@ struct WalletPrototypeView: View {
                 }
             }
         } else if expandedID == nil, axis == .vertical {
-            snapCarousel(translationY: translation.height,
+            snapCarousel(translationY: translation.height - carouselDragStartTranslationY,
                          velocityY: velocity.height,
                          dragStartPosition: carouselStart)
         }
@@ -809,7 +846,10 @@ struct WalletPrototypeView: View {
               draggingID == nil, lockedDragID == nil else { return }
         draggingID = doc.id
         dragStartIndex = index
+        dragTargetIndex = index
         reorderTranslation = 0
+        reorderSettleID = nil
+        reorderSettleOffset = 0
         suppressTap(for: doc, seconds: 0.4)
         haptic(.medium)
     }
@@ -819,18 +859,41 @@ struct WalletPrototypeView: View {
         suppressTap(for: doc, seconds: 0.4)
         let minTranslation = -CGFloat(dragStartIndex) * peek
         let maxTranslation = CGFloat(visibleDocs.count - 1 - dragStartIndex) * peek
-        reorderTranslation = min(maxTranslation, max(minTranslation, translation.height))
-        updateReorder(doc: doc, peek: peek)
+        // 跟手位移无动画逐帧更新；目标槽变化才单独弹簧驱动其他卡让位，
+        // 两者分事务，被拖卡不被让位弹簧拖尾。
+        var transaction = Transaction()
+        transaction.animation = nil
+        withTransaction(transaction) {
+            reorderTranslation = min(maxTranslation, max(minTranslation, translation.height))
+        }
+        let rawTarget = CGFloat(dragStartIndex) + reorderTranslation / peek
+        let target = min(visibleDocs.count - 1, max(0, Int(rawTarget.rounded())))
+        if target != dragTargetIndex {
+            withAnimation(spring) { dragTargetIndex = target }
+            haptic(.light)
+        }
     }
 
     private func handleLongPressEnded(doc: DocumentRecord) {
         guard draggingID == doc.id else { return }
-        withAnimation(spring) {
+        // 落位：其他卡已让位到最终槽，顺序变更后它们的槽位与让位后
+        // 视觉位置一致、不动；被拖卡用残余偏移抵消槽位跳变，
+        // 落位帧视觉位置与松手帧完全一致，再弹簧滑入空位，无闪入。
+        let residual = reorderTranslation
+            - CGFloat(dragTargetIndex - dragStartIndex) * CardMetrics.peekHeight
+        var transaction = Transaction()
+        transaction.animation = nil
+        withTransaction(transaction) {
+            commitReorder(doc: doc)
             draggingID = nil
             reorderTranslation = 0
+            dragTargetIndex = dragStartIndex
+            reorderSettleID = doc.id
+            reorderSettleOffset = residual
         }
-        // 写全量顺序而非可见子集：updateReorder 已在 store.documents
-        // 全量数组里换位，松手把全部 id 依次写 sort_order，筛选下排序不冲全局。
+        withAnimation(spring) { reorderSettleOffset = 0 }
+        // 写全量顺序而非可见子集：commitReorder 已在 store.documents
+        // 全量数组里落位，把全部 id 依次写 sort_order，筛选下排序不冲全局。
         store.reorder(ids: store.documents.map(\.id))
         suppressTap(for: doc, seconds: 0.3)
         haptic(.light)
@@ -840,8 +903,12 @@ struct WalletPrototypeView: View {
     /// 清排序态，让左滑接管，不写顺序、不抑制点按过久。
     private func handleLongPressCancelled(doc: DocumentRecord) {
         guard draggingID == doc.id else { return }
-        draggingID = nil
-        reorderTranslation = 0
+        // 取消不落位：被拖卡与让位卡一起弹簧回原槽。
+        withAnimation(spring) {
+            draggingID = nil
+            reorderTranslation = 0
+            dragTargetIndex = dragStartIndex
+        }
     }
 
     // MARK: - 空白区域手势
@@ -867,6 +934,7 @@ struct WalletPrototypeView: View {
             lockedDragID = "__blank__"
             lockedAxis = .vertical
             carouselDragStartPosition = -stackScrollOffset / CardMetrics.peekHeight
+            carouselDragStartTranslationY = translation.height
             if openSwipeID != nil { closeSwipe(animated: false) }
         }
         guard lockedDragID == "__blank__" else { return }
@@ -879,7 +947,7 @@ struct WalletPrototypeView: View {
         lockedAxis = nil
         let start = carouselDragStartPosition
         carouselDragStartPosition = nil
-        snapCarousel(translationY: translation.height,
+        snapCarousel(translationY: translation.height - carouselDragStartTranslationY,
                      velocityY: velocity.height,
                      dragStartPosition: start)
     }
@@ -891,7 +959,7 @@ struct WalletPrototypeView: View {
     private func applyCarouselDrag(translationY: CGFloat) {
         let peek = CardMetrics.peekHeight
         let start = carouselDragStartPosition ?? (-stackScrollOffset / peek)
-        let preRubberband = start - translationY / peek
+        let preRubberband = start - (translationY - carouselDragStartTranslationY) / peek
         let maxPosition = CGFloat(max(0, visibleDocs.count - 1))
         var position = preRubberband
         if position < 0 {
@@ -900,7 +968,14 @@ struct WalletPrototypeView: View {
             position = maxPosition
                 + WalletCarousel.rubberband(overshoot: position - maxPosition, dimension: 1)
         }
-        stackScrollOffset = -position * peek
+        // 跟手更新必须无动画：上一轮吸附弹簧未结束就再次抓堆时，
+        // 若沿用弹簧事务，逐帧偏移会被弹簧拖尾，卡面标题重影、
+        // 卡堆像被压扁，松手才恢复。禁用动画后整堆刚性平移。
+        var transaction = Transaction()
+        transaction.animation = nil
+        withTransaction(transaction) {
+            stackScrollOffset = -position * peek
+        }
     }
 
     /// 松手吸附（对齐 Flutter _onVerticalDragEnd 轮播分支）：按释放速度
@@ -942,14 +1017,14 @@ struct WalletPrototypeView: View {
         }
     }
 
-    private func updateReorder(doc: DocumentRecord, peek: CGFloat) {
-        // 排序只调整内存顺序预览，松手时 reorder(ids:) 落库；
-        // 这里直接改 store.documents 的相对顺序以便卡片让位。
+    /// 松手落位：在 store.documents 全量数组里把被拖卡移到目标可见槽，
+    /// 拖动中不调用（让位只靠 cardOffset 偏移，顺序不动）。
+    private func commitReorder(doc: DocumentRecord) {
         let visible = visibleDocs
-        guard let currentVisible = visible.firstIndex(where: { $0.id == doc.id }) else { return }
-        let rawTarget = CGFloat(dragStartIndex) + reorderTranslation / peek
-        let targetVisible = min(visible.count - 1, max(0, Int(rawTarget.rounded())))
-        guard targetVisible != currentVisible else { return }
+        let currentVisible = dragStartIndex
+        let targetVisible = dragTargetIndex
+        guard visible.indices.contains(targetVisible),
+              targetVisible != currentVisible else { return }
         var docs = store.documents
         guard let from = docs.firstIndex(where: { $0.id == doc.id }) else { return }
         let moved = docs.remove(at: from)
@@ -967,8 +1042,7 @@ struct WalletPrototypeView: View {
                 docs.insert(moved, at: 0)
             }
         }
-        withAnimation(spring) { store.documents = docs }
-        haptic(.light)
+        store.documents = docs
     }
 
     // MARK: - State transitions
@@ -982,6 +1056,9 @@ struct WalletPrototypeView: View {
             expandedSwipeActive = false
             draggingID = nil
             reorderTranslation = 0
+            dragTargetIndex = dragStartIndex
+            reorderSettleID = nil
+            reorderSettleOffset = 0
             lockedDragID = nil
             lockedAxis = nil
             carouselDragStartPosition = nil
@@ -1000,6 +1077,9 @@ struct WalletPrototypeView: View {
             swipeOffsets = [:]
             draggingID = nil
             reorderTranslation = 0
+            dragTargetIndex = dragStartIndex
+            reorderSettleID = nil
+            reorderSettleOffset = 0
             lockedDragID = nil
             lockedAxis = nil
             carouselDragStartPosition = nil
@@ -1009,7 +1089,7 @@ struct WalletPrototypeView: View {
 
     private func closeSwipe(animated: Bool = true) {
         if animated {
-            withAnimation(spring) {
+            withAnimation(swipeSpring) {
                 openSwipeID = nil
                 swipeOffsets = [:]
             }
@@ -2247,37 +2327,34 @@ enum WalletCarousel {
     }
 }
 
-// MARK: - 全页右滑返回 + 视差（对齐 Flutter ApplePageRoute/_SwipeBackPage）
+// MARK: - 侧边右滑降下关闭（首页静止，只变暗）
 
-/// 给 sheet 页面套全页右滑返回：页面任意位置向右滑 1:1 跟手，
-/// progress 同步报给首页做视差底层（左移 60×(1-progress)、变暗
-/// 0.2×(1-progress)，见 WalletPrototypeView.underlayCovered）。
-/// 松手只按宽度判定（过屏宽 1/3 返回、否则弹回，不看速度——
-/// Flutter 第 5 条 v1.0.21 用户原话），但回弹/滑出弹簧继承松手速度
-/// （response 0.35 / 阻尼 0.8）。滑出到屏外后无动画地真正 dismiss，
-/// 不跳变。sheet 原有下滑关闭保留作兜底（设置/详情无关闭按钮）。
+/// 给 sheet 页面（设置/添加/编辑/详情）套侧边右滑关闭：手指从左边缘
+/// 向右滑，页面不横移、只向下移动（横向位移按 1.6 倍映射为纵向位移，
+/// 给出跟手反馈），松手下移过 120pt 则整页降到屏外后 dismiss，否则
+/// 弹簧弹回原位。progress 同步报给首页做底层遮罩（首页静止不位移，
+/// 只变暗 0.2×(1-progress)，见 WalletPrototypeView.underlayCovered）。
+/// 页面横向纹丝不动，不与 sheet 自身动画叠加重影。sheet 原有下滑
+/// 关闭保留作兜底（设置/详情无关闭按钮）。
 ///
-/// 内层横向手势优先（与 Flutter 手势竞技场同归属）：横向滚动区
-/// （照片条带翻页）、文本框光标、开关/滑杆/分段等不抢，见
-/// SwipeBackPanLayer 的 shouldReceive；纵向滚动靠 shouldBegin 的
-/// 方向判定让行。导航栈深度 >1（设置子页）时不认手势，子页走
-/// 系统边缘返回，不会误关整个 sheet。
-///
-/// 同模块其他文件给自己的子呈现套右滑返回时可直接复用本组件，
-/// progress 绑到各自的底层进度、onDismiss 关自己的呈现即可。
-struct SwipeBackPage<Content: View>: View {
+/// 内层横向手势优先：横向滚动区（照片条带翻页）、文本框光标、
+/// 开关/滑杆/分段等不抢，见 EdgeSwipeDownPanLayer 的 shouldReceive；
+/// 纵向滚动靠 shouldBegin 的方向判定让行；起手不在左边缘 44pt 内
+/// 不认。导航栈深度 >1（设置子页）时不认手势，子页走系统边缘返回，
+/// 不会误关整个 sheet。
+struct EdgeSwipeDownPage<Content: View>: View {
     @Binding var progress: CGFloat
     var onDismiss: () -> Void
     let content: Content
 
-    @State private var offsetX: CGFloat = 0
+    @State private var offsetY: CGFloat = 0
     @State private var dragStartOffset: CGFloat = 0
     @State private var isSettling = false
-    /// 页面实测宽度（background 里量，不参与布局）；量到前用屏宽兜底。
-    @State private var pageWidth: CGFloat = 0
+    /// 页面实测高度（background 里量，不参与布局）；量到前用屏高兜底。
+    @State private var pageHeight: CGFloat = 0
 
-    private var effectiveWidth: CGFloat {
-        pageWidth > 0 ? pageWidth : UIScreen.main.bounds.width
+    private var effectiveHeight: CGFloat {
+        pageHeight > 0 ? pageHeight : UIScreen.main.bounds.height
     }
 
     init(progress: Binding<CGFloat>,
@@ -2290,99 +2367,95 @@ struct SwipeBackPage<Content: View>: View {
 
     var body: some View {
         // 不用 GeometryReader/ZStack 包内容（会改安全区、导航栏位置）：
-        // 底板、量宽、手势层全挂 background 修饰符，内容布局原样，
-        // offset 带着底板一起右移，露出区域透出首页视差底层
-        // （presentationBackground 已设为 clear）。
+        // 底板、量高、手势层全挂 background 修饰符，内容布局原样，
+        // offset 只向下带着底板一起降，露出区域透出静止的首页
+        // （仅遮罩变暗，presentationBackground 已设为 clear）。
         content
             .background {
                 Rectangle()
                     .fill(Color(.systemBackground))
-                    .shadow(color: .black.opacity(offsetX > 0 ? 0.18 : 0),
-                            radius: 16, x: -4, y: 0)
+                    .shadow(color: .black.opacity(offsetY > 0 ? 0.18 : 0),
+                            radius: 16, x: 0, y: -4)
                     .ignoresSafeArea()
             }
             .background {
                 GeometryReader { geo in
                     Color.clear
-                        .onAppear { pageWidth = geo.size.width }
-                        .onChange(of: geo.size.width) { newWidth in
-                            pageWidth = newWidth
+                        .onAppear { pageHeight = geo.size.height }
+                        .onChange(of: geo.size.height) { newHeight in
+                            pageHeight = newHeight
                         }
                 }
             }
             .background {
-                SwipeBackPanLayer(
+                EdgeSwipeDownPanLayer(
                     isEnabled: !isSettling,
-                    onBegan: { dragStartOffset = offsetX },
+                    onBegan: { dragStartOffset = offsetY },
                     onChanged: { translationX in
-                        let width = effectiveWidth
-                        offsetX = min(width, max(0, dragStartOffset + translationX))
-                        progress = width > 0 ? offsetX / width : 0
+                        let height = effectiveHeight
+                        offsetY = min(height, max(0, dragStartOffset + translationX * 1.6))
+                        progress = height > 0 ? offsetY / height : 0
                     },
                     onEnded: { velocityX in
-                        settle(width: effectiveWidth, velocityX: velocityX, forceReturn: false)
+                        settle(height: effectiveHeight, velocityY: velocityX * 1.6, forceReturn: false)
                     },
                     onCancelled: {
-                        settle(width: effectiveWidth, velocityX: 0, forceReturn: true)
+                        settle(height: effectiveHeight, velocityY: 0, forceReturn: true)
                     }
                 )
                 .frame(width: 1, height: 1)
             }
-            .offset(x: offsetX)
+            .offset(y: offsetY)
             .presentationBackground(.clear)
             .onAppear {
-                // 每次呈现从零开始，清掉上次可能残留的进度/偏移。
-                offsetX = 0
+                offsetY = 0
                 dragStartOffset = 0
                 isSettling = false
                 progress = 0
             }
             .onDisappear {
-                offsetX = 0
+                offsetY = 0
                 dragStartOffset = 0
                 isSettling = false
             }
             .accessibilityAction(.escape) { onDismiss() }
     }
 
-    /// 松手收尾：过 1/3 屏宽滑出后 dismiss，否则弹簧弹回。
-    /// 判定不看速度，弹簧初速度继承手指速度（顺势继续、不停顿）。
-    private func settle(width: CGFloat, velocityX: CGFloat, forceReturn: Bool) {
-        guard !isSettling, width > 0 else { return }
-        let target: CGFloat = (!forceReturn && offsetX > width / 3) ? width : 0
-        if target == 0, offsetX == 0 {
-            // 手势被内层滚动抢走而失败时也会走到这里：原地不动、不锁状态。
+    /// 松手收尾：下移过 120pt 整页降到屏外后 dismiss，否则弹簧弹回。
+    /// 弹簧初速度继承手指速度（横向速度已映射为纵向）。
+    private func settle(height: CGFloat, velocityY: CGFloat, forceReturn: Bool) {
+        guard !isSettling, height > 0 else { return }
+        let target: CGFloat = (!forceReturn && offsetY > 120) ? height : 0
+        if target == 0, offsetY == 0 {
             progress = 0
             return
         }
         isSettling = true
         withAnimation(
-            WalletCarousel.springAnimation(velocity: velocityX, travel: target - offsetX),
+            WalletCarousel.springAnimation(velocity: velocityY, travel: target - offsetY),
             completionCriteria: .logicallyComplete
         ) {
-            offsetX = target
-            progress = target / width
+            offsetY = target
+            progress = target / height
         } completion: {
             isSettling = false
             if target > 0 {
-                // 页面已在屏外、首页视差已回位：无动画 dismiss 不跳变，
-                // 同时清进度供下次呈现（covered 两侧同为 0，无闪动）。
                 var transaction = Transaction()
                 transaction.disablesAnimations = true
                 withTransaction(transaction) {
                     onDismiss()
                     progress = 0
-                    offsetX = 0
+                    offsetY = 0
                 }
             }
         }
     }
 }
 
-/// 全页右滑的 UIKit pan 层：识别器挂在 sheet 容器祖先视图上，
+/// 侧边右滑的 UIKit pan 层：识别器挂在 sheet 容器祖先视图上，
 /// 这样页面任意位置的触摸都能收到，又不遮挡内容本身的触摸
-/// （本层视图不吃触摸）。协调规则见 SwipeBackPage 注释。
-struct SwipeBackPanLayer: UIViewRepresentable {
+/// （本层视图不吃触摸）。协调规则见 EdgeSwipeDownPage 注释。
+struct EdgeSwipeDownPanLayer: UIViewRepresentable {
     var isEnabled: Bool
     var onBegan: () -> Void
     var onChanged: (CGFloat) -> Void
@@ -2417,8 +2490,10 @@ struct SwipeBackPanLayer: UIViewRepresentable {
 
         private weak var panRecognizer: UIPanGestureRecognizer?
         private weak var attachedView: UIView?
+        /// 本次触摸起手的横坐标（window 坐标）：只认左边缘起手。
+        private var touchStartX: CGFloat = .greatestFiniteMagnitude
 
-        func update(from layer: SwipeBackPanLayer) {
+        func update(from layer: EdgeSwipeDownPanLayer) {
             isEnabled = layer.isEnabled
             onBegan = layer.onBegan
             onChanged = layer.onChanged
@@ -2470,6 +2545,7 @@ struct SwipeBackPanLayer: UIViewRepresentable {
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
                                shouldReceive touch: UITouch) -> Bool {
             guard isEnabled else { return false }
+            touchStartX = touch.location(in: nil).x
             var current = touch.view
             while let view = current {
                 if view is UITextField || view is UITextView
@@ -2489,7 +2565,7 @@ struct SwipeBackPanLayer: UIViewRepresentable {
             return true
         }
 
-        /// 只认向右且横向占优的拖动：纵向滚动、左滑（列表删行等）
+        /// 只认左边缘起手、向右且横向占优的拖动：纵向滚动、左滑（列表删行等）
         /// 一律让行。导航栈深度 >1（设置子页）不认，避免误关整个
         /// sheet，子页保留系统边缘返回。
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
@@ -2497,6 +2573,7 @@ struct SwipeBackPanLayer: UIViewRepresentable {
                 return false
             }
             let velocity = pan.velocity(in: nil)
+            guard touchStartX <= 44 else { return false }
             guard velocity.x > 0, velocity.x > abs(velocity.y) else { return false }
             if let attachedView, maxNavigationDepth(in: attachedView) > 1 {
                 return false

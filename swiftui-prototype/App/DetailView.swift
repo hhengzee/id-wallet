@@ -56,7 +56,7 @@ struct DocumentDetailView: View {
         }
         .background(Color(.systemGroupedBackground).ignoresSafeArea())
         // 顶部是自绘悬浮玻璃条，系统导航栏隐藏（返回走玻璃条左钮，
-        // 右滑返回由外层 SwipeBackPage / 导航栈手势兜底）。
+        // 侧边右滑降下关闭由外层 EdgeSwipeDownPage / 导航栈手势兜底）。
         .navigationTitle(doc.map { typeName($0) } ?? "证件详情")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .navigationBar)
